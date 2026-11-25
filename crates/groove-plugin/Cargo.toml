@@ -1,0 +1,50 @@
+[package]
+name = "groove-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "groove-plugin-standalone"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[features]
+default = ["clap", "vst3", "standalone"]
+clap = ["dep:truce-clap", "dep:clap-sys", "truce/clap"]
+vst3 = ["dep:truce-vst3", "truce/vst3"]
+au = ["dep:truce-au"]
+standalone = ["dep:truce-standalone"]
+shell = ["truce/shell"]
+rt-paranoid = ["truce/rt-paranoid"]
+
+[dependencies]
+arc-swap.workspace = true
+crossbeam-queue.workspace = true
+egui.workspace = true
+groove-analyzer-bridge = { path = "../groove-analyzer-bridge" }
+groove-ir = { path = "../groove-ir" }
+groove-macos-drag = { path = "../groove-macos-drag" }
+groove-midi = { path = "../groove-midi" }
+groove-synth = { path = "../groove-synth" }
+rfd.workspace = true
+serde_json.workspace = true
+truce.workspace = true
+truce-egui.workspace = true
+truce-gui-types.workspace = true
+truce-clap = { workspace = true, optional = true }
+truce-vst3 = { workspace = true, optional = true }
+truce-au = { workspace = true, optional = true }
+truce-standalone = { workspace = true, features = ["gui"], optional = true }
+clap-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+truce-test.workspace = true
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

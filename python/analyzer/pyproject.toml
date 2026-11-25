@@ -1,0 +1,54 @@
+[project]
+name = "groove-analyzer"
+version = "0.1.0"
+description = "Offline Apple Silicon ML audio analyzer for GrooveBlueprint"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "all-in-one-mlx>=1.0.14",
+    "basic-pitch==0.4.0",
+    "beat-this>=1.1.0",
+    "bs-roformer-infer @ git+https://github.com/openmirlab/bs-roformer-infer.git",
+    "demucs>=4.1.0",
+    "gdown>=5.2.0",
+    "huggingface-hub>=0.25",
+    "jsonschema>=4.23,<5",
+    "librosa>=1.0.0",
+    "onnxruntime>=1.22",
+    "pydantic>=2.10,<3",
+    "pyloudnorm>=0.2.0",
+    "setuptools>=70,<81",
+    "soundfile>=0.13",
+    "torch>=2.6",
+    "torchaudio>=2.6",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<10",
+]
+
+[project.scripts]
+groove-analyzer = "groove_analyzer.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/groove_analyzer"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.uv]
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+override-dependencies = [
+    "tensorflow-macos; python_version < '3.0'",
+    "tensorflow; python_version < '3.0'",
+    "coremltools; python_version < '3.0'",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

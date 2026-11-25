@@ -1,0 +1,18 @@
+[package]
+name = "groove-midi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-queue.workspace = true
+groove-ir = { path = "../groove-ir" }
+groove-synth = { path = "../groove-synth" }
+midir.workspace = true
+midly.workspace = true
+thiserror.workspace = true
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

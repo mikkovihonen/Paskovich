@@ -1,0 +1,20 @@
+[vendor]
+name = "GrooveBlueprint"
+id = "local.grooveblueprint"
+url = "https://localhost/grooveblueprint"
+au_manufacturer = "GrvB"
+
+[[plugin]]
+name = "GrooveBlueprint"
+bundle_id = "groove-blueprint"
+crate = "groove-plugin"
+category = "midi"
+fourcc = "GBlp"
+au_tag = "MIDI"
+vst3_subcategory = "Tools"
+midi_input = true
+midi_output = true
+midi_output_ports = 2
+
+[automation]
+min_subblock_samples = 32

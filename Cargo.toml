@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/groove-ir",
+    "crates/groove-synth",
+    "crates/groove-midi",
+    "crates/groove-analyzer-bridge",
+    "crates/groove-macos-drag",
+    "crates/groove-plugin",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Core IR & serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rmp-serde = "1.3"
+zstd = "0.14"
+thiserror = "2.0"
+sha2 = "0.11"
+jsonschema = { version = "0.63", default-features = false }
+rand = "0.10"
+rand_chacha = "0.10"
+midly = "0.5"
+midir = "0.11"
+crossbeam-queue = "0.3"
+arc-swap = "1.9"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+rfd = "0.15"
+
+# truce plugin ecosystem (pinned to host cargo-truce 6.3.0)
+truce = "6.3.0"
+truce-egui = "6.3.0"
+truce-test = "6.3.0"
+truce-gui-types = "6.3.0"
+truce-clap = "6.3.0"
+truce-vst3 = "6.3.0"
+truce-au = "6.3.0"
+truce-standalone = "6.3.0"
+clap-sys = "0.5"
+egui = "0.34"
+
+[profile.shell]
+inherits = "release"
+
+[patch.crates-io]
+truce-clap = { path = "patches/truce-clap" }

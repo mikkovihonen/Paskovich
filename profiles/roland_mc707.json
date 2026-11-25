@@ -1,0 +1,31 @@
+{
+  "profile_id": "roland_mc707_8ch",
+  "display_name": "Roland MC-707 (8-Track Groovebox)",
+  "default_track_count": 8,
+  "max_tracks": 8,
+  "send_midi_clock": true,
+  "energy_cc": 74,
+  "drum_note_map": {
+    "drum_kick": 36,
+    "drum_snare": 38,
+    "drum_clap": 39,
+    "drum_tom_low": 41,
+    "drum_closed_hh": 42,
+    "drum_tom_mid": 45,
+    "drum_open_hh": 46,
+    "drum_tom_hi": 48,
+    "drum_crash": 49,
+    "drum_ride": 51,
+    "drum_perc": 54
+  },
+  "default_channels": [
+    { "track_index": 0, "role_hint": "drums_kit", "midi_channel": 1, "max_polyphony": 12 },
+    { "track_index": 1, "role_hint": "bass", "midi_channel": 2, "max_polyphony": 1 },
+    { "track_index": 2, "role_hint": "harmony_keys", "midi_channel": 3, "max_polyphony": 6 },
+    { "track_index": 3, "role_hint": "harmony_pad", "midi_channel": 4, "max_polyphony": 6 },
+    { "track_index": 4, "role_hint": "harmony_guitar", "midi_channel": 5, "max_polyphony": 4 },
+    { "track_index": 5, "role_hint": "lead_melody", "midi_channel": 6, "max_polyphony": 2 },
+    { "track_index": 6, "role_hint": "vocal_melody", "midi_channel": 7, "max_polyphony": 2 },
+    { "track_index": 7, "role_hint": "other", "midi_channel": 8, "max_polyphony": 4 }
+  ]
+}
