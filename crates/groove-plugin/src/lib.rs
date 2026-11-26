@@ -3,6 +3,7 @@
 //! host MIDI + live `CoreMIDI` output).
 
 pub mod editor;
+mod emblem;
 pub mod params;
 
 use std::cell::Cell;

@@ -48,6 +48,7 @@ truce-au = "6.3.0"
 truce-standalone = "6.3.0"
 clap-sys = "0.5"
 egui = "0.34"
+tiny-skia = "0.12"
 
 [profile.shell]
 inherits = "release"

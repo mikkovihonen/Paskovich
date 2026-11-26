@@ -1375,6 +1375,7 @@ dependencies = [
  "objc2-core-foundation",
  "rfd",
  "serde_json",
+ "tiny-skia",
  "truce",
  "truce-au",
  "truce-clap",

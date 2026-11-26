@@ -285,106 +285,6 @@ fn resolve_plugin_analyzer_config() -> Option<AnalyzerConfig> {
     AnalyzerConfig::resolve_for_plugin(Some(&workspace_dev), bundle_resources.as_deref())
 }
 
-/// Draw the minimalist monochrome-brass monocle + handlebar mustache emblem via `egui::Painter`
-/// using strictly fixed-size stack geometry (zero heap allocation during paint).
-fn draw_paskovich_emblem(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let p = ui.painter_at(rect);
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.45;
-
-    // Stylized monocle lens slightly above-right with rim lug and draping brass chain
-    let mc = c + Vec2::new(r * 0.24, -r * 0.30);
-    let mr = r * 0.35;
-    p.circle_filled(mc, mr, CARD_BG);
-    p.circle_stroke(mc, mr, Stroke::new(1.5_f32, BRASS_WORDMARK));
-    p.line_segment(
-        [
-            mc + Vec2::new(-mr * 0.44, -mr * 0.14),
-            mc + Vec2::new(-mr * 0.14, -mr * 0.44),
-        ],
-        Stroke::new(1.0_f32, BRASS_ACCENT.linear_multiply(0.8)),
-    );
-    let lug = mc + Vec2::new(mr + 0.6, -mr * 0.08);
-    p.circle_filled(lug, 1.1, BRASS_WORDMARK);
-    p.add(egui::Shape::CubicBezier(
-        egui::epaint::CubicBezierShape::from_points_stroke(
-            [
-                lug,
-                mc + Vec2::new(mr * 1.48, r * 0.26),
-                c + Vec2::new(r * 0.96, r * 0.54),
-                c + Vec2::new(r * 0.74, r * 0.90),
-            ],
-            false,
-            Color32::TRANSPARENT,
-            Stroke::new(0.95_f32, BRASS_ACCENT.linear_multiply(0.85)),
-        ),
-    ));
-
-    // Raised skeptical left brow balancing the monocle
-    p.add(egui::Shape::CubicBezier(
-        egui::epaint::CubicBezierShape::from_points_stroke(
-            [
-                c + Vec2::new(-r * 0.68, -r * 0.32),
-                c + Vec2::new(-r * 0.48, -r * 0.56),
-                c + Vec2::new(-r * 0.26, -r * 0.52),
-                c + Vec2::new(-r * 0.14, -r * 0.34),
-            ],
-            false,
-            Color32::TRANSPARENT,
-            Stroke::new(1.25_f32, BRASS_ACCENT),
-        ),
-    ));
-
-    // Symmetric curled handlebar mustache silhouette (stack-only cubic Beziers)
-    let my = c.y + r * 0.24;
-    p.circle_filled(Pos2::new(c.x, my + r * 0.04), 1.45, BRASS_WORDMARK);
-    for sign in [-1.0_f32, 1.0_f32] {
-        p.add(egui::Shape::CubicBezier(
-            egui::epaint::CubicBezierShape::from_points_stroke(
-                [
-                    Pos2::new(c.x + sign * 0.4, my),
-                    Pos2::new(c.x + sign * r * 0.34, my - r * 0.18),
-                    Pos2::new(c.x + sign * r * 0.68, my + r * 0.34),
-                    Pos2::new(c.x + sign * r * 0.92, my + r * 0.08),
-                ],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(2.25_f32, BRASS_WORDMARK),
-            ),
-        ));
-        p.add(egui::Shape::CubicBezier(
-            egui::epaint::CubicBezierShape::from_points_stroke(
-                [
-                    Pos2::new(c.x + sign * 0.2, my + r * 0.08),
-                    Pos2::new(c.x + sign * r * 0.30, my + r * 0.02),
-                    Pos2::new(c.x + sign * r * 0.56, my + r * 0.28),
-                    Pos2::new(c.x + sign * r * 0.76, my + r * 0.22),
-                ],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(1.4_f32, BRASS_ACCENT),
-            ),
-        ));
-        p.add(egui::Shape::CubicBezier(
-            egui::epaint::CubicBezierShape::from_points_stroke(
-                [
-                    Pos2::new(c.x + sign * r * 0.68, my + r * 0.26),
-                    Pos2::new(c.x + sign * r * 0.98, my + r * 0.28),
-                    Pos2::new(c.x + sign * r * 1.02, my + r * 0.02),
-                    Pos2::new(c.x + sign * r * 0.80, my - r * 0.08),
-                ],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(1.35_f32, BRASS_WORDMARK),
-            ),
-        ));
-    }
-}
-
 fn wide_tracked_paskovich_job() -> LayoutJob {
     let mut job = LayoutJob::default();
     job.append(
@@ -725,6 +625,7 @@ pub struct GrooveUi {
     cached_midi_ports: Vec<CoreMidiPortInfo>,
     selected_midi_port: Option<String>,
     show_about_modal: bool,
+    emblem_texture: Option<egui::TextureHandle>,
 }
 
 impl GrooveUi {
@@ -764,7 +665,17 @@ impl GrooveUi {
             cached_midi_ports: CoreMidiEngine::list_output_ports(),
             selected_midi_port: None,
             show_about_modal: false,
+            emblem_texture: None,
         }
+    }
+
+    fn draw_paskovich_emblem(&mut self, ui: &mut egui::Ui, height: f32) {
+        let texture_id = self
+            .emblem_texture
+            .get_or_insert_with(|| crate::emblem::load_emblem_texture(ui.ctx()))
+            .id();
+        let size = crate::emblem::emblem_size_for_height(height);
+        ui.add(egui::Image::from_texture((texture_id, size)));
     }
 
     #[doc(hidden)]
@@ -1003,7 +914,7 @@ impl GrooveUi {
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        draw_paskovich_emblem(ui);
+                        self.draw_paskovich_emblem(ui, 34.0);
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new("MAESTRO PYOTR PASKOVICH — OPUS 3310")
@@ -1100,8 +1011,8 @@ impl GrooveUi {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
             ui.horizontal(|ui| {
-                draw_paskovich_emblem(ui);
-                ui.add_space(2.0);
+                self.draw_paskovich_emblem(ui, 28.0);
+                ui.add_space(4.0);
                 ui.label(wide_tracked_paskovich_job());
                 ui.add_space(6.0);
 

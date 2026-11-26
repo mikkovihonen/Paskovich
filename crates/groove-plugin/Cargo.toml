@@ -37,6 +37,7 @@ objc2.workspace = true
 objc2-core-foundation = { workspace = true, features = ["CFBase", "CFDate", "CFRunLoop"] }
 rfd.workspace = true
 serde_json.workspace = true
+tiny-skia.workspace = true
 truce.workspace = true
 truce-egui.workspace = true
 truce-gui-types.workspace = true
