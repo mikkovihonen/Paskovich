@@ -106,6 +106,7 @@ class StemGMD6Dataset(Dataset):
         segment_sec: float = 3.0,
         samples_per_epoch: int = 1024,
         seed: int = 20261126,
+        session_ratio: float = 0.80,
     ) -> None:
         super().__init__()
         self.root = Path(stemgmd_root)
@@ -114,6 +115,7 @@ class StemGMD6Dataset(Dataset):
         self.samples_per_epoch = samples_per_epoch
         self.split = split
         self.base_seed = seed
+        self.session_ratio = float(session_ratio)
         self.epoch = 0
 
         allowed_kits = set(TRAIN_KITS if split == "train" else VAL_KITS)
@@ -149,30 +151,61 @@ class StemGMD6Dataset(Dataset):
                 f"No StemGMD audio found for split={split!r} under {self.root}"
             )
 
+    def _match_kit(self, path: Path, allowed_kits: set[str]) -> str | None:
+        parts = path.parts
+        for part in reversed(parts):
+            if part in allowed_kits:
+                return part
+        for part in reversed(parts):
+            for k in allowed_kits:
+                if part.startswith(f"{k}_") or part.endswith(f"_{k}"):
+                    return k
+        return None
+
     def _index_session_tree(self, base_dir: Path, allowed_kits: set[str]) -> None:
-        # Recursively find leaf directories containing stem WAVs belonging to allowed_kits
-        for dirpath in sorted({p.parent for p in base_dir.rglob("*.wav")}):
-            parts = set(dirpath.parts)
-            kit_match = next((k for k in allowed_kits if k in parts), None)
-            if kit_match is None:
-                # Try matching kit prefix in parent folder names
-                for part in dirpath.parts:
-                    for k in allowed_kits:
-                        if part == k or part.startswith(f"{k}_") or part.endswith(f"_{k}"):
-                            kit_match = k
-                            break
-                    if kit_match:
-                        break
+        # Layout 1 (standard StemGMD & eval_session): .../<kit>/<piece>/<take>.wav
+        by_take: dict[tuple[str, Path, str], dict[str, list[Path]]] = {}
+        flat_dirs: set[Path] = set()
+
+        for wav_path in sorted(base_dir.rglob("*.wav")):
+            if wav_path.name.startswith("._"):
+                continue
+            piece_dir_name = wav_path.parent.name
+            target = STEMGMD_PIECE_TO_TARGET.get(piece_dir_name)
+            if target is not None:
+                kit_root = wav_path.parent.parent
+                kit_match = self._match_kit(kit_root, allowed_kits)
+                if kit_match is not None:
+                    key = (kit_match, kit_root, wav_path.name)
+                    by_take.setdefault(key, {}).setdefault(target, []).append(wav_path)
+            else:
+                flat_dirs.add(wav_path.parent)
+
+        for (kit_match, _, _), by_target in sorted(by_take.items()):
+            if len(by_target) >= 3:
+                self.sessions.append(StemGMDSessionGroup(kit=kit_match, stems=by_target))
+
+        if self.sessions:
+            return
+
+        # Layout 2 fallback: sibling stem files sharing one leaf directory (.../<kit>/<take>/<piece>.wav)
+        for dirpath in sorted(flat_dirs):
+            kit_match = self._match_kit(dirpath, allowed_kits)
             if kit_match is None:
                 continue
             by_target: dict[str, list[Path]] = {}
             for wav_path in sorted(dirpath.glob("*.wav")):
+                if wav_path.name.startswith("._"):
+                    continue
                 stem_key = wav_path.stem.lower()
-                mapped = None
-                for prefix, target in STEMGMD_PIECE_TO_TARGET.items():
-                    if prefix in stem_key:
-                        mapped = target
-                        break
+                mapped = next(
+                    (
+                        tgt
+                        for prefix, tgt in STEMGMD_PIECE_TO_TARGET.items()
+                        if prefix in stem_key
+                    ),
+                    None,
+                )
                 if mapped:
                     by_target.setdefault(mapped, []).append(wav_path)
             if len(by_target) >= 3:
@@ -323,41 +356,55 @@ class StemGMD6Dataset(Dataset):
 
     def _slice_from_session(self, rng: random.Random) -> np.ndarray:
         sess = rng.choice(self.sessions)
-        targets = np.zeros((len(DRUM_STEMS_6), 2, self.segment_len), dtype=np.float32)
         stem_idx = {name: i for i, name in enumerate(DRUM_STEMS_6)}
 
-        # Probe length from first available stem
         any_path = next(iter(sess.stems.values()))[0]
         info = sf.info(any_path)
         max_start = max(0, int(info.frames) - self.segment_len)
-        start = rng.randint(0, max_start) if max_start > 0 else 0
 
-        for target_name, paths in sess.stems.items():
-            if target_name not in stem_idx:
-                continue
-            t_buf = targets[stem_idx[target_name]]
-            for p in paths:
-                gain = rng.uniform(0.7, 1.2)
-                seg, sr = sf.read(
-                    p,
-                    start=start,
-                    frames=self.segment_len,
-                    dtype="float32",
-                    always_2d=True,
-                )
-                if sr != self.sr:
+        best_targets: np.ndarray | None = None
+        best_peak = -1.0
+        n_tries = 6 if max_start > 0 else 1
+
+        for _ in range(n_tries):
+            start = rng.randint(0, max_start) if max_start > 0 else 0
+            cand = np.zeros((len(DRUM_STEMS_6), 2, self.segment_len), dtype=np.float32)
+            stem_gains = {name: rng.uniform(0.70, 1.25) for name in DRUM_STEMS_6}
+            for target_name, paths in sess.stems.items():
+                if target_name not in stem_idx:
                     continue
-                arr = seg[:, :2].T if seg.shape[1] >= 2 else np.repeat(seg[:, :1].T, 2, axis=0)
-                n = min(self.segment_len, arr.shape[1])
-                t_buf[:, :n] += arr[:, :n] * gain
-        return targets
+                t_buf = cand[stem_idx[target_name]]
+                gain = stem_gains[target_name]
+                for p in paths:
+                    seg, sr = sf.read(
+                        p,
+                        start=start,
+                        frames=self.segment_len,
+                        dtype="float32",
+                        always_2d=True,
+                    )
+                    if sr != self.sr:
+                        continue
+                    arr = seg[:, :2].T if seg.shape[1] >= 2 else np.repeat(seg[:, :1].T, 2, axis=0)
+                    n = min(self.segment_len, arr.shape[1])
+                    t_buf[:, :n] += arr[:, :n] * gain
+
+            cand_peak = float(np.max(np.abs(cand.sum(axis=0))))
+            if cand_peak > best_peak:
+                best_peak = cand_peak
+                best_targets = cand
+            if cand_peak >= 0.03:
+                break
+
+        assert best_targets is not None
+        return best_targets
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         seed = (self.base_seed + self.epoch * 1_000_003 + idx * 97_919) & 0xFFFF_FFFF
         rng = random.Random(seed)
         np_rng = np.random.default_rng(seed)
 
-        if self.sessions and (not self.single_hits or rng.random() < 0.6):
+        if self.sessions and (not self.single_hits or rng.random() < self.session_ratio):
             targets = self._slice_from_session(rng)
         else:
             targets = self._render_groove_from_hits(rng, np_rng)

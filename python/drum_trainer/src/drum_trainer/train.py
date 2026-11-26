@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 
 from drum_trainer.dataset import StemGMD6Dataset
@@ -163,10 +164,11 @@ def train_model(
     lr: float = 8e-4,
     base_channels: int = 32,
     seed: int = 42,
+    init_ckpt: Path | None = None,
+    session_ratio: float = 0.80,
 ) -> dict:
     torch.manual_seed(seed)
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    print(f"[trainer] device={device} stemgmd={stemgmd_root}", flush=True)
 
     train_ds = StemGMD6Dataset(
         stemgmd_root,
@@ -174,6 +176,7 @@ def train_model(
         segment_sec=segment_sec,
         samples_per_epoch=train_samples,
         seed=seed,
+        session_ratio=session_ratio,
     )
     val_ds = StemGMD6Dataset(
         stemgmd_root,
@@ -181,6 +184,12 @@ def train_model(
         segment_sec=segment_sec,
         samples_per_epoch=val_samples,
         seed=seed + 999,
+        session_ratio=session_ratio,
+    )
+    print(
+        f"[trainer] device={device} stemgmd={stemgmd_root} train_sessions={len(train_ds.sessions)} "
+        f"val_sessions={len(val_ds.sessions)} train_hit_kits={len(train_ds.single_hits)} val_hit_kits={len(val_ds.single_hits)}",
+        flush=True,
     )
 
     # AGENTS.md: strictly num_workers=0 and pin_memory=False on macOS Apple Silicon unified memory
@@ -200,7 +209,16 @@ def train_model(
     )
 
     cfg = DrumSeparatorConfig(base_channels=base_channels)
-    model = DrumMaskNet6(cfg).to(device)
+    if init_ckpt is not None and init_ckpt.is_file():
+        cfg_file = init_ckpt.with_suffix(".json")
+        if cfg_file.is_file():
+            cfg = DrumSeparatorConfig.from_json(cfg_file.read_text(encoding="utf-8"))
+        model = DrumMaskNet6(cfg).to(device)
+        model.load_state_dict(load_file(str(init_ckpt), device="cpu"))
+        print(f"[trainer] Warm-started weights from {init_ckpt}", flush=True)
+    else:
+        model = DrumMaskNet6(cfg).to(device)
+
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
@@ -212,6 +230,15 @@ def train_model(
 
     best_sdr = -999.0
     best_per_stem: dict[str, float] = {}
+    if init_ckpt is not None and init_ckpt.is_file():
+        base_sdr, base_per_stem = evaluate_validation_sdr(model, val_loader, device, window_main)
+        print(
+            f"[epoch 00/{epochs}] baseline val_mean_sdr={base_sdr:.2f}dB per_stem={base_per_stem}",
+            flush=True,
+        )
+        best_sdr = base_sdr
+        best_per_stem = base_per_stem
+        save_model_safetensors(model, out_ckpt)
     t_start = time.time()
 
     for epoch in range(1, epochs + 1):
@@ -280,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=8e-4)
     parser.add_argument("--base-channels", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--init-ckpt", type=Path, default=None)
+    parser.add_argument("--session-ratio", type=float, default=0.80)
     args = parser.parse_args(argv)
 
     train_model(
@@ -293,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
         lr=args.lr,
         base_channels=args.base_channels,
         seed=args.seed,
+        init_ckpt=args.init_ckpt,
+        session_ratio=args.session_ratio,
     )
     return 0
 

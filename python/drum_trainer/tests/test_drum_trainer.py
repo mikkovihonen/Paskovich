@@ -90,3 +90,55 @@ def test_stemgmd_dataset_strict_kit_split_and_trainer_step(tmp_path: Path) -> No
     assert ckpt.is_file()
     assert ckpt.with_suffix(".json").is_file()
     assert len(report["sha256"]) == 64
+
+
+def test_stemgmd_eval_session_tree_indexing_and_warm_start(tmp_path: Path) -> None:
+    sess_root = tmp_path / "StemGMD" / "audio" / "drummer1" / "eval_session"
+    for kit, freq_base in ((TRAIN_KITS[0], 60.0), (VAL_KITS[0], 70.0)):
+        for piece, mult in (
+            ("kick", 1.0),
+            ("snare", 4.0),
+            ("low_tom", 1.6),
+            ("hi_tom", 2.8),
+            ("hihat_closed", 55.0),
+            ("ride", 35.0),
+            ("crash_left", 25.0),
+        ):
+            _write_synthetic_hit(sess_root / kit / piece / "1_funk-groove1_120_beat_4-4.wav", freq_base * mult, dur_s=0.9)
+            _write_synthetic_hit(sess_root / kit / piece / "2_rock-groove2_110_beat_4-4.wav", freq_base * mult * 1.05, dur_s=0.9)
+
+    train_ds = StemGMD6Dataset(tmp_path, split="train", segment_sec=0.8, samples_per_epoch=4, seed=13)
+    val_ds = StemGMD6Dataset(tmp_path, split="val", segment_sec=0.8, samples_per_epoch=2, seed=14)
+    assert len(train_ds.sessions) == 2
+    assert len(val_ds.sessions) == 2
+    assert all(s.kit == TRAIN_KITS[0] for s in train_ds.sessions)
+    assert all(s.kit == VAL_KITS[0] for s in val_ds.sessions)
+
+    ckpt1 = tmp_path / "stage1.safetensors"
+    ckpt2 = tmp_path / "stage2.safetensors"
+    train_model(
+        tmp_path,
+        ckpt1,
+        epochs=1,
+        batch_size=2,
+        train_samples=4,
+        val_samples=2,
+        segment_sec=0.8,
+        base_channels=8,
+        seed=21,
+    )
+    report2 = train_model(
+        tmp_path,
+        ckpt2,
+        epochs=1,
+        batch_size=2,
+        train_samples=4,
+        val_samples=2,
+        segment_sec=0.8,
+        base_channels=8,
+        seed=22,
+        init_ckpt=ckpt1,
+        session_ratio=1.0,
+    )
+    assert ckpt2.is_file()
+    assert len(report2["sha256"]) == 64
