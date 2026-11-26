@@ -41,8 +41,8 @@ Paskovich runs **100% offline** on macOS Apple Silicon (designed for M2 Max / 64
 
 | Stage | Engine / Model | Role |
 |---|---|---|
-| **Full-Mix Stems** | `BS-RoFormer` (PyTorch MPS) | 6-stem separation (`vocals`, `drums`, `bass`, `guitar`, `piano`, `other`) |
-| **Drum Demixing** | `LarsNet` (5-stem U-Net) | Isolates `kick`, `snare`, `hi-hat`, `toms`, and `cymbals` |
+| **Full-Mix Stems** | `htdemucs_6s` (`MIT`) / optional `BS-RoFormer` | 6-stem separation (`vocals`, `drums`, `bass`, `guitar`, `piano`, `other`) |
+| **Drum Demixing** | Clean-room 6-stem `DrumMaskNet6` (`StemGMD`) | Isolates `kick`, `snare`, `toms`, `hihat`, `ride`, and `crash` |
 | **Beat & Tempo Drift** | `Beat This!` (DBN-free) | Tracks rigid electronic grids and expressive live acoustic rubato |
 | **Song Structure** | `all-in-one-mlx` (Apple MLX) | Detects movement boundaries (`intro`, `verse`, `chorus`, `drop`, `bridge`, `outro`) |
 | **Pitch Contour & Chords** | `Basic Pitch` + Chroma | Extracts harmonic rhythm, tension arcs, and relative pitch contours (discarding raw melodies) |
@@ -70,8 +70,10 @@ Ableton Live collapses standard plugin MIDI outputs to a single channel. To driv
 ### Prerequisites
 - macOS on Apple Silicon
 - Rust 1.92+ and `cargo-truce`
-- Python 3.14 managed via `uv`
-- `ffmpeg`
+- Python 3.14 managed via `uv` (`ffmpeg` is built cleanly from pinned sources for packaging)
+
+### License
+Paskovich is licensed under the **Mozilla Public License Version 2.0 (`MPL-2.0`)** (see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)).
 
 ### Setup & Build
 ```bash

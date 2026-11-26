@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+from importlib import resources
 from pathlib import Path
 
 import jsonschema
@@ -41,7 +42,13 @@ GOLDEN_PATH = REPO_ROOT / "tests" / "fixtures" / "golden_blueprint.json"
 
 @pytest.fixture(scope="module")
 def schema_validator() -> jsonschema.Draft202012Validator:
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    schema_text = SCHEMA_PATH.read_text(encoding="utf-8")
+    packaged_schema = resources.files("groove_analyzer").joinpath("data/song_blueprint.schema.json")
+    assert packaged_schema.is_file(), "Packaged schema resource missing inside groove_analyzer/data"
+    assert packaged_schema.read_text(encoding="utf-8") == schema_text, (
+        "Packaged song_blueprint.schema.json drifted from authoritative schema/song_blueprint.schema.json"
+    )
+    schema = json.loads(schema_text)
     jsonschema.Draft202012Validator.check_schema(schema)
     return jsonschema.Draft202012Validator(schema)
 

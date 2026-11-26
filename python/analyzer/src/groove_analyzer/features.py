@@ -388,18 +388,235 @@ def _measure_decay_ms(audio_mono: np.ndarray, sr: int, onset_s: float, next_onse
     return float((decay_samples / sr) * 1000.0)
 
 
+def _estimate_tom_fundamental_hz(
+    audio_mono: np.ndarray,
+    sr: int,
+    onset_s: float,
+    next_onset_s: float | None,
+) -> float:
+    """Estimate dominant tom shell fundamental frequency in 45-360 Hz via parabolic FFT peak."""
+    start_idx = max(0, int((onset_s - 0.004) * sr))
+    max_samples = int(0.160 * sr)
+    if next_onset_s is not None:
+        max_samples = min(
+            max_samples, max(int(0.035 * sr), int((next_onset_s - onset_s) * sr))
+        )
+    end_idx = min(len(audio_mono), start_idx + max_samples)
+    seg = audio_mono[start_idx:end_idx]
+    if len(seg) < 256:
+        return 110.0
+
+    seg = seg.astype(np.float64, copy=False) - float(np.mean(seg))
+    # Suppress sub-40Hz DC/rumble step artifacts without touching real 48-320 Hz tom fundamentals.
+    try:
+        from scipy.signal import butter, sosfilt
+
+        sos = butter(2, 42.0, btype="highpass", fs=float(sr), output="sos")
+        seg = sosfilt(sos, seg)
+    except Exception:
+        pass
+    win = np.hanning(len(seg))
+    n_fft = 16384
+    spec = np.abs(np.fft.rfft(seg * win, n=n_fft))
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+
+    lo_bin = int(np.searchsorted(freqs, 46.0, side="left"))
+    hi_bin = int(np.searchsorted(freqs, 360.0, side="right")) - 1
+    if hi_bin <= lo_bin:
+        return 110.0
+
+    band = spec[lo_bin : hi_bin + 1]
+    if float(np.max(band)) <= 1e-9:
+        return 110.0
+
+    rel_idx = int(np.argmax(band))
+    bin_idx = lo_bin + rel_idx
+    delta = 0.0
+    if 0 < bin_idx < len(spec) - 1:
+        alpha = float(spec[bin_idx - 1])
+        beta = float(spec[bin_idx])
+        gamma = float(spec[bin_idx + 1])
+        denom = alpha - 2.0 * beta + gamma
+        if abs(denom) > 1e-12:
+            delta = float(np.clip(0.5 * (alpha - gamma) / denom, -0.5, 0.5))
+
+    df = sr / float(n_fft)
+    return float(np.clip((bin_idx + delta) * df, 45.0, 360.0))
+
+
+def _kmeans_1d_deterministic(
+    values: Sequence[float], k: int
+) -> tuple[list[float], list[int], float]:
+    """Deterministically cluster sorted-order 1D semitone values into k ascending centroids."""
+    lo, hi = min(values), max(values)
+    if k <= 1 or abs(hi - lo) < 1e-9:
+        center = sum(values) / float(len(values))
+        sse = sum((v - center) ** 2 for v in values)
+        return [center], [0] * len(values), sse
+
+    centroids = [lo + (hi - lo) * (i / float(k - 1)) for i in range(k)]
+    assignments = [0] * len(values)
+    for _ in range(24):
+        new_assign = [
+            min(range(k), key=lambda c: (abs(v - centroids[c]), c)) for v in values
+        ]
+        if new_assign == assignments and _ > 0:
+            break
+        assignments = new_assign
+        for c in range(k):
+            members = [v for v, a in zip(values, assignments) if a == c]
+            if members:
+                centroids[c] = sum(members) / float(len(members))
+
+    # Drop empty clusters and canonicalize centroid order ascending
+    populated = sorted(
+        (centroids[c], [i for i, a in enumerate(assignments) if a == c])
+        for c in range(k)
+        if any(a == c for a in assignments)
+    )
+    final_centroids = [c for c, _ in populated]
+    final_assign = [0] * len(values)
+    for new_idx, (_, idxs) in enumerate(populated):
+        for i in idxs:
+            final_assign[i] = new_idx
+    sse = sum((values[i] - final_centroids[final_assign[i]]) ** 2 for i in range(len(values)))
+    return final_centroids, final_assign, sse
+
+
+def _midi_to_hz(midi_val: float) -> float:
+    return float(440.0 * (2.0 ** ((midi_val - 69.0) / 12.0)))
+
+
+def _role_for_single_tom_hz(f0_hz: float) -> StemRole:
+    if f0_hz < 88.0:
+        return StemRole.DRUM_TOM_LOW
+    if f0_hz <= 135.0:
+        return StemRole.DRUM_TOM_MID
+    return StemRole.DRUM_TOM_HI
+
+
+def _classify_tom_hits(
+    hits_with_f0: Sequence[tuple[float, float, float, float]],
+) -> list[StemRole]:
+    """Map tom `(t_s, pk, dec_ms, f0_hz)` hits deterministically to LOW/MID/HI roles."""
+    if not hits_with_f0:
+        return []
+    semis = [69.0 + 12.0 * math.log2(max(20.0, h[3]) / 440.0) for h in hits_with_f0]
+    span = max(semis) - min(semis)
+    if len(hits_with_f0) == 1 or span < 2.5:
+        median_hz = float(np.median([h[3] for h in hits_with_f0]))
+        role = _role_for_single_tom_hz(median_hz)
+        return [role] * len(hits_with_f0)
+
+    _, _, sse1 = _kmeans_1d_deterministic(semis, 1)
+    c2, a2, sse2 = _kmeans_1d_deterministic(semis, 2)
+    min_gap2 = min((c2[i + 1] - c2[i] for i in range(len(c2) - 1)), default=0.0)
+    if len(c2) < 2 or min_gap2 < 2.2 or sse2 > 0.72 * max(sse1, 1e-9):
+        median_hz = float(np.median([h[3] for h in hits_with_f0]))
+        role = _role_for_single_tom_hz(median_hz)
+        return [role] * len(hits_with_f0)
+
+    c3, a3, sse3 = _kmeans_1d_deterministic(semis, 3)
+    min_gap3 = min((c3[i + 1] - c3[i] for i in range(len(c3) - 1)), default=0.0)
+    if (
+        len(c3) == 3
+        and span >= 4.8
+        and min_gap3 >= 2.2
+        and (sse3 <= 0.45 * max(sse2, 1e-9) or (span >= 5.5 and sse3 <= 0.60 * max(sse2, 1e-9)))
+    ):
+        role_by_cluster = (
+            StemRole.DRUM_TOM_LOW,
+            StemRole.DRUM_TOM_MID,
+            StemRole.DRUM_TOM_HI,
+        )
+        return [role_by_cluster[idx] for idx in a3]
+
+    c0_hz, c1_hz = _midi_to_hz(c2[0]), _midi_to_hz(c2[1])
+    gap_st = c2[1] - c2[0]
+    if c0_hz < 95.0 and (gap_st >= 6.5 or c1_hz >= 138.0):
+        role_pair = (StemRole.DRUM_TOM_LOW, StemRole.DRUM_TOM_HI)
+    elif c0_hz < 95.0:
+        role_pair = (StemRole.DRUM_TOM_LOW, StemRole.DRUM_TOM_MID)
+    else:
+        role_pair = (StemRole.DRUM_TOM_MID, StemRole.DRUM_TOM_HI)
+    return [role_pair[idx] for idx in a2]
+
+
+def _gate_audio_to_hit_windows(
+    audio_mono: np.ndarray,
+    sr: int,
+    bucket_hits: Sequence[tuple[float, float, float]],
+    all_onset_times: Sequence[float],
+) -> np.ndarray:
+    """Extract waveform energy attributable to a sub-stem's onset windows."""
+    gated = np.zeros_like(audio_mono)
+    next_lookup = {float(t): (float(all_onset_times[i + 1]) if i + 1 < len(all_onset_times) else None)
+                   for i, t in enumerate(all_onset_times)}
+    for t_s, _, _ in bucket_hits:
+        s0 = max(0, int((t_s - 0.005) * sr))
+        max_end = t_s + 0.350
+        nxt = next_lookup.get(float(t_s))
+        if nxt is not None:
+            max_end = min(max_end, max(t_s + 0.030, nxt - 0.003))
+        s1 = min(len(audio_mono), int(max_end * sr))
+        if s1 > s0:
+            gated[s0:s1] = audio_mono[s0:s1]
+    return gated
+
+
+def _append_percussive_stem(
+    raw_stems: list[dict],
+    raw_energy_map: dict[str, dict[str, tuple[float, float, float]]],
+    *,
+    stem_id: str,
+    role: StemRole,
+    midi_note: int,
+    hits: Sequence[tuple[float, float, float]],
+    max_peak: float,
+    stem_audio: np.ndarray,
+    sr: int,
+    grid: BeatGrid,
+    section_spans_sec: Sequence[tuple[str, float, float]],
+) -> None:
+    if not hits:
+        return
+    events = _build_drum_events(hits, max_peak, grid)
+    hit_times = [h[0] for h in hits]
+    per_sec, overall_raw = _compute_stem_section_raw_features(
+        stem_audio, sr, hit_times, section_spans_sec
+    )
+    raw_energy_map[stem_id] = per_sec
+    raw_stems.append(
+        {
+            "id": stem_id,
+            "role": role,
+            "domain": StemDomain.PERCUSSIVE,
+            "register_low": midi_note,
+            "register_high": midi_note,
+            "events": events,
+            "overall_raw": overall_raw,
+        }
+    )
+
+
 def extract_drum_stems(
     drum_wavs: dict[str, Path],
     grid: BeatGrid,
     section_spans_sec: Sequence[tuple[str, float, float]],
 ) -> tuple[list[dict], dict[str, dict[str, tuple[float, float, float]]]]:
-    """Extract drum sub-stem RhythmicEvents, classifying closed vs open hi-hats (> 140 ms decay)."""
+    """Extract drum sub-stem RhythmicEvents: kick, snare, low/mid/hi toms, closed/open hi-hats, ride, and crash."""
     sr = 44100
     role_map = {
         "kick": ("kick_1", StemRole.DRUM_KICK, 36),
         "snare": ("snare_1", StemRole.DRUM_SNARE, 38),
-        "toms": ("toms_1", StemRole.DRUM_TOM_MID, 45),
-        "cymbals": ("cymbals_1", StemRole.DRUM_CRASH, 49),
+        "ride": ("ride_1", StemRole.DRUM_RIDE, 51),
+        "crash": ("crash_1", StemRole.DRUM_CRASH, 49),
+        "cymbals": ("crash_1", StemRole.DRUM_CRASH, 49),
+    }
+    tom_specs = {
+        StemRole.DRUM_TOM_LOW: ("tom_low_1", 41),
+        StemRole.DRUM_TOM_MID: ("tom_mid_1", 45),
+        StemRole.DRUM_TOM_HI: ("tom_hi_1", 48),
     }
     raw_stems: list[dict] = []
     raw_energy_map: dict[str, dict[str, tuple[float, float, float]]] = {}
@@ -411,7 +628,7 @@ def extract_drum_stems(
         mono = np.mean(data, axis=1) if data.ndim > 1 else data
         if file_sr != sr:
             mono = librosa.resample(mono, orig_sr=file_sr, target_sr=sr)
-        if float(np.max(np.abs(mono))) < 2e-3:
+        if float(np.max(np.abs(mono))) < 2e-3 or float(np.sqrt(np.mean(np.square(mono)))) < 4e-4:
             continue
 
         onset_times = librosa.onset.onset_detect(
@@ -449,43 +666,71 @@ def extract_drum_stems(
                 buckets[role][2].append((float(t_s), pk, dec_ms))
 
             for role, (stem_id, midi_note, hits) in buckets.items():
-                if not hits:
-                    continue
-                events = _build_drum_events(hits, max_peak, grid)
-                hit_times = [h[0] for h in hits]
-                per_sec, overall_raw = _compute_stem_section_raw_features(
-                    mono, sr, hit_times, section_spans_sec
+                _append_percussive_stem(
+                    raw_stems,
+                    raw_energy_map,
+                    stem_id=stem_id,
+                    role=role,
+                    midi_note=midi_note,
+                    hits=hits,
+                    max_peak=max_peak,
+                    stem_audio=mono,
+                    sr=sr,
+                    grid=grid,
+                    section_spans_sec=section_spans_sec,
                 )
-                raw_energy_map[stem_id] = per_sec
-                raw_stems.append(
-                    {
-                        "id": stem_id,
-                        "role": role,
-                        "domain": StemDomain.PERCUSSIVE,
-                        "register_low": midi_note,
-                        "register_high": midi_note,
-                        "events": events,
-                        "overall_raw": overall_raw,
-                    }
+        elif sub_name == "toms":
+            hits_with_f0 = []
+            for idx, (t_s, pk, dec_ms) in enumerate(zip(onset_times, peaks, decays_ms)):
+                next_t = float(onset_times[idx + 1]) if idx + 1 < len(onset_times) else None
+                f0_hz = _estimate_tom_fundamental_hz(mono, sr, float(t_s), next_t)
+                hits_with_f0.append((float(t_s), pk, dec_ms, f0_hz))
+
+            assigned_roles = _classify_tom_hits(hits_with_f0)
+            tom_buckets: dict[StemRole, list[tuple[float, float, float]]] = {
+                role: [] for role in tom_specs
+            }
+            for (t_s, pk, dec_ms, _), role in zip(hits_with_f0, assigned_roles):
+                tom_buckets[role].append((t_s, pk, dec_ms))
+
+            active_roles = [r for r, h in tom_buckets.items() if h]
+            all_onsets_f = [float(t) for t in onset_times]
+            for role in active_roles:
+                stem_id, midi_note = tom_specs[role]
+                hits = tom_buckets[role]
+                stem_audio = (
+                    mono
+                    if len(active_roles) == 1
+                    else _gate_audio_to_hit_windows(mono, sr, hits, all_onsets_f)
+                )
+                _append_percussive_stem(
+                    raw_stems,
+                    raw_energy_map,
+                    stem_id=stem_id,
+                    role=role,
+                    midi_note=midi_note,
+                    hits=hits,
+                    max_peak=max_peak,
+                    stem_audio=stem_audio,
+                    sr=sr,
+                    grid=grid,
+                    section_spans_sec=section_spans_sec,
                 )
         elif sub_name in role_map:
             stem_id, role, midi_note = role_map[sub_name]
             hits = list(zip((float(t) for t in onset_times), peaks, decays_ms))
-            events = _build_drum_events(hits, max_peak, grid)
-            per_sec, overall_raw = _compute_stem_section_raw_features(
-                mono, sr, [float(t) for t in onset_times], section_spans_sec
-            )
-            raw_energy_map[stem_id] = per_sec
-            raw_stems.append(
-                {
-                    "id": stem_id,
-                    "role": role,
-                    "domain": StemDomain.PERCUSSIVE,
-                    "register_low": midi_note,
-                    "register_high": midi_note,
-                    "events": events,
-                    "overall_raw": overall_raw,
-                }
+            _append_percussive_stem(
+                raw_stems,
+                raw_energy_map,
+                stem_id=stem_id,
+                role=role,
+                midi_note=midi_note,
+                hits=hits,
+                max_peak=max_peak,
+                stem_audio=mono,
+                sr=sr,
+                grid=grid,
+                section_spans_sec=section_spans_sec,
             )
 
     return raw_stems, raw_energy_map

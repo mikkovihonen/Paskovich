@@ -1,0 +1,25 @@
+[project]
+name = "drum-trainer"
+version = "0.1.0"
+description = "Clean-room MPL-2.0 6-stem drum separation trainer on StemGMD (CC-BY 4.0)"
+license = "MPL-2.0"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "groove-analyzer",
+    "numpy>=2.0",
+    "safetensors>=0.4",
+    "scipy>=1.14",
+    "soundfile>=0.13",
+    "torch>=2.6",
+]
+
+[project.scripts]
+drum-trainer = "drum_trainer.train:main"
+fetch-stemgmd = "drum_trainer.fetch_stemgmd:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/drum_trainer"]

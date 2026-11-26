@@ -3,7 +3,7 @@ name = "groove-macos-drag"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
 
 [dependencies]
 groove-ir = { path = "../groove-ir" }

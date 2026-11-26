@@ -74,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_p.add_argument(
         "--fast",
         action="store_true",
-        help="Use htdemucs_6s (MLX) instead of BS-RoFormer 6-stem separation.",
+        help="Force htdemucs_6s (MIT) 6-stem separation even if an optional BS-RoFormer checkpoint is configured.",
     )
     analyze_p.add_argument(
         "--seed",

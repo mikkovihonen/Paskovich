@@ -5,8 +5,9 @@ cd "$(dirname "$0")/.."
 
 export HF_HUB_OFFLINE=1
 
-echo "== [1/6] Python Analyzer Tests (uv / Python 3.14) =="
+echo "== [1/6] Python Analyzer & Clean-Room Trainer Tests (uv / Python 3.14) =="
 uv run --directory python/analyzer python -m pytest
+PYTHONPATH="${PWD}/python/drum_trainer/src" uv run --directory python/analyzer python -m pytest ../drum_trainer/tests
 
 echo "== [2/6] Workspace Rust Unit & Integration Tests (default) =="
 cargo test

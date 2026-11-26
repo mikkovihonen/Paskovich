@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from importlib import resources
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -21,6 +22,7 @@ import pyloudnorm as pyln
 import soundfile as sf
 import torch
 
+from groove_analyzer.drum_separator import DrumSeparator6
 from groove_analyzer.features import (
     build_beat_grid,
     extract_drum_stems,
@@ -29,7 +31,6 @@ from groove_analyzer.features import (
     finalize_sections_and_stems,
     snap_sections_to_downbeats,
 )
-from groove_analyzer.larsnet_model import LARSNET_STEM_CONFIGS, LarsNetSeparator
 from groove_analyzer.model_manager import DEFAULT_MODELS_DIR, verify_local_models
 from groove_analyzer.models import (
     DrumLayout,
@@ -67,15 +68,45 @@ def _mps_cleanup() -> None:
             pass
 
 
+def resolve_bundled_ffmpeg() -> Path:
+    """Resolve the bundled LGPL arm64 ffmpeg binary strictly without using host PATH."""
+    env_ff = os.environ.get("PASKOVICH_FFMPEG")
+    if env_ff:
+        cand = Path(env_ff).expanduser()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+        raise FileNotFoundError(
+            f"PASKOVICH_FFMPEG does not point to an executable ffmpeg binary: {cand}"
+        )
+
+    candidates = [
+        Path(sys.executable).resolve().parent / "ffmpeg",
+        Path(__file__).resolve().parents[4]
+        / "target"
+        / "dist"
+        / "ffmpeg-stage"
+        / "bin"
+        / "ffmpeg",
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    raise FileNotFoundError(
+        "Bundled arm64 ffmpeg binary missing; run `scripts/build_ffmpeg_macos.sh` "
+        "or set PASKOVICH_FFMPEG."
+    )
+
+
 def _ingest_and_normalize(
     input_audio: Path,
     norm_wav_path: Path,
 ) -> tuple[str, float, float | None]:
-    """Decode input audio via ffmpeg to 44.1 kHz stereo float32 WAV and compute SHA-256 + LUFS."""
+    """Decode input audio via bundled ffmpeg to 44.1 kHz stereo float32 WAV and compute SHA-256 + LUFS."""
     source_sha = _sha256_file(input_audio)
     norm_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = resolve_bundled_ffmpeg()
     cmd = [
-        "ffmpeg",
+        str(ffmpeg_bin),
         "-y",
         "-v",
         "error",
@@ -118,55 +149,16 @@ def _ingest_and_normalize(
 
 
 def _separate_6_stems_bs_roformer(
-    input_dir: Path,
+    norm_wav_path: Path,
     stems_out_dir: Path,
     manifest: dict[str, dict[str, str]],
 ) -> dict[str, Path]:
-    from bs_roformer.clean_api import BSRoformerSession
+    from groove_analyzer.bs_roformer_adapter import separate_stems_bs_roformer
 
     bs_info = manifest["bs_roformer"]
     ckpt_path = Path(bs_info["ckpt"])
     cfg_path = Path(bs_info["config"])
-
-    raw_out = stems_out_dir / "_raw"
-    raw_out.mkdir(parents=True, exist_ok=True)
-
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    session: BSRoformerSession | None = None
-    try:
-        session = BSRoformerSession(
-            model_name="roformer-model-bs-roformer-sw-by-jarredou",
-            model_path=ckpt_path,
-            config_path=cfg_path,
-            device=device,
-            progress=False,
-        )
-        session.load()
-        out_manifest = session.infer(
-            input_dir,
-            store_dir=raw_out,
-            verbose=False,
-            output_format="wav_float32",
-        )
-    finally:
-        if session is not None:
-            try:
-                session.close()
-            except Exception:
-                pass
-        _mps_cleanup()
-
-    stem_paths: dict[str, Path] = {}
-    for out_file in out_manifest.outputs:
-        oid = out_file.output_id.lower()
-        if oid in CANONICAL_6_STEMS:
-            dest = stems_out_dir / f"{oid}.wav"
-            shutil.move(str(out_file.output_path), str(dest))
-            stem_paths[oid] = dest
-
-    if "drums" not in stem_paths:
-        raise RuntimeError("BS-RoFormer 6-stem separation did not produce drums stem")
-    return stem_paths
+    return separate_stems_bs_roformer(norm_wav_path, stems_out_dir, ckpt_path, cfg_path)
 
 
 def _separate_6_stems_fast_demucs(
@@ -223,25 +215,26 @@ def _separate_6_stems_fast_demucs(
     return stem_paths
 
 
-def _separate_drums_larsnet(
+def _separate_drums_6s(
     drums_wav: Path,
     drum_out_dir: Path,
     manifest: dict[str, dict[str, str]],
 ) -> dict[str, Path]:
     drum_out_dir.mkdir(parents=True, exist_ok=True)
-    lars_manifest = manifest["larsnet"]
-    stem_checkpoints = {stem: Path(lars_manifest[stem]) for stem in LARSNET_STEM_CONFIGS}
+    ds_info = manifest["drum_separator"]
+    ckpt_path = Path(ds_info["ckpt"])
+    cfg_path = Path(ds_info["config"]) if ds_info.get("config") else None
 
-    audio, sr = sf.read(drums_wav, dtype="float32")
+    audio, _sr = sf.read(drums_wav, dtype="float32")
     if audio.ndim == 1:
         audio = np.stack([audio, audio], axis=1)
     tensor = torch.from_numpy(audio.T.copy())
 
-    larsnet = LarsNetSeparator(stem_checkpoints, wiener_filter=True, wiener_exponent=1.0)
+    separator = DrumSeparator6(ckpt_path, cfg_path)
     try:
-        stems = larsnet.separate(tensor)
+        stems = separator.separate(tensor)
     finally:
-        del larsnet
+        del separator
         _mps_cleanup()
 
     out_paths: dict[str, Path] = {}
@@ -362,13 +355,13 @@ def run_analysis(
                 "Separating the wheat from your mixdown...",
             )
             stems_6_dir = job_root / "stems_6"
-            if fast_mode:
-                stem_6_paths = _separate_6_stems_fast_demucs(norm_wav, stems_6_dir)
+            if not fast_mode and manifest.get("bs_roformer"):
+                stem_6_paths = _separate_6_stems_bs_roformer(norm_wav, stems_6_dir, manifest)
             else:
-                stem_6_paths = _separate_6_stems_bs_roformer(input_sub, stems_6_dir, manifest)
+                stem_6_paths = _separate_6_stems_fast_demucs(norm_wav, stems_6_dir)
 
             emit("drums", 0.42, "Isolating percussion before the Maestro loses patience...")
-            drum_sub_paths = _separate_drums_larsnet(
+            drum_sub_paths = _separate_drums_6s(
                 stem_6_paths["drums"], job_root / "drum_stems", manifest
             )
 
@@ -454,15 +447,18 @@ def run_analysis(
                 ),
             )
 
-            # Validate against schema if accessible on disk
-            schema_candidate = Path(__file__).resolve().parents[4] / "schema" / "song_blueprint.schema.json"
-            if schema_candidate.is_file():
-                import jsonschema
+            # Validate against packaged schema resource (fallback to workspace repo schema)
+            import jsonschema
 
+            pkg_schema = resources.files("groove_analyzer").joinpath("data/song_blueprint.schema.json")
+            if pkg_schema.is_file():
+                schema = json.loads(pkg_schema.read_text(encoding="utf-8"))
+            else:
+                schema_candidate = Path(__file__).resolve().parents[4] / "schema" / "song_blueprint.schema.json"
                 schema = json.loads(schema_candidate.read_text(encoding="utf-8"))
-                jsonschema.Draft202012Validator(schema).validate(
-                    blueprint.model_dump(mode="json")
-                )
+            jsonschema.Draft202012Validator(schema).validate(
+                blueprint.model_dump(mode="json")
+            )
 
             out_blueprint_json.parent.mkdir(parents=True, exist_ok=True)
             tmp_out = out_blueprint_json.with_suffix(".json.tmp")

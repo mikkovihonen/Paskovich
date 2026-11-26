@@ -1,0 +1,373 @@
+"""StemGMD (CC-BY 4.0) 6-stem dataset loader and expressive acoustic groove mixer.
+
+Maps StemGMD's 9 isolated drum stems strictly onto 6 target stems:
+  kick, snare, toms, hihat, ride, crash
+
+Strictly isolates training kits from validation kits so validation SDR and
+hihat-vs-ride-vs-crash crosstalk metrics measure genuine cross-kit generalization.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+import soundfile as sf
+import torch
+from scipy.signal import fftconvolve
+from torch.utils.data import Dataset
+
+from groove_analyzer.drum_separator import DRUM_STEMS_6
+
+TRAIN_KITS: tuple[str, ...] = (
+    "bluebird",
+    "brooklyn",
+    "detroit_garage",
+    "east_bay",
+    "heavy",
+    "motown_revisited",
+    "portland",
+    "retro_rock",
+)
+VAL_KITS: tuple[str, ...] = ("roots", "socal")
+
+# Map raw StemGMD piece filename prefixes to our 6 canonical target stems
+STEMGMD_PIECE_TO_TARGET: dict[str, str] = {
+    "kick": "kick",
+    "snare": "snare",
+    "hi_tom": "toms",
+    "mid_tom": "toms",
+    "low_tom": "toms",
+    "floor_tom": "toms",
+    "hihat_closed": "hihat",
+    "hihat_open": "hihat",
+    "ride": "ride",
+    "crash_left": "crash",
+    "crash_right": "crash",
+    "crash": "crash",
+}
+
+
+def _read_stereo_44k(wav_path: Path) -> np.ndarray:
+    data, sr = sf.read(wav_path, dtype="float32")
+    if data.ndim == 1:
+        data = np.stack([data, data], axis=1)
+    elif data.shape[1] > 2:
+        data = data[:, :2]
+    if sr != 44100:
+        raise ValueError(f"Expected 44100 Hz WAV, got {sr} in {wav_path}")
+    return data.T.astype(np.float32, copy=False)  # (2, samples)
+
+
+def _trim_silence_tail(wav: np.ndarray, thresh: float = 1e-4) -> np.ndarray:
+    env = np.max(np.abs(wav), axis=0)
+    nz = np.where(env > thresh)[0]
+    if len(nz) == 0:
+        return wav[:, :4096]
+    end = min(wav.shape[1], int(nz[-1]) + 2048)
+    return wav[:, : max(2048, end)]
+
+
+def _normalize_hit(wav: np.ndarray) -> np.ndarray:
+    peak = float(np.max(np.abs(wav)))
+    if peak < 1e-6:
+        return wav
+    return wav / peak
+
+
+@dataclass
+class StemGMDSessionGroup:
+    """Multi-track StemGMD recording folder keyed by kit + stem files."""
+
+    kit: str
+    stems: dict[str, list[Path]]
+
+
+class StemGMD6Dataset(Dataset):
+    """Generates `(mixture_2xN, targets_6x2xN)` training/validation examples.
+
+    Supports both:
+      1. `StemGMD_eval_session` / full `StemGMD` multi-track recordings (random slices +
+         stem gain augmentation), and
+      2. Expressive groove mixtures synthesized cleanly from `StemGMD_single_hits`
+         (with hi-hat open-hit chokes, overlapping crash/ride/hi-hat phrases, tom fills,
+         stereo panning jitter, optional room tail convolution, and tonal-bleed noise).
+    """
+
+    def __init__(
+        self,
+        stemgmd_root: Path,
+        *,
+        split: str = "train",
+        segment_sec: float = 3.0,
+        samples_per_epoch: int = 1024,
+        seed: int = 20261126,
+    ) -> None:
+        super().__init__()
+        self.root = Path(stemgmd_root)
+        self.sr = 44100
+        self.segment_len = int(round(segment_sec * self.sr))
+        self.samples_per_epoch = samples_per_epoch
+        self.split = split
+        self.base_seed = seed
+        self.epoch = 0
+
+        allowed_kits = set(TRAIN_KITS if split == "train" else VAL_KITS)
+
+        # 1. Load isolated single hits grouped by kit -> raw_piece -> list[np.ndarray (2, L)]
+        self.single_hits: dict[str, dict[str, list[np.ndarray]]] = {}
+        hits_dir = self.root / "StemGMD_single_hits"
+        if hits_dir.is_dir():
+            for kit_dir in sorted(p for p in hits_dir.iterdir() if p.is_dir()):
+                kit_name = kit_dir.name
+                if kit_name not in allowed_kits:
+                    continue
+                pieces: dict[str, list[np.ndarray]] = {}
+                for wav_path in sorted(kit_dir.glob("*.wav")):
+                    piece = wav_path.stem.rsplit("-", 1)[0]
+                    if piece not in STEMGMD_PIECE_TO_TARGET:
+                        continue
+                    arr = _trim_silence_tail(_read_stereo_44k(wav_path))
+                    pieces.setdefault(piece, []).append(arr)
+                if pieces:
+                    self.single_hits[kit_name] = pieces
+
+        # 2. Index extracted full session directories (eval_session or full StemGMD)
+        self.sessions: list[StemGMDSessionGroup] = []
+        for sub_name in ("StemGMD_eval_session", "StemGMD"):
+            sub_dir = self.root / sub_name
+            if not sub_dir.is_dir():
+                continue
+            self._index_session_tree(sub_dir, allowed_kits)
+
+        if not self.single_hits and not self.sessions:
+            raise FileNotFoundError(
+                f"No StemGMD audio found for split={split!r} under {self.root}"
+            )
+
+    def _index_session_tree(self, base_dir: Path, allowed_kits: set[str]) -> None:
+        # Recursively find leaf directories containing stem WAVs belonging to allowed_kits
+        for dirpath in sorted({p.parent for p in base_dir.rglob("*.wav")}):
+            parts = set(dirpath.parts)
+            kit_match = next((k for k in allowed_kits if k in parts), None)
+            if kit_match is None:
+                # Try matching kit prefix in parent folder names
+                for part in dirpath.parts:
+                    for k in allowed_kits:
+                        if part == k or part.startswith(f"{k}_") or part.endswith(f"_{k}"):
+                            kit_match = k
+                            break
+                    if kit_match:
+                        break
+            if kit_match is None:
+                continue
+            by_target: dict[str, list[Path]] = {}
+            for wav_path in sorted(dirpath.glob("*.wav")):
+                stem_key = wav_path.stem.lower()
+                mapped = None
+                for prefix, target in STEMGMD_PIECE_TO_TARGET.items():
+                    if prefix in stem_key:
+                        mapped = target
+                        break
+                if mapped:
+                    by_target.setdefault(mapped, []).append(wav_path)
+            if len(by_target) >= 3:
+                self.sessions.append(StemGMDSessionGroup(kit=kit_match, stems=by_target))
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return self.samples_per_epoch
+
+    def _place_hit(
+        self,
+        buf: np.ndarray,
+        hit: np.ndarray,
+        start_sample: int,
+        gain: float,
+        pan_bias: float = 0.0,
+    ) -> None:
+        if start_sample >= buf.shape[1]:
+            return
+        avail = buf.shape[1] - start_sample
+        n = min(avail, hit.shape[1])
+        if n <= 0:
+            return
+        left_g = gain * (1.0 - max(0.0, pan_bias) * 0.35)
+        right_g = gain * (1.0 - max(0.0, -pan_bias) * 0.35)
+        buf[0, start_sample : start_sample + n] += hit[0, :n] * left_g
+        buf[1, start_sample : start_sample + n] += hit[1, :n] * right_g
+
+    def _render_groove_from_hits(self, rng: random.Random, np_rng: np.random.Generator) -> np.ndarray:
+        kit = rng.choice(sorted(self.single_hits.keys()))
+        pieces = self.single_hits[kit]
+        targets = np.zeros((len(DRUM_STEMS_6), 2, self.segment_len), dtype=np.float32)
+        stem_idx = {name: i for i, name in enumerate(DRUM_STEMS_6)}
+
+        bpm = rng.uniform(76.0, 162.0)
+        step_sec = (60.0 / bpm) / 4.0  # 16th-note grid
+        step_samples = max(1, int(round(step_sec * self.sr)))
+        n_steps = max(8, self.segment_len // step_samples)
+        jitter_max = int(0.012 * self.sr)
+
+        def pick(piece_names: Iterable[str]) -> np.ndarray | None:
+            avail = [p for p in piece_names if p in pieces]
+            if not avail:
+                return None
+            return rng.choice(pieces[rng.choice(avail)])
+
+        # Choose metallic top-layer pattern: hihat only, ride only, OR overlapping hihat+ride+crash
+        top_mode = rng.choices(
+            ("hihat", "ride", "both_overlap", "crash_accent"),
+            weights=(0.35, 0.25, 0.25, 0.15),
+        )[0]
+
+        hh_buf = targets[stem_idx["hihat"]]
+        last_open_hh_end = 0
+
+        for step in range(n_steps):
+            base_t = step * step_samples + rng.randint(-jitter_max, jitter_max)
+            base_t = max(0, min(self.segment_len - 1, base_t))
+            beat_phase = step % 16
+
+            # 1. Kick (four-on-floor / breakbeat syncopations)
+            kick_prob = 0.85 if beat_phase in (0, 8) else (0.55 if beat_phase in (6, 10, 14) else 0.14)
+            if rng.random() < kick_prob:
+                if (w := pick(("kick",))) is not None:
+                    self._place_hit(targets[stem_idx["kick"]], w, base_t, rng.uniform(0.65, 1.15))
+
+            # 2. Snare (backbeat + ghost notes)
+            snare_prob = 0.90 if beat_phase in (4, 12) else (0.28 if beat_phase in (7, 9, 15) else 0.08)
+            if rng.random() < snare_prob:
+                if (w := pick(("snare",))) is not None:
+                    g = rng.uniform(0.75, 1.15) if beat_phase in (4, 12) else rng.uniform(0.25, 0.55)
+                    self._place_hit(targets[stem_idx["snare"]], w, base_t, g)
+
+            # 3. Toms (fills & accents)
+            tom_prob = 0.48 if step >= n_steps - 4 else 0.14
+            if rng.random() < tom_prob:
+                if (w := pick(("hi_tom", "mid_tom", "low_tom"))) is not None:
+                    self._place_hit(
+                        targets[stem_idx["toms"]],
+                        w,
+                        base_t,
+                        rng.uniform(0.50, 1.0),
+                        pan_bias=rng.uniform(-0.7, 0.7),
+                    )
+
+            # 4. Hi-hats with real acoustic choke envelope when closed_hh hits after open_hh
+            if top_mode in ("hihat", "both_overlap", "crash_accent"):
+                is_offbeat_8th = beat_phase % 4 == 2
+                hh_prob = 0.85 if (beat_phase % 2 == 0) else 0.42
+                if rng.random() < hh_prob:
+                    open_hit = is_offbeat_8th and rng.random() < 0.25
+                    piece = "hihat_open" if open_hit else "hihat_closed"
+                    if (w := pick((piece, "hihat_closed"))) is not None:
+                        if not open_hit and base_t < last_open_hh_end:
+                            # Apply fast 18ms choke fade on ringing open hat tail
+                            choke_len = min(int(0.018 * self.sr), self.segment_len - base_t)
+                            fade = np.linspace(1.0, 0.0, choke_len, dtype=np.float32)
+                            hh_buf[:, base_t : base_t + choke_len] *= fade
+                            hh_buf[:, base_t + choke_len : min(self.segment_len, last_open_hh_end)] *= 0.05
+                        g = rng.uniform(0.45, 0.95)
+                        self._place_hit(hh_buf, w, base_t, g, pan_bias=rng.uniform(-0.6, 0.6))
+                        if open_hit:
+                            last_open_hh_end = min(self.segment_len, base_t + w.shape[1])
+
+            # 5. Ride cymbal (steady 8th / quarter groove + skips)
+            if top_mode in ("ride", "both_overlap"):
+                ride_prob = 0.82 if (beat_phase % 2 == 0) else 0.25
+                if rng.random() < ride_prob:
+                    if (w := pick(("ride",))) is not None:
+                        g = rng.uniform(0.55, 1.05) if (beat_phase % 4 == 0) else rng.uniform(0.35, 0.75)
+                        self._place_hit(
+                            targets[stem_idx["ride"]],
+                            w,
+                            base_t,
+                            g,
+                            pan_bias=rng.uniform(-0.7, 0.7),
+                        )
+
+            # 6. Crash cymbal (downbeat crashes overlapping hi-hats / ride)
+            crash_prob = 0.75 if (step == 0 and top_mode in ("crash_accent", "both_overlap")) else (
+                0.28 if beat_phase == 0 else 0.03
+            )
+            if rng.random() < crash_prob:
+                if (w := pick(("crash_left", "crash_right", "crash"))) is not None:
+                    self._place_hit(
+                        targets[stem_idx["crash"]],
+                        w,
+                        base_t,
+                        rng.uniform(0.55, 1.05),
+                        pan_bias=rng.uniform(-0.6, 0.6),
+                    )
+
+        # Optional subtle shared acoustic room reflection across kit stems
+        if rng.random() < 0.35:
+            ir_len = int(0.09 * self.sr)
+            t_axis = np.linspace(0.0, 1.0, ir_len, dtype=np.float32)
+            ir = (np_rng.standard_normal(ir_len).astype(np.float32) * np.exp(-9.0 * t_axis)) * 0.045
+            ir[0] = 1.0
+            for idx in range(targets.shape[0]):
+                if float(np.max(np.abs(targets[idx]))) > 1e-5:
+                    for ch in range(2):
+                        conv = fftconvolve(targets[idx, ch], ir, mode="full")[: self.segment_len]
+                        targets[idx, ch] = conv.astype(np.float32)
+
+        return targets
+
+    def _slice_from_session(self, rng: random.Random) -> np.ndarray:
+        sess = rng.choice(self.sessions)
+        targets = np.zeros((len(DRUM_STEMS_6), 2, self.segment_len), dtype=np.float32)
+        stem_idx = {name: i for i, name in enumerate(DRUM_STEMS_6)}
+
+        # Probe length from first available stem
+        any_path = next(iter(sess.stems.values()))[0]
+        info = sf.info(any_path)
+        max_start = max(0, int(info.frames) - self.segment_len)
+        start = rng.randint(0, max_start) if max_start > 0 else 0
+
+        for target_name, paths in sess.stems.items():
+            if target_name not in stem_idx:
+                continue
+            t_buf = targets[stem_idx[target_name]]
+            for p in paths:
+                gain = rng.uniform(0.7, 1.2)
+                seg, sr = sf.read(
+                    p,
+                    start=start,
+                    frames=self.segment_len,
+                    dtype="float32",
+                    always_2d=True,
+                )
+                if sr != self.sr:
+                    continue
+                arr = seg[:, :2].T if seg.shape[1] >= 2 else np.repeat(seg[:, :1].T, 2, axis=0)
+                n = min(self.segment_len, arr.shape[1])
+                t_buf[:, :n] += arr[:, :n] * gain
+        return targets
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        seed = (self.base_seed + self.epoch * 1_000_003 + idx * 97_919) & 0xFFFF_FFFF
+        rng = random.Random(seed)
+        np_rng = np.random.default_rng(seed)
+
+        if self.sessions and (not self.single_hits or rng.random() < 0.6):
+            targets = self._slice_from_session(rng)
+        else:
+            targets = self._render_groove_from_hits(rng, np_rng)
+
+        # Normalize mixture peak cleanly below clipping while keeping stem ratios intact
+        mix = targets.sum(axis=0)
+        peak = float(np.max(np.abs(mix)))
+        if peak > 1e-4:
+            scale = rng.uniform(0.55, 0.95) / peak
+            targets = targets * scale
+            mix = targets.sum(axis=0)
+
+        return torch.from_numpy(mix.copy()), torch.from_numpy(targets.copy())

@@ -1,0 +1,277 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.paskovich/schemas/song_blueprint.schema.json",
+  "title": "SongBlueprint",
+  "description": "Immutable ML-analyzed musical blueprint paired with a deterministic MIDI generation recipe.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "source_meta",
+    "tempo_map",
+    "sections",
+    "harmonic_grid",
+    "stems",
+    "generation_recipe"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "const": "1.0.0"
+    },
+    "source_meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "filename",
+        "sha256",
+        "duration_sec",
+        "sample_rate",
+        "detected_key",
+        "detected_scale",
+        "median_bpm",
+        "tempo_stability"
+      ],
+      "properties": {
+        "filename": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "duration_sec": { "type": "number", "exclusiveMinimum": 0 },
+        "sample_rate": { "type": "integer", "minimum": 8000 },
+        "detected_key": {
+          "type": "string",
+          "enum": ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+        },
+        "detected_scale": {
+          "type": "string",
+          "enum": ["major", "minor", "dorian", "phrygian", "lydian", "mixolydian", "locrian", "harmonic_minor", "melodic_minor"]
+        },
+        "median_bpm": { "type": "number", "minimum": 20.0, "maximum": 300.0 },
+        "tempo_stability": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "integrated_lufs": { "type": ["number", "null"] }
+      }
+    },
+    "tempo_map": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bar", "beat", "time_sec", "bpm", "time_sig"],
+        "properties": {
+          "bar": { "type": "integer", "minimum": 1 },
+          "beat": { "type": "number", "minimum": 1.0 },
+          "time_sec": { "type": "number", "minimum": 0.0 },
+          "bpm": { "type": "number", "minimum": 20.0, "maximum": 300.0 },
+          "time_sig": {
+            "type": "array",
+            "prefixItems": [
+              { "type": "integer", "minimum": 1, "maximum": 16 },
+              { "type": "integer", "enum": [2, 4, 8, 16] }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      }
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label",
+          "start_bar",
+          "end_bar",
+          "energy_score",
+          "energy_tier",
+          "per_stem_energy"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": {
+            "type": "string",
+            "enum": ["intro", "verse", "pre_chorus", "chorus", "drop", "bridge", "breakdown", "solo", "outro", "other"]
+          },
+          "start_bar": { "type": "integer", "minimum": 1 },
+          "end_bar": { "type": "integer", "minimum": 2 },
+          "energy_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "energy_tier": { "$ref": "#/$defs/EnergyTier" },
+          "per_stem_energy": {
+            "type": "object",
+            "additionalProperties": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+          }
+        }
+      }
+    },
+    "harmonic_grid": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bar", "beat", "duration_beats", "degree", "quality", "tension"],
+        "properties": {
+          "bar": { "type": "integer", "minimum": 1 },
+          "beat": { "type": "number", "minimum": 1.0 },
+          "duration_beats": { "type": "number", "exclusiveMinimum": 0.0 },
+          "degree": { "type": "integer", "minimum": 1, "maximum": 7 },
+          "accidental": { "type": "integer", "minimum": -1, "maximum": 1, "default": 0 },
+          "quality": {
+            "type": "string",
+            "enum": ["maj", "min", "dim", "aug", "sus2", "sus4", "dom7", "maj7", "min7", "power"]
+          },
+          "tension": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+        }
+      }
+    },
+    "stems": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "role",
+          "domain",
+          "overall_energy",
+          "energy_tier",
+          "peak_section_id",
+          "register_midi_low",
+          "register_midi_high",
+          "events"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "role": { "$ref": "#/$defs/StemRole" },
+          "domain": { "type": "string", "enum": ["percussive", "tonal"] },
+          "overall_energy": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "energy_tier": { "$ref": "#/$defs/EnergyTier" },
+          "peak_section_id": { "type": "string", "minLength": 1 },
+          "register_midi_low": { "type": "integer", "minimum": 0, "maximum": 127 },
+          "register_midi_high": { "type": "integer", "minimum": 0, "maximum": 127 },
+          "events": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/RhythmicEvent" }
+          }
+        }
+      }
+    },
+    "generation_recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "prng_algo",
+        "seed",
+        "seed_slot",
+        "target_track_count",
+        "drum_layout",
+        "tempo_mode",
+        "target_bpm",
+        "target_key",
+        "target_scale",
+        "groove_fidelity",
+        "harmonic_divergence",
+        "melodic_mutation",
+        "hardware_profile"
+      ],
+      "properties": {
+        "prng_algo": { "type": "string", "const": "chacha8" },
+        "seed": { "type": "integer", "minimum": 0 },
+        "seed_slot": { "type": "integer", "minimum": 0, "maximum": 127 },
+        "target_track_count": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "drum_layout": {
+          "type": "string",
+          "enum": ["consolidated_gm", "consolidated_mc707", "split_kit"]
+        },
+        "tempo_mode": {
+          "type": "string",
+          "enum": ["host_sync", "source_tempo_map"]
+        },
+        "target_bpm": { "type": "number", "minimum": 20.0, "maximum": 300.0 },
+        "target_key": {
+          "type": "string",
+          "enum": ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+        },
+        "target_scale": {
+          "type": "string",
+          "enum": ["major", "minor", "dorian", "phrygian", "lydian", "mixolydian", "locrian", "harmonic_minor", "melodic_minor"]
+        },
+        "groove_fidelity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "harmonic_divergence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "melodic_mutation": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "hardware_profile": { "type": "string", "minLength": 1 },
+        "track_overrides": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["track_index", "midi_channel", "muted"],
+            "properties": {
+              "track_index": { "type": "integer", "minimum": 0, "maximum": 15 },
+              "midi_channel": { "type": "integer", "minimum": 1, "maximum": 16 },
+              "muted": { "type": "boolean" },
+              "custom_label": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "EnergyTier": {
+      "type": "string",
+      "enum": ["Low", "Mid", "High", "Peak"]
+    },
+    "StemRole": {
+      "type": "string",
+      "enum": [
+        "drum_kick",
+        "drum_snare",
+        "drum_clap",
+        "drum_closed_hh",
+        "drum_open_hh",
+        "drum_tom_low",
+        "drum_tom_mid",
+        "drum_tom_hi",
+        "drum_crash",
+        "drum_ride",
+        "drum_perc",
+        "bass",
+        "harmony_keys",
+        "harmony_guitar",
+        "harmony_pad",
+        "lead_melody",
+        "vocal_melody",
+        "other"
+      ]
+    },
+    "RhythmicEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bar",
+        "beat_pos",
+        "microtiming_ratio",
+        "duration_beats",
+        "velocity",
+        "accent_weight"
+      ],
+      "properties": {
+        "bar": { "type": "integer", "minimum": 1 },
+        "beat_pos": { "type": "number", "minimum": 1.0 },
+        "microtiming_ratio": { "type": "number", "minimum": -0.5, "maximum": 0.5 },
+        "duration_beats": { "type": "number", "exclusiveMinimum": 0.0 },
+        "velocity": { "type": "integer", "minimum": 1, "maximum": 127 },
+        "accent_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "contour_step": { "type": ["integer", "null"], "minimum": -24, "maximum": 24 },
+        "pitch_register_norm": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "poly_group_id": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    }
+  }
+}

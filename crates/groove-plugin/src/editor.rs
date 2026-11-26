@@ -13,7 +13,9 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind,
     TextFormat, Vec2,
 };
-use groove_analyzer_bridge::{AnalyzerConfig, AnalyzerEvent, AnalyzerJobHandle, spawn_analysis};
+use groove_analyzer_bridge::{
+    AnalyzerConfig, AnalyzerEvent, AnalyzerJobHandle, resolve_bundle_resources_dir, spawn_analysis,
+};
 use groove_ir::{EnergyTier, PitchClass, ScaleKind};
 use groove_macos_drag::{is_supported_audio_path, materialize_drag_midi};
 use groove_midi::{
@@ -255,29 +257,12 @@ pub fn knob_tooltip(param_id: P) -> &'static str {
     }
 }
 
-fn resolve_analyzer_dir() -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("GROOVE_ANALYZER_DIR") {
-        let p = PathBuf::from(env_dir);
-        if p.join("pyproject.toml").is_file() {
-            return Some(p);
-        }
-    }
+static BUNDLE_ADDR_MARKER: u8 = 0;
+
+fn resolve_plugin_analyzer_config() -> Option<AnalyzerConfig> {
     let workspace_dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/analyzer");
-    if workspace_dev.join("pyproject.toml").is_file() {
-        return Some(workspace_dev);
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let installed =
-            PathBuf::from(home).join("Library/Application Support/Paskovich/python/analyzer");
-        if installed.join("pyproject.toml").is_file() {
-            return Some(installed);
-        }
-    }
-    let cwd_rel = PathBuf::from("python/analyzer");
-    if cwd_rel.join("pyproject.toml").is_file() {
-        return Some(cwd_rel);
-    }
-    None
+    let bundle_resources = resolve_bundle_resources_dir(&BUNDLE_ADDR_MARKER);
+    AnalyzerConfig::resolve_for_plugin(Some(&workspace_dev), bundle_resources.as_deref())
 }
 
 /// Draw the minimalist monochrome-brass monocle + handlebar mustache emblem via `egui::Painter`
@@ -542,11 +527,10 @@ impl GrooveUi {
         if let Some(prev) = self.active_job.take() {
             prev.cancel();
         }
-        let Some(analyzer_dir) = resolve_analyzer_dir() else {
+        let Some(cfg) = resolve_plugin_analyzer_config() else {
             self.status_override = Some(MSG_ERR_FAILED_OR_CANCELLED.to_string());
             return;
         };
-        let cfg = AnalyzerConfig::new(analyzer_dir);
         match spawn_analysis(&cfg, audio_path) {
             Ok(job) => {
                 let initial_msg = maestro_stage_message("ingest", "");

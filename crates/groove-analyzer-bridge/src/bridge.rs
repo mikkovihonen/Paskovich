@@ -47,37 +47,251 @@ pub enum AnalyzerEvent {
     Failed(String),
 }
 
-/// Configuration for invoking the offline `uv` Python analyzer sidecar.
+/// Analyzer sidecar execution strategy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnalyzerRuntime {
+    /// Development workspace invocation via `uv run --directory <analyzer_dir> groove-analyzer ...`.
+    Uv {
+        uv_executable: PathBuf,
+        analyzer_dir: PathBuf,
+    },
+    /// Packaged standalone invocation via `<python_executable> -m groove_analyzer.cli ...` (no `uv`).
+    DirectPython { python_executable: PathBuf },
+}
+
+/// Configuration for invoking the offline Python analyzer sidecar.
 #[derive(Debug, Clone)]
 pub struct AnalyzerConfig {
-    pub uv_executable: PathBuf,
-    pub analyzer_dir: PathBuf,
+    pub runtime: AnalyzerRuntime,
     pub models_dir: PathBuf,
+    pub ffmpeg_executable: Option<PathBuf>,
     pub fast_mode: bool,
     pub offline: bool,
     pub extra_env: BTreeMap<String, String>,
 }
 
 impl AnalyzerConfig {
-    /// Construct a default config pointing to `analyzer_dir` and `~/Library/Application Support/Paskovich/models`.
+    /// Construct a workspace `uv` config pointing to `analyzer_dir` and resolved models dir.
     #[must_use]
     pub fn new(analyzer_dir: impl Into<PathBuf>) -> Self {
         Self {
-            uv_executable: PathBuf::from("uv"),
-            analyzer_dir: analyzer_dir.into(),
+            runtime: AnalyzerRuntime::Uv {
+                uv_executable: resolve_uv_executable(),
+                analyzer_dir: analyzer_dir.into(),
+            },
             models_dir: default_models_dir(),
+            ffmpeg_executable: None,
             fast_mode: false,
             offline: true,
             extra_env: BTreeMap::new(),
         }
     }
+
+    /// Construct a standalone embedded-Python config (no `uv` required).
+    #[must_use]
+    pub fn direct_python(python_executable: impl Into<PathBuf>) -> Self {
+        let python = python_executable.into();
+        let ffmpeg_executable = python
+            .parent()
+            .map(|bin| bin.join("ffmpeg"))
+            .filter(|p| p.is_file());
+        Self {
+            runtime: AnalyzerRuntime::DirectPython {
+                python_executable: python,
+            },
+            models_dir: default_models_dir(),
+            ffmpeg_executable,
+            fast_mode: false,
+            offline: true,
+            extra_env: BTreeMap::new(),
+        }
+    }
+
+    /// Resolve runtime and models directory for shipped plugins or local dev checkouts.
+    ///
+    /// Priority order for runtime:
+    /// 1. `PASKOVICH_PYTHON` env override (`DirectPython`)
+    /// 2. `PASKOVICH_ANALYZER_DIR` / `GROOVE_ANALYZER_DIR` env override (`Uv`)
+    /// 3. User runtime: `~/Library/Application Support/Paskovich/runtime/bin/python3.14`
+    /// 4. Bundle resources runtime: `<bundle_resources>/runtime/bin/python3.14`
+    /// 5. System shared runtime: `/Library/Application Support/Paskovich/runtime/bin/python3.14`
+    /// 6. Developer workspace checkouts (`workspace_analyzer_hint` or `./python/analyzer`)
+    #[must_use]
+    pub fn resolve_for_plugin(
+        workspace_analyzer_hint: Option<&Path>,
+        bundle_resources: Option<&Path>,
+    ) -> Option<Self> {
+        let models_dir = resolve_models_dir(bundle_resources);
+
+        if let Some(py) = std::env::var_os("PASKOVICH_PYTHON").map(PathBuf::from)
+            && py.is_file()
+        {
+            let mut cfg = Self::direct_python(py);
+            cfg.models_dir = models_dir;
+            return Some(cfg);
+        }
+
+        for env_key in ["PASKOVICH_ANALYZER_DIR", "GROOVE_ANALYZER_DIR"] {
+            if let Some(dir) = std::env::var_os(env_key).map(PathBuf::from)
+                && dir.join("pyproject.toml").is_file()
+            {
+                let mut cfg = Self::new(dir);
+                cfg.models_dir = models_dir;
+                return Some(cfg);
+            }
+        }
+
+        let mut packaged_python_candidates = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            packaged_python_candidates.push(
+                home.join("Library/Application Support/Paskovich/runtime/bin/python3.14"),
+            );
+        }
+        if let Some(res) = bundle_resources {
+            packaged_python_candidates.push(res.join("runtime/bin/python3.14"));
+        }
+        packaged_python_candidates.push(PathBuf::from(
+            "/Library/Application Support/Paskovich/runtime/bin/python3.14",
+        ));
+
+        for candidate in packaged_python_candidates {
+            if candidate.is_file() {
+                let mut cfg = Self::direct_python(candidate);
+                cfg.models_dir = models_dir;
+                return Some(cfg);
+            }
+        }
+
+        if let Some(dev_dir) = workspace_analyzer_hint
+            && dev_dir.join("pyproject.toml").is_file()
+        {
+            let mut cfg = Self::new(dev_dir);
+            cfg.models_dir = models_dir;
+            return Some(cfg);
+        }
+
+        let cwd_rel = PathBuf::from("python/analyzer");
+        if cwd_rel.join("pyproject.toml").is_file() {
+            let mut cfg = Self::new(cwd_rel);
+            cfg.models_dir = models_dir;
+            return Some(cfg);
+        }
+
+        None
+    }
 }
 
-/// Resolve `~/Library/Application Support/Paskovich/models`.
+fn resolve_uv_executable() -> PathBuf {
+    if let Some(env_uv) = std::env::var_os("PASKOVICH_UV").map(PathBuf::from)
+        && env_uv.is_file()
+    {
+        return env_uv;
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("uv");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let local_uv = home.join(".local/bin/uv");
+        if local_uv.is_file() {
+            return local_uv;
+        }
+    }
+    PathBuf::from("uv")
+}
+
+/// Resolve `<bundle>.{clap,vst3,component,app}/Contents/Resources` from an in-binary static marker.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn resolve_bundle_resources_dir<T: Sync>(marker: &'static T) -> Option<PathBuf> {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    #[repr(C)]
+    struct DlInfo {
+        fname: *const c_char,
+        fbase: *mut c_void,
+        sname: *const c_char,
+        saddr: *mut c_void,
+    }
+
+    unsafe extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    }
+
+    let mut info = DlInfo {
+        fname: std::ptr::null(),
+        fbase: std::ptr::null_mut(),
+        sname: std::ptr::null(),
+        saddr: std::ptr::null_mut(),
+    };
+    let addr = std::ptr::from_ref(marker).cast::<c_void>();
+    // SAFETY: `addr` points to a `'static` item inside the loaded image and `info` is valid stack memory.
+    let ok = unsafe { dladdr(addr, &raw mut info) };
+    if ok == 0 || info.fname.is_null() {
+        return None;
+    }
+    // SAFETY: macOS `dladdr` sets `fname` to a valid NUL-terminated static path when returning non-zero.
+    let fname = unsafe { CStr::from_ptr(info.fname) }.to_str().ok()?;
+    let bin_path = Path::new(fname);
+    let macos_dir = bin_path.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    Some(contents_dir.join("Resources"))
+}
+
+/// Stub returning `None` on non-macOS hosts.
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn resolve_bundle_resources_dir<T: Sync>(_marker: &'static T) -> Option<PathBuf> {
+    None
+}
+
+/// Resolve the active offline models directory in priority order:
+/// 1. `PASKOVICH_MODELS_DIR` / `GROOVE_MODELS_DIR`
+/// 2. `~/Library/Application Support/Paskovich/models` (when `models_manifest.json` exists)
+/// 3. `<bundle_resources>/models` (when `models_manifest.json` exists)
+/// 4. `/Library/Application Support/Paskovich/models` (when `models_manifest.json` exists)
+/// 5. Fallback default: `~/Library/Application Support/Paskovich/models`
+#[must_use]
+pub fn resolve_models_dir(bundle_resources: Option<&Path>) -> PathBuf {
+    for env_key in ["PASKOVICH_MODELS_DIR", "GROOVE_MODELS_DIR"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            return PathBuf::from(val);
+        }
+    }
+
+    let user_dir = std::env::var_os("HOME")
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
+        .join("Library/Application Support/Paskovich/models");
+    if user_dir.join("models_manifest.json").is_file() {
+        return user_dir;
+    }
+
+    if let Some(res) = bundle_resources {
+        let bundled = res.join("models");
+        if bundled.join("models_manifest.json").is_file() {
+            return bundled;
+        }
+    }
+
+    let system_dir = PathBuf::from("/Library/Application Support/Paskovich/models");
+    if system_dir.join("models_manifest.json").is_file() {
+        return system_dir;
+    }
+
+    user_dir
+}
+
+/// Resolve default offline models directory (`resolve_models_dir(None)`).
 #[must_use]
 pub fn default_models_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    home.join("Library/Application Support/Paskovich/models")
+    resolve_models_dir(None)
 }
 
 /// Fully resolved subprocess invocation used internally (and testable in unit tests).
@@ -230,17 +444,15 @@ fn read_stdout_ndjson(
     })
 }
 
-fn build_uv_command(
+/// Build the exact subprocess invocation (`DirectPython` or `Uv`) for an analysis job.
+#[must_use]
+pub fn build_analyzer_command(
     config: &AnalyzerConfig,
     input_audio: &Path,
     out_json: &Path,
     work_dir: &Path,
 ) -> AnalyzerCommand {
-    let mut args = vec![
-        "run".to_string(),
-        "--directory".to_string(),
-        config.analyzer_dir.display().to_string(),
-        "groove-analyzer".to_string(),
+    let common_args = vec![
         "analyze".to_string(),
         input_audio.display().to_string(),
         "--out".to_string(),
@@ -251,20 +463,51 @@ fn build_uv_command(
         config.models_dir.display().to_string(),
         "--progress-ndjson".to_string(),
     ];
-    if config.fast_mode {
-        args.push("--fast".to_string());
-    }
 
-    let mut env = config.extra_env.clone();
+    let mut env = BTreeMap::new();
     env.insert("PYTHONUNBUFFERED".to_string(), "1".to_string());
     if config.offline {
         env.insert("HF_HUB_OFFLINE".to_string(), "1".to_string());
+        env.insert("TRANSFORMERS_OFFLINE".to_string(), "1".to_string());
+    }
+
+    let (program, mut args, current_dir) = match &config.runtime {
+        AnalyzerRuntime::Uv {
+            uv_executable,
+            analyzer_dir,
+        } => {
+            let mut uv_args = vec![
+                "run".to_string(),
+                "--directory".to_string(),
+                analyzer_dir.display().to_string(),
+                "groove-analyzer".to_string(),
+            ];
+            uv_args.extend(common_args);
+            (uv_executable.clone(), uv_args, Some(analyzer_dir.clone()))
+        }
+        AnalyzerRuntime::DirectPython { python_executable } => {
+            env.insert("PYTHONNOUSERSITE".to_string(), "1".to_string());
+            env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+            let mut py_args = vec!["-m".to_string(), "groove_analyzer.cli".to_string()];
+            py_args.extend(common_args);
+            (python_executable.clone(), py_args, None)
+        }
+    };
+
+    if config.fast_mode {
+        args.push("--fast".to_string());
+    }
+    if let Some(ffmpeg) = &config.ffmpeg_executable {
+        env.insert("PASKOVICH_FFMPEG".to_string(), ffmpeg.display().to_string());
+    }
+    for (k, v) in &config.extra_env {
+        env.insert(k.clone(), v.clone());
     }
 
     AnalyzerCommand {
-        program: config.uv_executable.clone(),
+        program,
         args,
-        current_dir: Some(config.analyzer_dir.clone()),
+        current_dir,
         env,
     }
 }
@@ -413,7 +656,7 @@ fn run_sidecar_worker(
     }
 }
 
-/// Spawn a dedicated, cancellable OS thread running `uv run groove-analyzer analyze`.
+/// Spawn a dedicated, cancellable OS thread running the configured Python ML analyzer.
 ///
 /// # Errors
 /// Returns [`BridgeError`] if `input_audio` is missing, the unique UUID workdir cannot be created,
@@ -427,7 +670,7 @@ pub fn spawn_analysis(
     }
     let (work_dir, _job_id) = create_isolated_work_dir()?;
     let out_json = work_dir.join("blueprint.json");
-    let cmd = build_uv_command(config, input_audio, &out_json, &work_dir);
+    let cmd = build_analyzer_command(config, input_audio, &out_json, &work_dir);
     spawn_analysis_internal(cmd, out_json, work_dir)
 }
 

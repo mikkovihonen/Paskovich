@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use groove_analyzer_bridge::{
-    AnalyzerCommand, AnalyzerConfig, AnalyzerEvent, BridgeError, default_models_dir,
-    spawn_analysis, spawn_analysis_with_command,
+    AnalyzerCommand, AnalyzerConfig, AnalyzerEvent, AnalyzerRuntime, BridgeError,
+    build_analyzer_command, default_models_dir, resolve_models_dir, spawn_analysis,
+    spawn_analysis_with_command,
 };
 use groove_ir::{SongBlueprint, StemDomain};
 use groove_midi::{ExportScope, export_smf_bytes, validate_smf_bytes};
@@ -234,4 +235,50 @@ fn bridge_end_to_end_offline_python_ml_to_smf() {
     let smf = export_smf_bytes(&arr, &ExportScope::FullSong).expect("export SMF");
     let inspection = validate_smf_bytes(&smf).expect("validate SMF from analyzed blueprint");
     assert!(inspection.note_on_count > 0);
+}
+
+#[test]
+fn direct_python_command_uses_sanitized_env_and_bundled_ffmpeg() {
+    let tmp = std::env::temp_dir().join(format!("paskovich_bridge_cfg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let bin_dir = tmp.join("runtime/bin");
+    let bundle_res = tmp.join("Plugin.clap/Contents/Resources");
+    let bundled_models = bundle_res.join("models");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&bundled_models).expect("mkdir models");
+    let py = bin_dir.join("python3.14");
+    let ff = bin_dir.join("ffmpeg");
+    std::fs::write(&py, "").expect("touch py");
+    std::fs::write(&ff, "").expect("touch ffmpeg");
+    std::fs::write(bundled_models.join("models_manifest.json"), "{}").expect("touch manifest");
+
+    let mut cfg = AnalyzerConfig::direct_python(&py);
+    assert_eq!(cfg.ffmpeg_executable.as_deref(), Some(ff.as_path()));
+    assert!(matches!(cfg.runtime, AnalyzerRuntime::DirectPython { .. }));
+
+    // Ensure resolve_models_dir finds bundle_resources/models when no env override matches
+    let resolved = resolve_models_dir(Some(&bundle_res));
+    // If host user already has ~/Library/Application Support/Paskovich/models/models_manifest.json,
+    // user dir wins cleanly over bundle dir; otherwise bundle_resources/models wins.
+    assert!(resolved.ends_with("models"));
+
+    cfg.models_dir = bundled_models.clone();
+    let cmd = build_analyzer_command(
+        &cfg,
+        Path::new("/tmp/in.wav"),
+        Path::new("/tmp/out.json"),
+        Path::new("/tmp/work"),
+    );
+    assert_eq!(cmd.program, py);
+    assert_eq!(&cmd.args[0..3], &["-m", "groove_analyzer.cli", "analyze"]);
+    assert_eq!(cmd.env.get("PYTHONNOUSERSITE").map(String::as_str), Some("1"));
+    assert_eq!(cmd.env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+    assert_eq!(cmd.env.get("HF_HUB_OFFLINE").map(String::as_str), Some("1"));
+    assert_eq!(
+        cmd.env.get("PASKOVICH_FFMPEG").map(String::as_str),
+        Some(ff.to_string_lossy().as_ref())
+    );
+    assert!(cmd.current_dir.is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

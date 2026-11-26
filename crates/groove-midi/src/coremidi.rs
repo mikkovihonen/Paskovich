@@ -555,32 +555,42 @@ fn open_connection(
     target: &CoreMidiPortTarget,
     virtual_name: &str,
 ) -> (Option<MidiOutputConnection>, String) {
-    let Ok(midi_out) = MidiOutput::new("Paskovich") else {
-        return (None, "coremidi-unavailable".to_string());
-    };
+    let mut last_err = "coremidi-unavailable";
+    for attempt in 0..4 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(30));
+        }
+        let Ok(midi_out) = MidiOutput::new("Paskovich") else {
+            last_err = "coremidi-unavailable";
+            continue;
+        };
 
-    if let CoreMidiPortTarget::HardwareNameContains(needle) = target {
-        let lower = needle.to_ascii_lowercase();
-        let ports = midi_out.ports();
-        if let Some(matched) = ports.into_iter().find(|p| {
-            midi_out
-                .port_name(p)
-                .is_ok_and(|name| name.to_ascii_lowercase().contains(&lower))
-        }) {
-            let resolved_name = midi_out
-                .port_name(&matched)
-                .unwrap_or_else(|_| needle.clone());
-            if let Ok(conn) = midi_out.connect(&matched, "Paskovich-Out") {
-                return (Some(conn), resolved_name);
+        if let CoreMidiPortTarget::HardwareNameContains(needle) = target {
+            let lower = needle.to_ascii_lowercase();
+            let ports = midi_out.ports();
+            if let Some(matched) = ports.into_iter().find(|p| {
+                midi_out
+                    .port_name(p)
+                    .is_ok_and(|name| name.to_ascii_lowercase().contains(&lower))
+            }) {
+                let resolved_name = midi_out
+                    .port_name(&matched)
+                    .unwrap_or_else(|_| needle.clone());
+                if let Ok(conn) = midi_out.connect(&matched, "Paskovich-Out") {
+                    return (Some(conn), resolved_name);
+                }
+                return open_connection(&CoreMidiPortTarget::VirtualDefault, virtual_name);
             }
-            return open_connection(&CoreMidiPortTarget::VirtualDefault, virtual_name);
+        }
+
+        match midi_out.create_virtual(virtual_name) {
+            Ok(conn) => return (Some(conn), virtual_name.to_string()),
+            Err(_) => {
+                last_err = "coremidi-virtual-error";
+            }
         }
     }
-
-    match midi_out.create_virtual(virtual_name) {
-        Ok(conn) => (Some(conn), virtual_name.to_string()),
-        Err(_) => (None, "coremidi-virtual-error".to_string()),
-    }
+    (None, last_err.to_string())
 }
 
 fn emit_wire(conn: Option<&mut MidiOutputConnection>, shared: &SharedState, bytes: &[u8]) {

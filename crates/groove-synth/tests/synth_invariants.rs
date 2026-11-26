@@ -5,7 +5,7 @@ use groove_ir::{
     RhythmicEvent, SCHEMA_VERSION, ScaleKind, Section, SectionLabel, SongBlueprint, SourceMeta,
     Stem, StemRole, TempoMode, TempoPoint,
 };
-use groove_synth::compile_arrangement;
+use groove_synth::{MidiEventKind, compile_arrangement};
 
 fn make_stem(id: &str, role: StemRole, energy: f64, lo: u8, hi: u8, events: Vec<RhythmicEvent>) -> Stem {
     Stem {
@@ -268,4 +268,58 @@ fn parameter_controls_deterministically_vary_timing_harmony_and_melody() {
     let slice = arr_loose.events_in_tick_range(0, 3840 * 4);
     assert!(!slice.is_empty());
     assert!(slice.windows(2).all(|w| w[0].tick <= w[1].tick));
+}
+
+#[test]
+fn three_tom_stems_group_and_emit_distinct_midi_notes() {
+    let mut bp = rich_12_stem_blueprint(14, DrumLayout::SplitKit);
+    bp.stems.retain(|s| s.role != StemRole::DrumTomMid);
+    bp.stems.extend([
+        make_stem(
+            "tom_hi_1",
+            StemRole::DrumTomHi,
+            0.60,
+            48,
+            48,
+            vec![ev(4, 3.0, 96, 0.7, None)],
+        ),
+        make_stem(
+            "tom_mid_1",
+            StemRole::DrumTomMid,
+            0.55,
+            45,
+            45,
+            vec![ev(4, 3.5, 92, 0.6, None)],
+        ),
+        make_stem(
+            "tom_low_1",
+            StemRole::DrumTomLow,
+            0.62,
+            41,
+            41,
+            vec![ev(4, 4.0, 102, 0.8, None)],
+        ),
+    ]);
+    for sec in &mut bp.sections {
+        sec.per_stem_energy.insert("tom_hi_1".to_string(), 0.60);
+        sec.per_stem_energy.insert("tom_mid_1".to_string(), 0.55);
+        sec.per_stem_energy.insert("tom_low_1".to_string(), 0.62);
+    }
+
+    let arr_split = compile_arrangement(&bp, &[]).expect("compile split toms");
+    let toms_track = arr_split
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Toms")
+        .expect("SplitKit Toms track");
+    let pitches: BTreeSet<u8> = arr_split
+        .events_in_tick_range(0, 3840 * 8)
+        .iter()
+        .filter(|e| e.track_index == toms_track.track_index)
+        .filter_map(|e| match e.kind {
+            MidiEventKind::NoteOn { note, .. } => Some(note),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pitches, BTreeSet::from([41, 45, 48]));
 }
