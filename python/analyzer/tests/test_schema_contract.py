@@ -17,7 +17,6 @@ from groove_analyzer import (
     DrumLayout,
     EnergyTier,
     GenerationRecipe,
-    GrooveBlueprintDocument,
     PitchClass,
     PrngAlgo,
     RhythmicEvent,
@@ -48,7 +47,7 @@ def schema_validator() -> jsonschema.Draft202012Validator:
 
 
 def _sample_blueprint() -> SongBlueprint:
-    return GrooveBlueprintDocument(
+    return SongBlueprint(
         source_meta=SourceMeta(
             filename="acoustic_drift_fixture.wav",
             sha256="a" * 64,

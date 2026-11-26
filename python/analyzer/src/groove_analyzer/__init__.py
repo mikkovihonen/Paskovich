@@ -1,4 +1,4 @@
-"""GrooveBlueprint offline ML analyzer package."""
+"""Paskovich offline ML analyzer package."""
 
 from groove_analyzer.models import (
     SCHEMA_VERSION,
@@ -7,7 +7,6 @@ from groove_analyzer.models import (
     DrumLayout,
     EnergyTier,
     GenerationRecipe,
-    GrooveBlueprintDocument,
     PitchClass,
     PrngAlgo,
     RhythmicEvent,
@@ -32,7 +31,6 @@ __all__ = [
     "DrumLayout",
     "EnergyTier",
     "GenerationRecipe",
-    "GrooveBlueprintDocument",
     "PitchClass",
     "PrngAlgo",
     "RhythmicEvent",

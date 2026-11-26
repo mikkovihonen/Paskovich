@@ -29,19 +29,17 @@ from groove_analyzer.features import (
     finalize_sections_and_stems,
     snap_sections_to_downbeats,
 )
-from groove_analyzer.larsnet_model import LarsNetSeparator
+from groove_analyzer.larsnet_model import LARSNET_STEM_CONFIGS, LarsNetSeparator
 from groove_analyzer.model_manager import DEFAULT_MODELS_DIR, verify_local_models
 from groove_analyzer.models import (
     DrumLayout,
     GenerationRecipe,
-    GrooveBlueprintDocument,
     PrngAlgo,
     SongBlueprint,
     SourceMeta,
     TempoMode,
 )
 
-os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 ProgressEmitter = Callable[[str, float, str], None]
@@ -150,33 +148,6 @@ def _separate_6_stems_bs_roformer(
             verbose=False,
             output_format="wav_float32",
         )
-    except Exception as exc:
-        if device.type == "mps":
-            logging.getLogger("groove_analyzer").warning(
-                "BS-RoFormer MPS fallback to CPU due to: %s", exc
-            )
-            if session is not None:
-                try:
-                    session.close()
-                except Exception:
-                    pass
-            _mps_cleanup()
-            session = BSRoformerSession(
-                model_name="roformer-model-bs-roformer-sw-by-jarredou",
-                model_path=ckpt_path,
-                config_path=cfg_path,
-                device=torch.device("cpu"),
-                progress=False,
-            )
-            session.load()
-            out_manifest = session.infer(
-                input_dir,
-                store_dir=raw_out,
-                verbose=False,
-                output_format="wav_float32",
-            )
-        else:
-            raise
     finally:
         if session is not None:
             try:
@@ -234,26 +205,6 @@ def _separate_6_stems_fast_demucs(
                 num_workers=0,
                 device=device,
             )
-    except Exception as exc:
-        if device.type == "mps":
-            logging.getLogger("groove_analyzer").warning(
-                "htdemucs_6s MPS fallback to CPU due to: %s", exc
-            )
-            _mps_cleanup()
-            model.to("cpu")
-            with torch.no_grad():
-                sources = apply_model(
-                    model,
-                    norm_tensor.cpu(),
-                    shifts=1,
-                    split=True,
-                    overlap=0.25,
-                    progress=False,
-                    num_workers=0,
-                    device="cpu",
-                )
-        else:
-            raise
     finally:
         del model
         _mps_cleanup()
@@ -278,17 +229,15 @@ def _separate_drums_larsnet(
     manifest: dict[str, dict[str, str]],
 ) -> dict[str, Path]:
     drum_out_dir.mkdir(parents=True, exist_ok=True)
-    lars_dir = Path(manifest["larsnet"]["kick"]).parent.parent
-    # Handle either <models_dir>/larsnet/<stem>/<file>.pth or flat directory
-    if not (lars_dir / "snare").is_dir() and (lars_dir.parent / "snare").is_dir():
-        lars_dir = lars_dir.parent
+    lars_manifest = manifest["larsnet"]
+    stem_checkpoints = {stem: Path(lars_manifest[stem]) for stem in LARSNET_STEM_CONFIGS}
 
     audio, sr = sf.read(drums_wav, dtype="float32")
     if audio.ndim == 1:
         audio = np.stack([audio, audio], axis=1)
     tensor = torch.from_numpy(audio.T.copy())
 
-    larsnet = LarsNetSeparator(lars_dir, wiener_filter=True, wiener_exponent=1.0)
+    larsnet = LarsNetSeparator(stem_checkpoints, wiener_filter=True, wiener_exponent=1.0)
     try:
         stems = larsnet.separate(tensor)
     finally:
@@ -315,17 +264,6 @@ def _track_beats_beat_this(
     try:
         tracker = File2Beats(checkpoint_path=ckpt, device=device, dbn=False)
         beats, downbeats = tracker(str(norm_wav_path))
-    except Exception as exc:
-        if device == "mps":
-            logging.getLogger("groove_analyzer").warning(
-                "Beat This! MPS fallback to CPU due to: %s", exc
-            )
-            del tracker
-            _mps_cleanup()
-            tracker = File2Beats(checkpoint_path=ckpt, device="cpu", dbn=False)
-            beats, downbeats = tracker(str(norm_wav_path))
-        else:
-            raise
     finally:
         del tracker
         _mps_cleanup()
@@ -483,7 +421,7 @@ def run_analysis(
                 all_raw_stems, all_energy, snapped_sections
             )
 
-            blueprint = GrooveBlueprintDocument(
+            blueprint = SongBlueprint(
                 source_meta=SourceMeta(
                     filename=input_audio.name,
                     sha256=source_sha,

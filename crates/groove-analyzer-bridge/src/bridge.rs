@@ -59,7 +59,7 @@ pub struct AnalyzerConfig {
 }
 
 impl AnalyzerConfig {
-    /// Construct a default config pointing to `analyzer_dir` and `~/Library/Application Support/GrooveBlueprint/models`.
+    /// Construct a default config pointing to `analyzer_dir` and `~/Library/Application Support/Paskovich/models`.
     #[must_use]
     pub fn new(analyzer_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -73,11 +73,11 @@ impl AnalyzerConfig {
     }
 }
 
-/// Resolve `~/Library/Application Support/GrooveBlueprint/models`.
+/// Resolve `~/Library/Application Support/Paskovich/models`.
 #[must_use]
 pub fn default_models_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    home.join("Library/Application Support/GrooveBlueprint/models")
+    home.join("Library/Application Support/Paskovich/models")
 }
 
 /// Fully resolved subprocess invocation used internally (and testable in unit tests).
@@ -176,7 +176,7 @@ fn generate_unique_job_id() -> String {
 
 fn create_isolated_work_dir() -> Result<(PathBuf, String), BridgeError> {
     let job_id = generate_unique_job_id();
-    let work_dir = std::env::temp_dir().join(format!("groove-blueprint-{job_id}"));
+    let work_dir = std::env::temp_dir().join(format!("paskovich-{job_id}"));
     std::fs::create_dir_all(&work_dir).map_err(|source| BridgeError::WorkDirCreate {
         path: work_dir.clone(),
         source,

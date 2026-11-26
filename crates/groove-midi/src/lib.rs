@@ -1,5 +1,5 @@
 //! Standard MIDI File (SMF Type 1, 960 PPQN) exporter and validation helpers
-//! for `GrooveBlueprint`.
+//! for `Paskovich`.
 
 pub mod coremidi;
 pub mod smf;

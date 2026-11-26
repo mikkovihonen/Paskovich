@@ -17,7 +17,7 @@ fn golden_blueprint() -> SongBlueprint {
 }
 
 #[test]
-fn ui_workflow_profile_switch_track_routing_and_groove_json_roundtrip() {
+fn ui_workflow_profile_switch_track_routing_and_pasko_json_roundtrip() {
     let mut plugin = Plugin::create();
     plugin.init();
     let params = plugin.params();
@@ -53,17 +53,12 @@ fn ui_workflow_profile_switch_track_routing_and_groove_json_roundtrip() {
     assert!(arr2.tracks[0].muted);
     assert!(!arr2.tracks[1].muted);
 
-    // 3. `.pasko.json` & backwards-compatible `.groove.json` Save & Load roundtrips preserve structure cleanly.
+    // 3. `.pasko.json` Save & Load roundtrip preserves structure cleanly.
     let tmp_pasko =
         std::env::temp_dir().join(format!("paskovich-ui-test-{}.pasko.json", std::process::id()));
-    let tmp_legacy = std::env::temp_dir()
-        .join(format!("paskovich-legacy-test-{}.groove.json", std::process::id()));
     params
         .save_blueprint_json(&tmp_pasko)
         .expect("save .pasko.json");
-    params
-        .save_blueprint_json(&tmp_legacy)
-        .expect("save .groove.json");
 
     let mut plugin2 = Plugin::create();
     plugin2.init();
@@ -76,30 +71,22 @@ fn ui_workflow_profile_switch_track_routing_and_groove_json_roundtrip() {
         arr2.tracks.len()
     );
 
-    let mut plugin3 = Plugin::create();
-    plugin3.init();
-    plugin3
-        .params()
-        .load_blueprint_json(&tmp_legacy)
-        .expect("load .groove.json");
-    assert_eq!(
-        plugin3.params().latest_arrangement().unwrap().tracks.len(),
-        arr2.tracks.len()
-    );
-
     let _ = fs::remove_file(&tmp_pasko);
-    let _ = fs::remove_file(&tmp_legacy);
 }
 
 #[test]
 fn paskovich_brand_stage_copy_and_error_mapping() {
     assert_eq!(DEFAULT_VIRTUAL_PORT_NAME, "Paskovich Out");
     assert_eq!(
+        maestro_stage_message("verify_models", ""),
+        "Inspecting your questionable source material..."
+    );
+    assert_eq!(
         maestro_stage_message("ingest", ""),
         "Inspecting your questionable source material..."
     );
     assert_eq!(
-        maestro_stage_message("stems", ""),
+        maestro_stage_message("demix", ""),
         "Separating the wheat from your mixdown..."
     );
     assert_eq!(
@@ -115,12 +102,20 @@ fn paskovich_brand_stage_copy_and_error_mapping() {
         "Cataloguing movements and questionable drop decisions..."
     );
     assert_eq!(
-        maestro_stage_message("contours", ""),
+        maestro_stage_message("features", ""),
         "Discarding your melodies. Keeping only the skeleton..."
     );
     assert_eq!(
-        maestro_stage_message("compile", ""),
+        maestro_stage_message("complete", ""),
         "Applying superior Paskovich counterpoint..."
+    );
+    assert_eq!(
+        maestro_stage_message("unknown_stage", "Custom fallback"),
+        "Custom fallback"
+    );
+    assert_eq!(
+        maestro_stage_message("unknown_stage", ""),
+        "Inspecting your questionable source material..."
     );
     assert_eq!(
         format_analysis_error("ffmpeg ingest failed: Invalid data found"),

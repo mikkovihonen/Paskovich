@@ -125,3 +125,108 @@ fn virtual_coremidi_engine_initializes_and_accepts_target_switch() {
     let ports = CoreMidiEngine::list_output_ports();
     let _ = ports;
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn coremidi_engine_loopback_delivers_wire_midi_clock_and_panic_bytes() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use midir::MidiInput;
+    use midir::ext::VirtualInput;
+
+    let port_name = format!("PaskovichLoopbackTest-{}", std::process::id());
+    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let midi_in = MidiInput::new("paskovich-coremidi-loopback-rx").expect("create MidiInput");
+    let _rx_conn = midi_in
+        .create_virtual(
+            &port_name,
+            move |_ts, bytes, state| {
+                if let Ok(mut guard) = state.lock() {
+                    guard.push(bytes.to_vec());
+                }
+            },
+            Arc::clone(&received),
+        )
+        .expect("create virtual CoreMIDI receiver");
+
+    let engine = CoreMidiEngine::start("Paskovich Loopback Test Out");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        engine.select_output_target(CoreMidiPortTarget::HardwareNameContains(port_name.clone()));
+        if engine.connected_port_name().contains(&port_name) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for CoreMidiEngine to connect to virtual receiver `{port_name}` (current: {:?})",
+            engine.connected_port_name()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    thread::sleep(Duration::from_millis(25));
+    received.lock().expect("lock rx").clear();
+
+    let sender = engine.sender();
+    sender.begin_block(48_000.0);
+    sender.control_change(0, 0, 74, 96);
+    sender.note_on(0, 1, 48, 110);
+    sender.clock_tick(0);
+    sender.note_off(16, 1, 48, 0);
+    sender.note_on(24, 2, 60, 100);
+
+    let expected_wire: [&[u8]; 5] = [
+        &[0xB0, 74, 96],
+        &[0x91, 48, 110],
+        &[0xF8],
+        &[0x81, 48, 0],
+        &[0x92, 60, 100],
+    ];
+    let msg_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let msgs = received.lock().expect("lock rx");
+        if expected_wire
+            .iter()
+            .all(|want| msgs.iter().any(|got| got.as_slice() == *want))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < msg_deadline,
+            "timed out waiting for wire MIDI loopback messages; got={:?}",
+            *msgs
+        );
+        drop(msgs);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    received.lock().expect("lock rx").clear();
+    sender.panic_all_notes_off();
+
+    let panic_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let msgs = received.lock().expect("lock rx");
+        let saw_cc123 = msgs
+            .iter()
+            .any(|m| m.len() == 3 && (m[0] & 0xF0) == 0xB0 && m[1] == 123 && m[2] == 0);
+        let saw_note_off = msgs.iter().any(|m| m.as_slice() == [0x82, 60, 0]);
+        if saw_cc123 || saw_note_off {
+            assert!(
+                saw_cc123 || saw_note_off,
+                "expected panic NoteOff or CC 123, got={:?}",
+                *msgs
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < panic_deadline,
+            "timed out waiting for panic flush wire MIDI bytes; got={:?}",
+            *msgs
+        );
+        drop(msgs);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(sender.stats().dropped_commands, 0);
+}

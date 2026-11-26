@@ -194,3 +194,96 @@ fn energy_tier_thresholds_and_recipe_hash_are_deterministic() {
         r2.deterministic_hash().expect("hash2")
     );
 }
+
+fn wrap_gbir_json_as_msgpack(val: &Value) -> Vec<u8> {
+    let msgpack = rmp_serde::to_vec_named(val).expect("encode msgpack");
+    let compressed = zstd::stream::encode_all(msgpack.as_slice(), 3).expect("compress zstd");
+    let mut out = Vec::with_capacity(6 + compressed.len());
+    out.extend_from_slice(GBIR_MAGIC);
+    out.extend_from_slice(&GBIR_VERSION.to_le_bytes());
+    out.extend_from_slice(&compressed);
+    out
+}
+
+#[test]
+fn gbir_rejects_unknown_or_missing_state_fields_while_schema_defaults_work() {
+    let golden = SongBlueprint::from_json_str(&load_golden_json_str()).expect("golden");
+    let full_state = PersistedPluginState {
+        blueprint: Some(golden),
+        recipe: GenerationRecipe::default(),
+        track_routing: vec![TrackRouteConfig {
+            track_index: 0,
+            midi_channel: 1,
+            muted: false,
+            solo: false,
+            custom_label: None,
+        }],
+    };
+    let full_val = serde_json::to_value(&full_state).expect("state to value");
+
+    // 1. PersistedPluginState rejects unknown fields and missing required non-Option fields.
+    let mut with_extra = full_val.clone();
+    with_extra["legacy_field"] = Value::Bool(true);
+    assert!(matches!(
+        decode_gbir(&wrap_gbir_json_as_msgpack(&with_extra)),
+        Err(IrError::MsgPackDecode(_))
+    ));
+
+    for missing_key in ["recipe", "track_routing"] {
+        let mut partial = full_val.clone();
+        partial.as_object_mut().unwrap().remove(missing_key);
+        assert!(
+            matches!(
+                decode_gbir(&wrap_gbir_json_as_msgpack(&partial)),
+                Err(IrError::MsgPackDecode(_))
+            ),
+            "expected decode_gbir to reject missing PersistedPluginState.{missing_key}"
+        );
+    }
+
+    // 2. TrackRouteConfig rejects unknown fields and missing required non-Option fields.
+    let mut route_extra = full_val.clone();
+    route_extra["track_routing"][0]["legacy_route"] = Value::Bool(true);
+    assert!(matches!(
+        decode_gbir(&wrap_gbir_json_as_msgpack(&route_extra)),
+        Err(IrError::MsgPackDecode(_))
+    ));
+
+    for missing_route_key in ["track_index", "midi_channel", "muted", "solo"] {
+        let mut route_partial = full_val.clone();
+        route_partial["track_routing"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(missing_route_key);
+        assert!(
+            matches!(
+                decode_gbir(&wrap_gbir_json_as_msgpack(&route_partial)),
+                Err(IrError::MsgPackDecode(_))
+            ),
+            "expected decode_gbir to reject missing TrackRouteConfig.{missing_route_key}"
+        );
+    }
+
+    // 3. Schema-defined optional fields on SongBlueprint remain accepted when omitted.
+    let mut bp_val: Value = serde_json::from_str(&load_golden_json_str()).expect("parse golden");
+    bp_val["source_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("integrated_lufs");
+    bp_val["harmonic_grid"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("accidental");
+    bp_val["stems"][0]["events"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("contour_step");
+    bp_val["generation_recipe"]
+        .as_object_mut()
+        .unwrap()
+        .remove("track_overrides");
+
+    let validator = load_schema_validator();
+    assert!(validator.is_valid(&bp_val));
+    assert!(SongBlueprint::from_json_str(&bp_val.to_string()).is_ok());
+}

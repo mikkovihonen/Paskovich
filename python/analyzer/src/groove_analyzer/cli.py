@@ -31,7 +31,7 @@ def _make_ndjson_emitter(enabled: bool):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="groove-analyzer",
-        description="Offline Apple Silicon ML audio analyzer for GrooveBlueprint.",
+        description="Offline Apple Silicon ML audio analyzer for Paskovich.",
     )
     parser.add_argument("--version", action="version", version="groove-analyzer 0.1.0")
 

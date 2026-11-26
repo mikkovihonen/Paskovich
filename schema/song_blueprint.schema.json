@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://local.grooveblueprint/schemas/song_blueprint.schema.json",
-  "title": "GrooveBlueprintDocument",
+  "$id": "https://local.paskovich/schemas/song_blueprint.schema.json",
+  "title": "SongBlueprint",
   "description": "Immutable ML-analyzed musical blueprint paired with a deterministic MIDI generation recipe.",
   "type": "object",
   "additionalProperties": false,

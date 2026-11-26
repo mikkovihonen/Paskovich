@@ -5,7 +5,7 @@ use crate::model::{
     SongBlueprint, SourceMeta, Stem, TempoPoint, TrackOverride, TrackRouteConfig,
 };
 
-/// Errors produced when validating, serializing, or decoding `GrooveBlueprint` IR.
+/// Errors produced when validating, serializing, or decoding `Paskovich` IR.
 #[derive(Debug, Error)]
 pub enum IrError {
     #[error("JSON error: {0}")]

@@ -1,6 +1,6 @@
 """Local PyTorch implementation of LarsNet (polimi-ispl/larsnet) 5-stem drum separator.
 
-Runs on Apple Silicon MPS (with CPU fallback for complex STFT ops if required)
+Runs natively on Apple Silicon MPS (or CPU when MPS is unavailable)
 and strictly enforces zero DataLoader multiprocessing (num_workers=0, pin_memory=False).
 """
 
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Mapping, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -41,8 +41,7 @@ class UNetUtils:
         self.win_length = n_fft if win_length is None else win_length
         self.hop_length = self.win_length // 4 if hop_length is None else hop_length
         self.device = torch.device(device)
-        # Keep STFT/iSTFT window on CPU when MPS complex STFT fallback is active, or on target device.
-        self.stft_device = torch.device("cpu")
+        self.stft_device = self.device
         self.hann_window = torch.hann_window(self.win_length, periodic=True).to(self.stft_device)
         self.center = center
         self.F = F
@@ -76,9 +75,9 @@ class UNetUtils:
 
     def batch_stft(self, x: Tensor, pad: bool = True) -> Tuple[Tensor, Tensor]:
         orig_device = x.device
-        x_cpu = x.detach().to(self.stft_device, dtype=torch.float32)
-        x_shape = x_cpu.size()
-        x_flat = x_cpu.reshape(-1, x_shape[-1])
+        x_dev = x.detach().to(self.stft_device, dtype=torch.float32)
+        x_shape = x_dev.size()
+        x_flat = x_dev.reshape(-1, x_shape[-1])
         if pad:
             x_flat = self.pad_stft_input(x_flat)
         spec = torch.stft(
@@ -94,10 +93,11 @@ class UNetUtils:
         return spec.abs().to(orig_device), spec.angle().to(self.stft_device)
 
     def batch_istft(
-        self, magnitude: Tensor, phase_cpu: Tensor, trim_length: Optional[int] = None
+        self, magnitude: Tensor, phase: Tensor, trim_length: Optional[int] = None
     ) -> Tensor:
-        mag_cpu = magnitude.detach().to(self.stft_device, dtype=torch.float32)
-        spec = torch.polar(mag_cpu, phase_cpu)
+        mag_dev = magnitude.detach().to(self.stft_device, dtype=torch.float32)
+        phase_dev = phase.detach().to(self.stft_device, dtype=torch.float32)
+        spec = torch.polar(mag_dev, phase_dev)
         s_shape = spec.size()
         spec_flat = spec.reshape(-1, s_shape[-2], s_shape[-1])
         wav = torch.istft(
@@ -243,7 +243,7 @@ class LarsNetSeparator:
 
     def __init__(
         self,
-        larsnet_dir: Path,
+        stem_checkpoints: Mapping[str, Path],
         *,
         wiener_filter: bool = True,
         wiener_exponent: float = 1.0,
@@ -259,33 +259,16 @@ class LarsNetSeparator:
         self.utils = UNetUtils(device=self.device)
         self.models: Dict[str, UNet] = {}
 
-        for stem, (freq_bins, frames, ckpt_name) in LARSNET_STEM_CONFIGS.items():
-            ckpt_path = self._find_checkpoint(larsnet_dir, stem, ckpt_name)
+        for stem, (freq_bins, frames, _) in LARSNET_STEM_CONFIGS.items():
+            ckpt_path = Path(stem_checkpoints[stem]) if stem in stem_checkpoints else None
+            if ckpt_path is None or not ckpt_path.is_file():
+                raise FileNotFoundError(f"Missing LarsNet checkpoint for '{stem}': {ckpt_path}")
             model = UNet(input_size=(2, freq_bins, frames), device=self.device)
             ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
-            state_dict = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
-            model.load_state_dict(state_dict)
+            model.load_state_dict(ckpt["model_state_dict"])
             model.to(self.device)
             model.eval()
             self.models[stem] = model
-
-    @staticmethod
-    def _find_checkpoint(larsnet_dir: Path, stem: str, ckpt_name: str) -> Path:
-        candidates = [
-            larsnet_dir / stem / ckpt_name,
-            larsnet_dir / ckpt_name,
-            larsnet_dir / "pretrained_larsnet_models" / stem / ckpt_name,
-        ]
-        for cand in candidates:
-            if cand.is_file():
-                return cand
-        # Fallback glob for extracted archive subdirs
-        matches = list(larsnet_dir.rglob(f"*{stem}*.pth"))
-        if matches:
-            return matches[0]
-        raise FileNotFoundError(
-            f"Missing LarsNet checkpoint for '{stem}' under {larsnet_dir}"
-        )
 
     def separate(self, waveform_stereo_44k: Tensor) -> Dict[str, Tensor]:
         """Separate `(2, samples)` or `(samples,)` float32 tensor into 5 CPU stem tensors `(2, samples)`."""
@@ -298,7 +281,7 @@ class LarsNetSeparator:
             x = x.unsqueeze(0)
 
         trim_len = x.size(-1)
-        mag, phase_cpu = self.utils.batch_stft(x)
+        mag, phase = self.utils.batch_stft(x)
         mag_dev = mag.to(self.device)
 
         out: Dict[str, Tensor] = {}
@@ -308,17 +291,16 @@ class LarsNetSeparator:
                 stems = list(self.models.keys())
                 for stem in stems:
                     _, mask = self.models[stem](mag_dev)
-                    preds.append(((mask * mag_dev) ** self.wiener_exponent).cpu())
+                    preds.append((mask * mag_dev) ** self.wiener_exponent)
                 pred_sum = sum(preds) + 1e-7
-                mag_cpu = mag_dev.cpu()
                 for stem, pred in zip(stems, preds):
                     w_mask = pred / pred_sum
-                    y = self.utils.batch_istft(mag_cpu * w_mask, phase_cpu, trim_length=trim_len)
+                    y = self.utils.batch_istft(mag_dev * w_mask, phase, trim_length=trim_len)
                     out[stem] = y.squeeze(0).detach().cpu()
             else:
                 for stem, model in self.models.items():
                     mag_hat, _ = model(mag_dev)
-                    y = self.utils.batch_istft(mag_hat.cpu(), phase_cpu, trim_length=trim_len)
+                    y = self.utils.batch_istft(mag_hat, phase, trim_length=trim_len)
                     out[stem] = y.squeeze(0).detach().cpu()
 
         return out

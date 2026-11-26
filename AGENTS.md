@@ -1,4 +1,4 @@
-# AGENTS.md — GrooveBlueprint Engineering Guardrails
+# AGENTS.md — Paskovich Engineering Guardrails
 
 Read `SPEC.md`, `truce.toml`, `schema/song_blueprint.schema.json`, and `profiles/roland_mc707.json` before writing any code.
 
@@ -31,7 +31,7 @@ Read `SPEC.md`, `truce.toml`, `schema/song_blueprint.schema.json`, and `profiles
 3. **Deterministic demixing:** Pass `--demix-seed` to `allin1-mlx` and fixed seeds where supported, while treating the saved `SongBlueprint` JSON as the immutable ground truth for downstream determinism.
 
 ## macOS Drag-and-Drop Guardrails (`crates/groove-macos-drag`)
-1. Write materialized `.mid` files to `~/Library/Caches/io.local.grooveblueprint/drag/<recipe_hash>_<scope>.mid` and initiate `NSDraggingSession` with real file `NSURL` pasteboard writers (not lazy `NSFilePromiseProvider`, which some DAWs reject).
+1. Write materialized `.mid` files to `~/Library/Caches/io.local.paskovich/drag/<recipe_hash>_<scope>.mid` and initiate `NSDraggingSession` with real file `NSURL` pasteboard writers (not lazy `NSFilePromiseProvider`, which some DAWs reject).
 2. Suppress audio-file drop handling on the plugin's own `NSView` while an outbound MIDI `NSDraggingSession` is active.
 
 ## Execution Discipline

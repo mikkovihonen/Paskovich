@@ -1,5 +1,5 @@
 //! Parameter definitions and lock-free RT <-> background shared state bridge
-//! for the `GrooveBlueprint` plugin.
+//! for the `Paskovich` plugin.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -519,8 +519,7 @@ impl GrooveParams {
         .map(|_| ())
     }
 
-    /// Persist the active [`SongBlueprint`] + live recipe as pretty-printed score JSON
-    /// (`.pasko.json` or `.groove.json`).
+    /// Persist the active [`SongBlueprint`] + live recipe as pretty-printed `.pasko.json` score JSON.
     ///
     /// # Errors
     /// Returns an error if no blueprint is loaded, serialization fails, or writing fails.
@@ -540,7 +539,7 @@ impl GrooveParams {
         std::fs::write(path, json).map_err(|e| e.to_string())
     }
 
-    /// Load a `.pasko.json` or `.groove.json` score from disk, validate against schema, and compile.
+    /// Load a `.pasko.json` score from disk, validate against schema, and compile.
     ///
     /// # Errors
     /// Returns an error if file reading, validation, or compilation fails.

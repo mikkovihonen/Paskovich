@@ -156,15 +156,13 @@ fn profile_display(profile_id: &str) -> &'static str {
 #[must_use]
 pub fn maestro_stage_message(stage: &str, fallback_message: &str) -> String {
     match stage.trim().to_ascii_lowercase().as_str() {
-        "verify_models" | "ingest" | "starting" => {
-            "Inspecting your questionable source material...".to_string()
-        }
-        "stems" | "demix" => "Separating the wheat from your mixdown...".to_string(),
+        "verify_models" | "ingest" => "Inspecting your questionable source material...".to_string(),
+        "demix" => "Separating the wheat from your mixdown...".to_string(),
         "drums" => "Isolating percussion before the Maestro loses patience...".to_string(),
         "beats" => "Measuring how badly the drummer drifted...".to_string(),
         "structure" => "Cataloguing movements and questionable drop decisions...".to_string(),
-        "contours" | "features" => "Discarding your melodies. Keeping only the skeleton...".to_string(),
-        "compile" | "complete" => "Applying superior Paskovich counterpoint...".to_string(),
+        "features" => "Discarding your melodies. Keeping only the skeleton...".to_string(),
+        "complete" => "Applying superior Paskovich counterpoint...".to_string(),
         _ if fallback_message.trim().is_empty() => {
             "Inspecting your questionable source material...".to_string()
         }
@@ -270,7 +268,7 @@ fn resolve_analyzer_dir() -> Option<PathBuf> {
     }
     if let Some(home) = std::env::var_os("HOME") {
         let installed =
-            PathBuf::from(home).join("Library/Application Support/GrooveBlueprint/python/analyzer");
+            PathBuf::from(home).join("Library/Application Support/Paskovich/python/analyzer");
         if installed.join("pyproject.toml").is_file() {
             return Some(installed);
         }
@@ -837,7 +835,7 @@ impl GrooveUi {
 
                 if ui.button("Open Score").clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Paskovich / Groove Score (.pasko.json, .groove.json)", &["json"])
+                        .add_filter("Paskovich Score (.pasko.json)", &["json"])
                         .pick_file()
                 {
                     match params.load_blueprint_json(&path) {
@@ -1604,6 +1602,15 @@ pub struct GrooveEditor {
 impl GrooveEditor {
     #[must_use]
     pub fn build(params: Arc<GrooveParams>) -> Box<dyn Editor> {
+        Self::build_with_drop_slot(params).0
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn build_with_drop_slot(
+        params: Arc<GrooveParams>,
+    ) -> (Box<dyn Editor>, Arc<Mutex<Option<std::path::PathBuf>>>) {
         let host_nsview_ptr = Arc::new(AtomicUsize::new(0));
         let dropped_audio = Arc::new(Mutex::new(None));
         let hovering_audio = Arc::new(AtomicBool::new(false));
@@ -1618,14 +1625,15 @@ impl GrooveEditor {
             .maximizable(true)
             .min_size((880, 560));
 
-        Box::new(Self {
+        let editor: Box<dyn Editor> = Box::new(Self {
             inner,
             host_nsview_ptr,
-            dropped_audio,
+            dropped_audio: Arc::clone(&dropped_audio),
             hovering_audio,
             #[cfg(target_os = "macos")]
             drop_guard: None,
-        })
+        });
+        (editor, dropped_audio)
     }
 }
 

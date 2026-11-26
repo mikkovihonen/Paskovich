@@ -7,13 +7,13 @@ use groove_synth::CompiledArrangement;
 use crate::DragError;
 
 /// Canonical macOS cache location for materialized drag-and-drop MIDI files:
-/// `~/Library/Caches/io.local.grooveblueprint/drag`.
+/// `~/Library/Caches/io.local.paskovich/drag`.
 #[must_use]
 pub fn drag_cache_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
     home.join("Library")
         .join("Caches")
-        .join("io.local.grooveblueprint")
+        .join("io.local.paskovich")
         .join("drag")
 }
 
@@ -93,7 +93,7 @@ pub fn materialize_drag_midi_in_dir(
     Ok(target_path)
 }
 
-/// Materialize an SMF Type 1 `.mid` file under `~/Library/Caches/io.local.grooveblueprint/drag/`.
+/// Materialize an SMF Type 1 `.mid` file under `~/Library/Caches/io.local.paskovich/drag/`.
 ///
 /// # Errors
 /// Returns [`DragError`] if MIDI export or cache I/O fails.

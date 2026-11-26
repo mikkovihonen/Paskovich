@@ -11,7 +11,7 @@ use crate::types::{CompiledSectionMarker, CompiledTempoPoint, PPQN};
 #[must_use]
 pub fn derive_seed_u64(seed: u64, seed_slot: u8, tag: &str) -> u64 {
     let mut hasher = Sha256::new();
-    hasher.update(b"grooveblueprint-v1");
+    hasher.update(b"paskovich-v1");
     hasher.update(seed.to_le_bytes());
     hasher.update([seed_slot]);
     hasher.update(tag.as_bytes());

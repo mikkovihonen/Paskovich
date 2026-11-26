@@ -1368,6 +1368,7 @@ dependencies = [
  "groove-macos-drag",
  "groove-midi",
  "groove-synth",
+ "midir 0.11.2",
  "rfd",
  "serde_json",
  "truce",

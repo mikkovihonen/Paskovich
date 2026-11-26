@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, Bool, Imp, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-#[allow(deprecated)]
-use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSApplication, NSDragOperation, NSDraggingContext, NSDraggingInfo, NSDraggingItem,
     NSDraggingSession, NSDraggingSource, NSEvent, NSPasteboard, NSPasteboardTypeFileURL,
@@ -21,7 +19,7 @@ use crate::cache::is_supported_audio_path;
 
 static OUTBOUND_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Returns `true` while an outbound MIDI `NSDraggingSession` initiated by `GrooveBlueprint`
+/// Returns `true` while an outbound MIDI `NSDraggingSession` initiated by `Paskovich`
 /// is active so the plugin's own `NSView` suppresses audio-file drop ingestion.
 #[must_use]
 pub fn is_outbound_drag_active() -> bool {
@@ -128,38 +126,40 @@ fn resolve_target_nsview(parent_nsview: *mut c_void) -> Option<Retained<NSView>>
     }
 }
 
+fn audio_path_from_file_url_str(url_str: &NSString) -> Option<PathBuf> {
+    let url = NSURL::URLWithString(url_str)?;
+    let path = url.path()?;
+    let candidate = PathBuf::from(path.to_string());
+    is_supported_audio_path(&candidate).then_some(candidate)
+}
+
+/// Extract the first supported audio file path from a macOS `NSPasteboard` using
+/// `NSPasteboardTypeFileURL` (`public.file-url`).
+#[must_use]
+pub fn extract_audio_path_from_pasteboard(pasteboard: &NSPasteboard) -> Option<PathBuf> {
+    let file_url_type = unsafe { NSPasteboardTypeFileURL };
+
+    if let Some(items) = pasteboard.pasteboardItems() {
+        for item in &items {
+            if let Some(url_str) = item.stringForType(file_url_type)
+                && let Some(candidate) = audio_path_from_file_url_str(&url_str)
+            {
+                return Some(candidate);
+            }
+        }
+    }
+
+    pasteboard
+        .stringForType(file_url_type)
+        .and_then(|url_str| audio_path_from_file_url_str(&url_str))
+}
+
 fn extract_audio_path_from_dragging_info(
     sender: Option<&ProtocolObject<dyn NSDraggingInfo>>,
 ) -> Option<PathBuf> {
     let sender = sender?;
     let pasteboard: Retained<NSPasteboard> = sender.draggingPasteboard();
-
-    #[allow(deprecated)]
-    if let Some(plist) = pasteboard.propertyListForType(unsafe { NSFilenamesPboardType })
-        && let Ok(arr) = plist.downcast::<NSArray>()
-    {
-        for item in &arr {
-            if let Ok(ns_str) = item.downcast::<NSString>() {
-                let candidate = PathBuf::from(ns_str.to_string());
-                if is_supported_audio_path(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-
-    let url_type_str = pasteboard.stringForType(unsafe { NSPasteboardTypeFileURL });
-    if let Some(url_str) = url_type_str
-        && let Some(url) = NSURL::URLWithString(&url_str)
-        && let Some(path) = url.path()
-    {
-        let candidate = PathBuf::from(path.to_string());
-        if is_supported_audio_path(&candidate) {
-            return Some(candidate);
-        }
-    }
-
-    None
+    extract_audio_path_from_pasteboard(&pasteboard)
 }
 
 fn entry_for_view(this: &NSView) -> Option<DropTargetEntry> {
@@ -269,12 +269,7 @@ pub fn install_audio_drop_handler(
     let target_view = resolve_target_nsview(parent_nsview)?;
     let addr = Retained::as_ptr(&target_view) as usize;
 
-    // Register modern file URL type alongside legacy NSFilenamesPboardType on this view.
-    #[allow(deprecated)]
-    let types = NSArray::from_slice(&[
-        unsafe { NSPasteboardTypeFileURL },
-        unsafe { NSFilenamesPboardType },
-    ]);
+    let types = NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]);
     target_view.registerForDraggedTypes(&types);
 
     // Only override dragging methods on dynamic BaseviewNSView_* subclasses, never on host system classes.

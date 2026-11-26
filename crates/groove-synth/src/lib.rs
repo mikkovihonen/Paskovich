@@ -1,5 +1,5 @@
 //! Deterministic rhythm-locked contour resynthesis, priority-preserving track
-//! count reduction, and track/section energy labeling for `GrooveBlueprint`.
+//! count reduction, and track/section energy labeling for `Paskovich`.
 
 pub mod error;
 pub mod harmony;

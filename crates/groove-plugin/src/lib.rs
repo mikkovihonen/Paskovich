@@ -1,4 +1,4 @@
-//! `GrooveBlueprint` pure-Rust `truce` audio/MIDI plugin core (`PluginLogic`,
+//! `Paskovich` pure-Rust `truce` audio/MIDI plugin core (`PluginLogic`,
 //! `BackgroundTask` arrangement compiler, `GBIR` state persistence, and lock-free
 //! host MIDI + live `CoreMIDI` output).
 
@@ -135,9 +135,9 @@ impl GrooveDspState {
 }
 
 /// Top-level `truce` plugin descriptor struct.
-pub struct GrooveBlueprintPlugin;
+pub struct PaskovichPlugin;
 
-impl PluginLogic for GrooveBlueprintPlugin {
+impl PluginLogic for PaskovichPlugin {
     type Params = GrooveParams;
     type DspState = GrooveDspState;
 
@@ -577,7 +577,7 @@ fn bpm_at_tick(tempo_events: &[CompiledTempoPoint], tick: u64, fallback_bpm: f64
 }
 
 truce::plugin! {
-    logic: GrooveBlueprintPlugin,
+    logic: PaskovichPlugin,
     params: GrooveParams,
     tasks: [CompileArrangementTask],
 }

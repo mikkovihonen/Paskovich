@@ -1,7 +1,7 @@
 [project]
 name = "groove-analyzer"
 version = "0.1.0"
-description = "Offline Apple Silicon ML audio analyzer for GrooveBlueprint"
+description = "Offline Apple Silicon ML audio analyzer for Paskovich"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "all-in-one-mlx>=1.0.14",

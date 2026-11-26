@@ -31,7 +31,7 @@ Most musicians spend decades practicing so they can faithfully reproduce a song 
 - **Dual Output Engine:**
   - **Live Host + Direct CoreMIDI:** Sample-accurate host MIDI output alongside a built-in macOS virtual CoreMIDI port (`Paskovich Out`) and direct hardware MIDI output with 24 PPQN MIDI Clock (`0xF8`/`0xFA`/`0xFC`).
   - **Native macOS Drag-and-Drop:** Drag the full arrangement, any single track, or any individual `(Movement × Part)` cell straight from the plugin window onto Ableton Live, FL Studio, or Finder as a 960 PPQN SMF Type 1 `.mid` file.
-- **Deterministic Score Persistence:** Saves both the analyzed blueprint and generation recipe directly inside DAW session files (`zstd`-compressed MessagePack) and external `.pasko.json` / `.groove.json` files. Reopening a project reproduces byte-identical MIDI without re-running ML analysis.
+- **Deterministic Score Persistence:** Saves both the analyzed blueprint and generation recipe directly inside DAW session files (`zstd`-compressed MessagePack) and external `.pasko.json` files. Reopening a project reproduces byte-identical MIDI without re-running ML analysis.
 
 ---
 

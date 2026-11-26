@@ -9,9 +9,6 @@ use crate::validation::IrError;
 /// Canonical `SongBlueprint` JSON Schema version.
 pub const SCHEMA_VERSION: &str = "1.0.0";
 
-/// Alias matching the root JSON Schema `title`.
-pub type GrooveBlueprintDocument = SongBlueprint;
-
 /// Twelve chromatic pitch classes using sharp spellings per `song_blueprint.schema.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PitchClass {
@@ -521,24 +518,21 @@ impl SongBlueprint {
 
 /// Runtime per-track routing configuration persisted alongside the plugin state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrackRouteConfig {
     pub track_index: u8,
     pub midi_channel: u8,
     pub muted: bool,
-    #[serde(default)]
     pub solo: bool,
-    #[serde(default)]
     pub custom_label: Option<String>,
 }
 
 /// Complete DAW-embedded plugin state serialized into the `GBIR` binary envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedPluginState {
-    #[serde(default)]
     pub blueprint: Option<SongBlueprint>,
-    #[serde(default)]
     pub recipe: GenerationRecipe,
-    #[serde(default)]
     pub track_routing: Vec<TrackRouteConfig>,
 }
 

@@ -21,6 +21,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSEvent",
     "NSImage",
     "NSPasteboard",
+    "NSPasteboardItem",
     "NSResponder",
     "NSView",
     "NSWindow",
@@ -34,6 +35,11 @@ objc2-foundation = { workspace = true, features = [
     "NSString",
     "NSURL",
 ] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
 
 [lints.clippy]
 all = "warn"

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use groove_ir::SongBlueprint;
-use groove_plugin::{GrooveBlueprintPlugin, GrooveParams, GrooveParamsParamId as P, Plugin};
+use groove_plugin::{PaskovichPlugin, GrooveParams, GrooveParamsParamId as P, Plugin};
 use truce::core::PluginRuntime;
 use truce::prelude::*;
 use truce_test::{
@@ -191,7 +191,7 @@ fn transport_seek_loop_jump_and_stop_prevent_hanging_notes() {
         .load_blueprint_and_compile(bp, Vec::new(), true)
         .unwrap();
 
-    let mut runner = BlockRunner::<GrooveBlueprintPlugin, f32>::new(&params)
+    let mut runner = BlockRunner::<PaskovichPlugin, f32>::new(&params)
         .sample_rate(48_000.0)
         .outputs(0, 1024);
 
@@ -312,7 +312,7 @@ fn rt_paranoid_zero_alloc_dealloc_lock_in_steady_state_automation_jumps_and_load
             .unwrap();
         let empty = EventList::with_capacity(0);
         let mut out_events = EventList::with_capacity(1024);
-        let mut state = GrooveBlueprintPlugin::init(
+        let mut state = PaskovichPlugin::init(
             &params,
             &truce::core::tasks::InitContext::new(None),
         );
@@ -329,7 +329,7 @@ fn rt_paranoid_zero_alloc_dealloc_lock_in_steady_state_automation_jumps_and_load
             let mut buffer = unsafe { AudioBuffer::from_slices(&[], &mut [], 512) };
             let mut ctx = ProcessContext::new(&transport, 48_000.0, 512, &mut out_events);
             let _rt = truce::core::RtSection::enter();
-            let _ = GrooveBlueprintPlugin::process(
+            let _ = PaskovichPlugin::process(
                 &mut state,
                 &params,
                 &mut buffer,
@@ -347,7 +347,7 @@ fn rt_paranoid_zero_alloc_dealloc_lock_in_steady_state_automation_jumps_and_load
         let mut buffer = unsafe { AudioBuffer::from_slices(&[], &mut [], 512) };
         let mut ctx = ProcessContext::new(&stop_transport, 48_000.0, 512, &mut out_events);
         let _rt = truce::core::RtSection::enter();
-        let _ = GrooveBlueprintPlugin::process(
+        let _ = PaskovichPlugin::process(
             &mut state,
             &params,
             &mut buffer,

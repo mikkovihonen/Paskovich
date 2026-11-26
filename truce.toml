@@ -1,15 +1,15 @@
 [vendor]
 name = "Paskovich"
-id = "local.grooveblueprint"
-url = "https://localhost/grooveblueprint"
-au_manufacturer = "GrvB"
+id = "local.paskovich"
+url = "https://localhost/paskovich"
+au_manufacturer = "Pskv"
 
 [[plugin]]
 name = "Paskovich"
-bundle_id = "groove-blueprint"
+bundle_id = "paskovich"
 crate = "groove-plugin"
 category = "midi"
-fourcc = "GBlp"
+fourcc = "Psko"
 au_tag = "MIDI"
 vst3_subcategory = "Tools"
 macos_icon = "assets/Paskovich.icns"

@@ -21,6 +21,7 @@ au = ["dep:truce-au"]
 standalone = ["dep:truce-standalone"]
 shell = ["truce/shell"]
 rt-paranoid = ["truce/rt-paranoid"]
+e2e = []
 
 [dependencies]
 arc-swap.workspace = true
@@ -43,7 +44,12 @@ truce-standalone = { workspace = true, features = ["gui"], optional = true }
 clap-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
+midir.workspace = true
 truce-test.workspace = true
+
+[[test]]
+name = "e2e_pipeline"
+required-features = ["e2e"]
 
 [lints.clippy]
 all = "warn"

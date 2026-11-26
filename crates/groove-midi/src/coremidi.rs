@@ -253,7 +253,7 @@ pub enum CoreMidiCommand {
 /// Target `CoreMIDI` destination selection.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CoreMidiPortTarget {
-    /// Advertise virtual source `"GrooveBlueprint Out"` so any macOS DAW/synth can subscribe.
+    /// Advertise virtual source `"Paskovich Out"` so any macOS DAW/synth can subscribe.
     #[default]
     VirtualDefault,
     /// Match a hardware/system destination port whose name contains `substring` (case-insensitive).

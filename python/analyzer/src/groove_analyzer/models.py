@@ -267,7 +267,7 @@ class GenerationRecipe(StrictIrModel):
     track_overrides: list[TrackOverride] = Field(default_factory=list)
 
 
-class GrooveBlueprintDocument(StrictIrModel):
+class SongBlueprint(StrictIrModel):
     schema_version: Literal["1.0.0"] = Field(default=SCHEMA_VERSION, pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
     source_meta: SourceMeta
     tempo_map: list[TempoPoint] = Field(min_length=1)
@@ -275,6 +275,3 @@ class GrooveBlueprintDocument(StrictIrModel):
     harmonic_grid: list[ChordEvent]
     stems: list[Stem] = Field(min_length=1)
     generation_recipe: GenerationRecipe
-
-
-SongBlueprint = GrooveBlueprintDocument

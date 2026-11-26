@@ -1,5 +1,5 @@
 //! Native macOS `.mid` file materialization and `NSDraggingSession` helpers for
-//! `GrooveBlueprint`.
+//! `Paskovich`.
 
 pub mod cache;
 #[cfg(target_os = "macos")]
@@ -14,8 +14,9 @@ pub use cache::{
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    InstalledDropGuard, begin_midi_file_drag, install_audio_drop_handler, is_outbound_drag_active,
-    set_outbound_drag_active_for_test, should_accept_dropped_audio_path,
+    InstalledDropGuard, begin_midi_file_drag, extract_audio_path_from_pasteboard,
+    install_audio_drop_handler, is_outbound_drag_active, set_outbound_drag_active_for_test,
+    should_accept_dropped_audio_path,
 };
 
 #[derive(Debug, Error)]

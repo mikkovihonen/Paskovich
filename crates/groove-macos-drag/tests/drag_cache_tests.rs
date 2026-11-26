@@ -19,7 +19,7 @@ fn drag_cache_path_uses_macos_caches_and_materializes_valid_smf_files() {
     let dir = drag_cache_dir();
     let s = dir.to_string_lossy();
     assert!(
-        s.ends_with("Library/Caches/io.local.grooveblueprint/drag"),
+        s.ends_with("Library/Caches/io.local.paskovich/drag"),
         "unexpected drag cache dir: {s}"
     );
 
@@ -97,4 +97,89 @@ fn self_drop_suppression_blocks_audio_drop_while_outbound_midi_drag_active() {
     );
 
     set_outbound_drag_active_for_test(false);
+}
+
+#[cfg(target_os = "macos")]
+mod appkit_pasteboard_tests {
+    use std::fs;
+    use std::path::Path;
+
+    use groove_macos_drag::{DragError, begin_midi_file_drag, extract_audio_path_from_pasteboard};
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+    use objc2_foundation::{NSArray, NSString, NSURL};
+
+    fn make_file_url_array(paths: &[&Path]) -> objc2::rc::Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>> {
+        let urls: Vec<_> = paths
+            .iter()
+            .map(|path| NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())))
+            .collect();
+        let refs: Vec<&ProtocolObject<dyn NSPasteboardWriting>> = urls
+            .iter()
+            .map(|url| ProtocolObject::from_ref(&**url))
+            .collect();
+        NSArray::from_slice(&refs)
+    }
+
+    #[test]
+    fn appkit_pasteboard_file_url_extraction_and_drag_error_checks() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "paskovich_appkit_pb_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let txt_path = tmp_dir.join("notes.txt");
+        let wav_path = tmp_dir.join("groove.wav");
+        let aiff_path = tmp_dir.join("stem.aiff");
+        let missing_mid = tmp_dir.join("does_not_exist.mid");
+        fs::write(&txt_path, b"not audio").expect("write txt");
+        fs::write(&wav_path, b"RIFF0000WAVE").expect("write wav");
+        fs::write(&aiff_path, b"FORM0000AIFF").expect("write aiff");
+
+        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+
+        // 1. Single supported `.wav` file URL extracts properly.
+        pasteboard.clearContents();
+        let single_wav = make_file_url_array(&[&wav_path]);
+        assert!(pasteboard.writeObjects(&single_wav));
+        let extracted_wav =
+            extract_audio_path_from_pasteboard(&pasteboard).expect("extract single wav URL");
+        assert_eq!(
+            fs::canonicalize(&extracted_wav).unwrap_or(extracted_wav),
+            fs::canonicalize(&wav_path).unwrap_or_else(|_| wav_path.clone())
+        );
+
+        // 2. Multi-item pasteboard skips `.txt` and selects `.aiff`.
+        pasteboard.clearContents();
+        let multi_items = make_file_url_array(&[&txt_path, &aiff_path]);
+        assert!(pasteboard.writeObjects(&multi_items));
+        let extracted_aiff = extract_audio_path_from_pasteboard(&pasteboard)
+            .expect("extract supported aiff after skipping txt");
+        assert_eq!(
+            fs::canonicalize(&extracted_aiff).unwrap_or(extracted_aiff),
+            fs::canonicalize(&aiff_path).unwrap_or_else(|_| aiff_path.clone())
+        );
+
+        // 3. Unsupported-only pasteboard rejects cleanly.
+        pasteboard.clearContents();
+        let unsupported_only = make_file_url_array(&[&txt_path]);
+        assert!(pasteboard.writeObjects(&unsupported_only));
+        assert_eq!(extract_audio_path_from_pasteboard(&pasteboard), None);
+
+        // 4. Drag error checks without touching live NSView or system pasteboard.
+        assert!(matches!(
+            begin_midi_file_drag(std::ptr::null_mut(), &wav_path),
+            Err(DragError::NoTargetView | DragError::NotMainThread)
+        ));
+        assert!(matches!(
+            begin_midi_file_drag(std::ptr::null_mut(), &missing_mid),
+            Err(DragError::MissingMidiFile(_)
+                | DragError::NoTargetView
+                | DragError::NotMainThread)
+        ));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

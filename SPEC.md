@@ -1,7 +1,7 @@
-# SPEC.md — GrooveBlueprint Architecture & Implementation Specification
+# SPEC.md — Paskovich Architecture & Implementation Specification
 
 ## 1. Product Goal
-GrooveBlueprint is a local-first macOS MIDI plugin (**VST3, CLAP, AU v2/v3, and Standalone**) built in pure Rust (`truce`) with an offline Python Apple Silicon ML analysis sidecar. It takes any audio track, extracts its structural layout, tempo map, swing, syncopation, percussive accents, harmonic rhythm, and energy profile into a serializable **Song Blueprint IR**, and deterministically synthesizes fresh multi-track MIDI output that preserves the source's rhythmic pocket and energy arc without copying its exact melodies or chords.
+Paskovich is a local-first macOS MIDI plugin (**VST3, CLAP, AU v2/v3, and Standalone**) built in pure Rust (`truce`) with an offline Python Apple Silicon ML analysis sidecar. It takes any audio track, extracts its structural layout, tempo map, swing, syncopation, percussive accents, harmonic rhythm, and energy profile into a serializable **Song Blueprint IR**, and deterministically synthesizes fresh multi-track MIDI output that preserves the source's rhythmic pocket and energy arc without copying its exact melodies or chords.
 
 ### Core Capabilities
 - **Any audio in -> multi-track MIDI out** with user-selectable track count (`1..=16`).
@@ -10,7 +10,7 @@ GrooveBlueprint is a local-first macOS MIDI plugin (**VST3, CLAP, AU v2/v3, and 
 - **Dual output engine:**
   1. Offline SMF Type 1 `.mid` export (full arrangement, single track, or per-section clips via native macOS drag-and-drop and file export).
   2. Live sample-accurate host MIDI output + simultaneous **CoreMIDI virtual port & hardware MIDI output** (for multi-channel DAW routing in Ableton Live / FL Studio and direct Roland MC-707 clock-synced playback).
-- **Deterministic state persistence:** Reloading a saved DAW session (`snapshot_into` / `load_state`) or an external `.groove.json` file reproduces byte-identical MIDI without re-running ML analysis.
+- **Deterministic state persistence:** Reloading a saved DAW session (`snapshot_into` / `load_state`) or an external `.pasko.json` file reproduces byte-identical MIDI without re-running ML analysis.
 
 ---
 
@@ -76,7 +76,7 @@ Use `truce`'s off-thread snapshot publisher pattern (`snapshot_into` / `load_sta
 - **Hooks:**
   - `PluginLogic::state_changed`: bumps atomic epoch and schedules a `BackgroundTask` arrangement recompile.
   - `EditorUi::state_changed`: refreshes UI section/track caches and repaints.
-- **External `.groove.json`:** Import/Export actions serialize the exact same `SongBlueprint` + `GenerationRecipe` JSON matching `schema/song_blueprint.schema.json`.
+- **External `.pasko.json`:** Import/Export actions serialize the exact same `SongBlueprint` + `GenerationRecipe` JSON matching `schema/song_blueprint.schema.json`.
 
 ---
 
@@ -87,7 +87,7 @@ Use `truce`'s off-thread snapshot publisher pattern (`snapshot_into` / `load_sta
 uv run groove-analyzer analyze <input_audio> \
   --out <output_blueprint.json> \
   --work-dir <unique_uuid_dir> \
-  --models-dir "$HOME/Library/Application Support/GrooveBlueprint/models" \
+  --models-dir "$HOME/Library/Application Support/Paskovich/models" \
   --progress-ndjson
 ```
 
@@ -154,7 +154,7 @@ Given source stems and target track count `N` (`1..=16`):
 ## 7. `truce-egui` UI & Native macOS Drag-Out
 
 - **Window Size:** Default `1040 x 680` logical points, resizable, dark theme via `truce_egui::theme`.
-- **Top Bar:** Audio file drop/browse button, analysis progress bar + cancel button, `.groove.json` Load/Save buttons, hardware profile selector (`Roland MC-707`, `GM Standard`, `Custom`), CoreMIDI destination dropdown + virtual port status badge, and **Drag Full MIDI** chip.
+- **Top Bar:** Audio file drop/browse button, analysis progress bar + cancel button, `.pasko.json` Load/Save buttons, hardware profile selector (`Roland MC-707`, `GM Standard`, `Custom`), CoreMIDI destination dropdown + virtual port status badge, and **Drag Full MIDI** chip.
 - **Arrangement Timeline (Center-Top):** Horizontal section strip color-coded by `energy_tier` (`Low` slate, `Mid` teal, `High` amber, `Peak` crimson) with live playhead indicator from `PluginContext`. Each `(Section, Track)` cell is a draggable clip handle.
 - **Track Rack (Center-Bottom):** One row per output track showing:
   - Drag handle (single-track `.mid` drag-out)
