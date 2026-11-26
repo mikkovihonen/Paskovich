@@ -260,6 +260,25 @@ pub fn knob_tooltip(param_id: P) -> &'static str {
 
 static BUNDLE_ADDR_MARKER: u8 = 0;
 
+fn log_analyzer_failure(audio_path: Option<&Path>, detail: &str) {
+    let source = audio_path.map_or_else(|| "<none>".to_string(), |p| p.display().to_string());
+    eprintln!("[paskovich-analyzer] failure (input={source}): {detail}");
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let log_dir = home.join("Library/Logs/Paskovich");
+    if std::fs::create_dir_all(&log_dir).is_ok() {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("analyzer.log"))
+        {
+            let _ = writeln!(file, "input={source} | {detail}");
+        }
+    }
+}
+
 fn resolve_plugin_analyzer_config() -> Option<AnalyzerConfig> {
     let workspace_dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/analyzer");
     let bundle_resources = resolve_bundle_resources_dir(&BUNDLE_ADDR_MARKER);
@@ -799,6 +818,7 @@ impl GrooveUi {
             prev.cancel();
         }
         let Some(cfg) = resolve_plugin_analyzer_config() else {
+            log_analyzer_failure(Some(audio_path), "unable to locate analyzer runtime or workspace venv");
             self.status_override = Some(MSG_ERR_FAILED_OR_CANCELLED.to_string());
             return;
         };
@@ -812,6 +832,7 @@ impl GrooveUi {
                 self.active_job = Some(job);
             }
             Err(err) => {
+                log_analyzer_failure(Some(audio_path), &err.to_string());
                 self.status_override = Some(format_analysis_error(&err.to_string()).to_string());
             }
         }
@@ -954,6 +975,7 @@ impl GrooveUi {
             } else if cancelled {
                 self.status_override = Some(MSG_ERR_FAILED_OR_CANCELLED.to_string());
             } else if let Some(err) = error_msg {
+                log_analyzer_failure(None, &err);
                 self.status_override = Some(format_analysis_error(&err).to_string());
             }
         }

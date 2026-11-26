@@ -74,13 +74,15 @@ impl AnalyzerConfig {
     /// Construct a workspace `uv` config pointing to `analyzer_dir` and resolved models dir.
     #[must_use]
     pub fn new(analyzer_dir: impl Into<PathBuf>) -> Self {
+        let dir = analyzer_dir.into();
+        let ffmpeg_executable = resolve_dev_ffmpeg(Some(&dir), None);
         Self {
             runtime: AnalyzerRuntime::Uv {
                 uv_executable: resolve_uv_executable(),
-                analyzer_dir: analyzer_dir.into(),
+                analyzer_dir: dir,
             },
             models_dir: default_models_dir(),
-            ffmpeg_executable: None,
+            ffmpeg_executable,
             fast_mode: false,
             offline: true,
             extra_env: BTreeMap::new(),
@@ -91,10 +93,7 @@ impl AnalyzerConfig {
     #[must_use]
     pub fn direct_python(python_executable: impl Into<PathBuf>) -> Self {
         let python = python_executable.into();
-        let ffmpeg_executable = python
-            .parent()
-            .map(|bin| bin.join("ffmpeg"))
-            .filter(|p| p.is_file());
+        let ffmpeg_executable = resolve_packaged_ffmpeg(&python);
         Self {
             runtime: AnalyzerRuntime::DirectPython {
                 python_executable: python,
@@ -111,11 +110,12 @@ impl AnalyzerConfig {
     ///
     /// Priority order for runtime:
     /// 1. `PASKOVICH_PYTHON` env override (`DirectPython`)
-    /// 2. `PASKOVICH_ANALYZER_DIR` / `GROOVE_ANALYZER_DIR` env override (`Uv`)
+    /// 2. `PASKOVICH_ANALYZER_DIR` / `GROOVE_ANALYZER_DIR` env override (`.venv` `DirectPython` or `Uv`)
     /// 3. User runtime: `~/Library/Application Support/Paskovich/runtime/bin/python3.14`
     /// 4. Bundle resources runtime: `<bundle_resources>/runtime/bin/python3.14`
     /// 5. System shared runtime: `/Library/Application Support/Paskovich/runtime/bin/python3.14`
-    /// 6. Developer workspace checkouts (`workspace_analyzer_hint` or `./python/analyzer`)
+    /// 6. Developer workspace checkouts (`workspace_analyzer_hint` or `./python/analyzer`,
+    ///    preferring `.venv/bin/python3` when present before `uv`)
     #[must_use]
     pub fn resolve_for_plugin(
         workspace_analyzer_hint: Option<&Path>,
@@ -133,10 +133,9 @@ impl AnalyzerConfig {
 
         for env_key in ["PASKOVICH_ANALYZER_DIR", "GROOVE_ANALYZER_DIR"] {
             if let Some(dir) = std::env::var_os(env_key).map(PathBuf::from)
-                && dir.join("pyproject.toml").is_file()
+                && let Some(cfg) =
+                    resolve_workspace_analyzer_config(&dir, bundle_resources, models_dir.clone())
             {
-                let mut cfg = Self::new(dir);
-                cfg.models_dir = models_dir;
                 return Some(cfg);
             }
         }
@@ -157,28 +156,130 @@ impl AnalyzerConfig {
         for candidate in packaged_python_candidates {
             if candidate.is_file() {
                 let mut cfg = Self::direct_python(candidate);
+                if cfg.ffmpeg_executable.is_none() {
+                    cfg.ffmpeg_executable = resolve_packaged_ffmpeg_from_resources(bundle_resources);
+                }
                 cfg.models_dir = models_dir;
                 return Some(cfg);
             }
         }
 
         if let Some(dev_dir) = workspace_analyzer_hint
-            && dev_dir.join("pyproject.toml").is_file()
+            && let Some(cfg) =
+                resolve_workspace_analyzer_config(dev_dir, bundle_resources, models_dir.clone())
         {
-            let mut cfg = Self::new(dev_dir);
-            cfg.models_dir = models_dir;
             return Some(cfg);
         }
 
         let cwd_rel = PathBuf::from("python/analyzer");
-        if cwd_rel.join("pyproject.toml").is_file() {
-            let mut cfg = Self::new(cwd_rel);
-            cfg.models_dir = models_dir;
+        if let Some(cfg) = resolve_workspace_analyzer_config(&cwd_rel, bundle_resources, models_dir)
+        {
             return Some(cfg);
         }
 
         None
     }
+}
+
+fn resolve_packaged_ffmpeg(python_executable: &Path) -> Option<PathBuf> {
+    if let Some(env_ff) = std::env::var_os("PASKOVICH_FFMPEG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && env_ff.is_file()
+    {
+        return Some(env_ff);
+    }
+    python_executable
+        .parent()
+        .map(|bin| bin.join("ffmpeg"))
+        .filter(|p| p.is_file())
+}
+
+fn resolve_packaged_ffmpeg_from_resources(bundle_resources: Option<&Path>) -> Option<PathBuf> {
+    let res = bundle_resources?;
+    for rel in ["bin/ffmpeg", "runtime/bin/ffmpeg"] {
+        let cand = res.join(rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn resolve_dev_ffmpeg(
+    analyzer_dir: Option<&Path>,
+    bundle_resources: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(env_ff) = std::env::var_os("PASKOVICH_FFMPEG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && env_ff.is_file()
+    {
+        return Some(env_ff);
+    }
+    if let Some(res_ff) = resolve_packaged_ffmpeg_from_resources(bundle_resources) {
+        return Some(res_ff);
+    }
+    if let Some(dir) = analyzer_dir {
+        let venv_ff = dir.join(".venv/bin/ffmpeg");
+        if venv_ff.is_file() {
+            return Some(venv_ff);
+        }
+        if let Some(repo_root) = dir.parent().and_then(Path::parent) {
+            for rel in [
+                "target/dist/ffmpeg-stage/bin/ffmpeg",
+                "target/dist/staging/runtime_root/Library/Application Support/Paskovich/runtime/bin/ffmpeg",
+            ] {
+                let cand = repo_root.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    for sys_cand in [
+        "/Library/Application Support/Paskovich/runtime/bin/ffmpeg",
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+    ] {
+        let cand = PathBuf::from(sys_cand);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn resolve_workspace_analyzer_config(
+    analyzer_dir: &Path,
+    bundle_resources: Option<&Path>,
+    models_dir: PathBuf,
+) -> Option<AnalyzerConfig> {
+    if !analyzer_dir.join("pyproject.toml").is_file() {
+        return None;
+    }
+    let ffmpeg_executable = resolve_dev_ffmpeg(Some(analyzer_dir), bundle_resources);
+    for bin_name in [".venv/bin/python3", ".venv/bin/python3.14", ".venv/bin/python"] {
+        let venv_py = analyzer_dir.join(bin_name);
+        if venv_py.is_file() {
+            return Some(AnalyzerConfig {
+                runtime: AnalyzerRuntime::DirectPython {
+                    python_executable: venv_py,
+                },
+                models_dir,
+                ffmpeg_executable,
+                fast_mode: false,
+                offline: true,
+                extra_env: BTreeMap::new(),
+            });
+        }
+    }
+    let mut cfg = AnalyzerConfig::new(analyzer_dir);
+    cfg.models_dir = models_dir;
+    if cfg.ffmpeg_executable.is_none() {
+        cfg.ffmpeg_executable = ffmpeg_executable;
+    }
+    Some(cfg)
 }
 
 fn resolve_uv_executable() -> PathBuf {
@@ -199,6 +300,12 @@ fn resolve_uv_executable() -> PathBuf {
         let local_uv = home.join(".local/bin/uv");
         if local_uv.is_file() {
             return local_uv;
+        }
+    }
+    for common in ["/opt/homebrew/bin/uv", "/usr/local/bin/uv"] {
+        let cand = PathBuf::from(common);
+        if cand.is_file() {
+            return cand;
         }
     }
     PathBuf::from("uv")

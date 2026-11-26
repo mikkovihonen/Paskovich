@@ -282,3 +282,28 @@ fn direct_python_command_uses_sanitized_env_and_bundled_ffmpeg() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn resolve_for_plugin_prefers_workspace_venv_with_resolved_ffmpeg() {
+    let analyzer_dir = workspace_root().join("python/analyzer");
+    if !analyzer_dir.join(".venv/bin/python3").is_file() {
+        return;
+    }
+    let cfg = AnalyzerConfig::resolve_for_plugin(Some(&analyzer_dir), None)
+        .expect("resolve workspace analyzer config");
+    assert!(
+        matches!(cfg.runtime, AnalyzerRuntime::DirectPython { .. }),
+        "expected workspace .venv to resolve DirectPython without relying on Finder PATH uv, got {:?}",
+        cfg.runtime
+    );
+    let cmd = build_analyzer_command(
+        &cfg,
+        Path::new("/tmp/B.W.H. - Stop (1983).mp3"),
+        Path::new("/tmp/out.json"),
+        Path::new("/tmp/work"),
+    );
+    assert_eq!(cmd.env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+    if cfg.ffmpeg_executable.is_some() {
+        assert!(cmd.env.contains_key("PASKOVICH_FFMPEG"));
+    }
+}
