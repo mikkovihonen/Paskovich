@@ -464,11 +464,67 @@ fn draw_maestro_knob(
     });
 }
 
+fn capture_param_norms(params: &GrooveParams) -> Vec<(u32, f64)> {
+    params
+        .param_infos()
+        .into_iter()
+        .filter_map(|info| params.get_normalized(info.id).map(|v| (info.id, v)))
+        .collect()
+}
+
+fn sync_params_to_host(state: &PluginContext<GrooveParams>, prev_norms: &[(u32, f64)]) {
+    let params = state.params();
+    for &(id, prev) in prev_norms {
+        let Some(norm) = params.get_normalized(id) else {
+            continue;
+        };
+        if (norm - prev).abs() > 1e-6 {
+            state.automate(id, norm);
+        }
+    }
+}
+
+/// Injectable file picker hooks for `"Feed the Maestro..."`, `"Open Score"`, and `"Archive Score"`.
+#[doc(hidden)]
+pub struct DialogHooks {
+    pub pick_audio: Box<dyn FnMut() -> Option<PathBuf> + Send>,
+    pub pick_score: Box<dyn FnMut() -> Option<PathBuf> + Send>,
+    pub save_score: Box<dyn FnMut() -> Option<PathBuf> + Send>,
+}
+
+impl Default for DialogHooks {
+    fn default() -> Self {
+        Self {
+            pick_audio: Box::new(|| {
+                rfd::FileDialog::new()
+                    .add_filter(
+                        "Audio Files",
+                        &["wav", "aif", "aiff", "flac", "mp3", "m4a", "ogg", "caf"],
+                    )
+                    .pick_file()
+            }),
+            pick_score: Box::new(|| {
+                rfd::FileDialog::new()
+                    .add_filter("Paskovich Score (.pasko.json)", &["json"])
+                    .pick_file()
+            }),
+            save_score: Box::new(|| {
+                rfd::FileDialog::new()
+                    .set_file_name("paskovich_score.pasko.json")
+                    .add_filter("Paskovich Score (.pasko.json)", &["json"])
+                    .save_file()
+            }),
+        }
+    }
+}
+
 /// Stateful `truce-egui` UI driving Maestro Paskovich.
+#[doc(hidden)]
 pub struct GrooveUi {
     host_nsview_ptr: Arc<AtomicUsize>,
     dropped_audio: Arc<Mutex<Option<PathBuf>>>,
     hovering_audio: Arc<AtomicBool>,
+    dialogs: DialogHooks,
     active_job: Option<AnalyzerJobHandle>,
     analysis_progress: f32,
     analysis_stage: String,
@@ -485,10 +541,27 @@ impl GrooveUi {
         dropped_audio: Arc<Mutex<Option<PathBuf>>>,
         hovering_audio: Arc<AtomicBool>,
     ) -> Self {
+        Self::new_with_dialogs(
+            host_nsview_ptr,
+            dropped_audio,
+            hovering_audio,
+            DialogHooks::default(),
+        )
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_with_dialogs(
+        host_nsview_ptr: Arc<AtomicUsize>,
+        dropped_audio: Arc<Mutex<Option<PathBuf>>>,
+        hovering_audio: Arc<AtomicBool>,
+        dialogs: DialogHooks,
+    ) -> Self {
         Self {
             host_nsview_ptr,
             dropped_audio,
             hovering_audio,
+            dialogs,
             active_job: None,
             analysis_progress: 0.0,
             analysis_stage: String::new(),
@@ -498,6 +571,29 @@ impl GrooveUi {
             selected_midi_port: None,
             show_about_modal: false,
         }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_for_test(dialogs: DialogHooks) -> Self {
+        Self::new_with_dialogs(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            dialogs,
+        )
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn status_override(&self) -> Option<&str> {
+        self.status_override.as_deref()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_analyzing(&self) -> bool {
+        self.active_job.is_some()
     }
 
     fn effective_status_line(
@@ -546,7 +642,8 @@ impl GrooveUi {
         }
     }
 
-    fn poll_background_events(&mut self, ctx: &egui::Context, params: &GrooveParams) {
+    fn poll_background_events(&mut self, ctx: &egui::Context, state: &PluginContext<GrooveParams>) {
+        let params = state.params();
         #[cfg(target_os = "macos")]
         let outbound_active = groove_macos_drag::is_outbound_drag_active();
         #[cfg(not(target_os = "macos"))]
@@ -605,8 +702,10 @@ impl GrooveUi {
         if finished {
             self.active_job = None;
             if let Some(bp) = completed_blueprint {
-                match params.load_blueprint_and_compile(bp, Vec::new(), true) {
+                let prev_norms = capture_param_norms(params);
+                match params.load_analyzed_blueprint(bp) {
                     Ok(_) => {
+                        sync_params_to_host(state, &prev_norms);
                         self.status_override = None;
                     }
                     Err(e) => {
@@ -732,9 +831,10 @@ impl GrooveUi {
     fn draw_top_bar(
         &mut self,
         ui: &mut egui::Ui,
-        params: &GrooveParams,
+        state: &PluginContext<GrooveParams>,
         snapshot: Option<&UiBlueprintSnapshot>,
     ) {
+        let params = state.params();
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
@@ -807,23 +907,18 @@ impl GrooveUi {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
                 if ui.button("Feed the Maestro...").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter(
-                            "Audio Files",
-                            &["wav", "aif", "aiff", "flac", "mp3", "m4a", "ogg", "caf"],
-                        )
-                        .pick_file()
+                    && let Some(path) = (self.dialogs.pick_audio)()
                 {
                     self.start_audio_analysis(&path);
                 }
 
                 if ui.button("Open Score").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Paskovich Score (.pasko.json)", &["json"])
-                        .pick_file()
+                    && let Some(path) = (self.dialogs.pick_score)()
                 {
+                    let prev_norms = capture_param_norms(params);
                     match params.load_blueprint_json(&path) {
                         Ok(()) => {
+                            sync_params_to_host(state, &prev_norms);
                             self.status_override = None;
                         }
                         Err(e) => {
@@ -835,10 +930,7 @@ impl GrooveUi {
                 if ui
                     .add_enabled(snapshot.is_some(), egui::Button::new("Archive Score"))
                     .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("paskovich_score.pasko.json")
-                        .add_filter("Paskovich Score (.pasko.json)", &["json"])
-                        .save_file()
+                    && let Some(path) = (self.dialogs.save_score)()
                 {
                     match params.save_blueprint_json(&path) {
                         Ok(()) => {
@@ -850,8 +942,11 @@ impl GrooveUi {
                     }
                 }
 
-                let active_profile = snapshot
-                    .map_or("roland_mc707_8ch", |s| s.recipe.hardware_profile.as_str());
+                let fallback_profile = params.active_hardware_profile();
+                let active_profile = snapshot.map_or(
+                    fallback_profile.as_str(),
+                    |s| s.recipe.hardware_profile.as_str(),
+                );
                 egui::ComboBox::from_id_salt("paskovich_profile_combo")
                     .selected_text(format!("Ensemble: {}", profile_display(active_profile)))
                     .width(185.0)
@@ -864,9 +959,12 @@ impl GrooveUi {
                             if ui
                                 .selectable_label(active_profile == id, label)
                                 .clicked()
-                                && let Err(e) = params.apply_hardware_profile(id)
                             {
-                                self.status_override = Some(e);
+                                let prev_norms = capture_param_norms(params);
+                                match params.apply_hardware_profile(id) {
+                                    Ok(()) => sync_params_to_host(state, &prev_norms),
+                                    Err(e) => self.status_override = Some(e),
+                                }
                             }
                         }
                     });
@@ -1451,6 +1549,7 @@ impl GrooveUi {
         egui::ComboBox::from_id_salt(("paskovich_track_ch", track.track_index))
             .selected_text(format!("Ch {ch}"))
             .width(64.0)
+            .height(360.0)
             .show_ui(ui, |ui| {
                 for c in 1..=16u8 {
                     ui.selectable_value(&mut ch, c, format!("Ch {c}"));
@@ -1470,7 +1569,7 @@ impl GrooveUi {
 
 impl EditorUi<GrooveParams> for GrooveUi {
     fn ui(&mut self, ui: &mut egui::Ui, state: &PluginContext<GrooveParams>) {
-        self.poll_background_events(ui.ctx(), state.params());
+        self.poll_background_events(ui.ctx(), state);
         let snapshot = state.params().ui_snapshot();
         let has_blueprint = snapshot.is_some();
 
@@ -1479,7 +1578,7 @@ impl EditorUi<GrooveParams> for GrooveUi {
             .resizable(false)
             .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(10.0))
             .show_inside(ui, |ui| {
-                self.draw_top_bar(ui, state.params(), snapshot.as_ref());
+                self.draw_top_bar(ui, state, snapshot.as_ref());
             });
 
         let coremidi_port = state.params().connected_coremidi_port();

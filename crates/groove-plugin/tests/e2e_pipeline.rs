@@ -343,6 +343,167 @@ fn e2e_editor_drop_async_analysis_and_render() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
+struct E2eUiHarness {
+    ctx: egui::Context,
+    plugin_ctx: truce::core::editor::PluginContext<GrooveParams>,
+    ui: groove_plugin::editor::GrooveUi,
+}
+
+impl E2eUiHarness {
+    fn new(
+        params: Arc<GrooveParams>,
+        dialogs: groove_plugin::editor::DialogHooks,
+    ) -> Self {
+        use groove_plugin::editor::{GrooveUi, concert_hall_noir_visuals};
+        use truce::core::editor::{ClosureBridge, PluginContext};
+
+        let ctx = egui::Context::default();
+        ctx.set_visuals(concert_hall_noir_visuals());
+        let p_get = Arc::clone(&params);
+        let p_set = Arc::clone(&params);
+        let p_plain = Arc::clone(&params);
+        let p_fmt = Arc::clone(&params);
+        let bridge: Arc<dyn truce::core::editor::EditorBridge> = Arc::new(ClosureBridge {
+            begin_edit: Box::new(|_| {}),
+            set_param: Box::new(move |id, norm| p_set.set_normalized(id, norm)),
+            end_edit: Box::new(|_| {}),
+            request_resize: Box::new(|_, _| true),
+            get_param: Box::new(move |id| p_get.get_normalized(id).unwrap_or(0.0)),
+            get_param_plain: Box::new(move |id| p_plain.get_plain(id).unwrap_or(0.0)),
+            format_param: Box::new(move |id| {
+                let plain = p_fmt.get_plain(id).unwrap_or(0.0);
+                p_fmt.format_value(id, plain).unwrap_or_default()
+            }),
+            get_meter: Box::new(|_| 0.0),
+            get_state: Box::new(Vec::new),
+            set_state: Box::new(|_| {}),
+            transport: Box::new(|| None),
+        });
+        Self {
+            ctx,
+            plugin_ctx: PluginContext::new(bridge, params),
+            ui: GrooveUi::new_for_test(dialogs),
+        }
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+        use truce_egui::EditorUi as _;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 680.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        self.ctx
+            .run_ui(raw, |egui_ui| self.ui.ui(egui_ui, &self.plugin_ctx))
+            .shapes
+    }
+
+    fn click_label(&mut self, label: &str) {
+        fn walk(s: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::epaint::Shape::Text(ts) if ts.galley.text() == label => {
+                    Some(ts.pos + ts.galley.size() * 0.5)
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|x| walk(x, label)),
+                _ => None,
+            }
+        }
+        let shapes = self.frame(Vec::new());
+        let pos = shapes
+            .iter()
+            .find_map(|c| walk(&c.shape, label))
+            .expect("rendered button present");
+        let _ = self.frame(vec![egui::Event::PointerMoved(pos)]);
+        let _ = self.frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = self.frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = self.frame(Vec::new());
+    }
+}
+
+#[test]
+fn e2e_feed_maestro_and_open_score_preserve_custom_routing() {
+    use groove_plugin::editor::DialogHooks;
+
+    let tmp_dir = temp_test_dir("feed_open_custom");
+    let audio_fixture = workspace_root().join("tests/fixtures/electronic_124bpm_loop.wav");
+    assert!(audio_fixture.is_file());
+    let score_path = tmp_dir.join("custom_routed.pasko.json");
+
+    let params = Plugin::create().params_arc();
+    params
+        .apply_hardware_profile("custom")
+        .expect("select custom routing before analysis");
+    assert_eq!(params.active_hardware_profile(), "custom");
+
+    let picked_audio = Arc::new(Mutex::new(Some(audio_fixture)));
+    let mut h1 = E2eUiHarness::new(
+        Arc::clone(&params),
+        DialogHooks {
+            pick_audio: Box::new(move || picked_audio.lock().expect("lock audio").take()),
+            pick_score: Box::new(|| None),
+            save_score: Box::new(|| None),
+        },
+    );
+
+    // 1. Click "Feed the Maestro..." -> full offline ML analysis completes cleanly.
+    h1.click_label("Feed the Maestro...");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let _ = h1.frame(Vec::new());
+        if let Some(snap) = params.ui_snapshot()
+            && snap.arrangement.is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Feed the Maestro timed out");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    assert_eq!(params.active_hardware_profile(), "custom");
+    params
+        .edit_track_route(0, 1, |r| r.midi_channel = 15)
+        .expect("custom route track 0 -> Ch 15");
+    params
+        .save_blueprint_json(&score_path)
+        .expect("save custom-routed .pasko.json");
+
+    // 2. Fresh plugin instance opens the archived score via "Open Score" button.
+    let params2 = Plugin::create().params_arc();
+    let score_pick = score_path.clone();
+    let mut h2 = E2eUiHarness::new(
+        Arc::clone(&params2),
+        DialogHooks {
+            pick_audio: Box::new(|| None),
+            pick_score: Box::new(move || Some(score_pick.clone())),
+            save_score: Box::new(|| None),
+        },
+    );
+    h2.click_label("Open Score");
+
+    let loaded_snap = params2.ui_snapshot().expect("Open Score loaded snapshot");
+    assert_eq!(loaded_snap.recipe.hardware_profile, "custom");
+    assert_eq!(
+        loaded_snap.arrangement.expect("arrangement").tracks[0].midi_channel,
+        15
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
 #[cfg(target_os = "macos")]
 fn drive_coremidi_only_playback(
     params: &GrooveParams,

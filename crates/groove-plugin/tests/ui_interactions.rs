@@ -1,0 +1,461 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use egui::Pos2;
+use groove_ir::SongBlueprint;
+use groove_midi::{ExportScope, export_smf_bytes, validate_smf_bytes};
+use groove_plugin::editor::{DialogHooks, GrooveUi, concert_hall_noir_visuals};
+use groove_plugin::{GrooveParams, OutputModeParam, Plugin};
+use truce::core::PluginRuntime as _;
+use truce::core::editor::{ClosureBridge, PluginContext};
+use truce::core::state::snapshot_plugin;
+use truce::prelude::*;
+use truce_test::driver;
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn temp_test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("paskovich_ui_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn golden_blueprint() -> SongBlueprint {
+    const JSON: &str = include_str!("../../../tests/fixtures/golden_blueprint.json");
+    SongBlueprint::from_json_str(JSON).expect("golden_blueprint.json valid")
+}
+
+struct TestHostHarness {
+    ctx: egui::Context,
+    plugin_ctx: PluginContext<GrooveParams>,
+    ui: GrooveUi,
+    automated_ids: Arc<Mutex<Vec<(u32, f64)>>>,
+    last_shapes: Vec<egui::epaint::ClippedShape>,
+    time_sec: f64,
+}
+
+impl TestHostHarness {
+    fn new(params: Arc<GrooveParams>, dialogs: DialogHooks) -> Self {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(concert_hall_noir_visuals());
+
+        let automated_ids = Arc::new(Mutex::new(Vec::new()));
+        let p_set = Arc::clone(&params);
+        let log_set = Arc::clone(&automated_ids);
+        let p_get = Arc::clone(&params);
+        let p_plain = Arc::clone(&params);
+        let p_fmt = Arc::clone(&params);
+
+        let bridge: Arc<dyn truce::core::editor::EditorBridge> = Arc::new(ClosureBridge {
+            begin_edit: Box::new(|_| {}),
+            set_param: Box::new(move |id, norm| {
+                p_set.set_normalized(id, norm);
+                if let Ok(mut guard) = log_set.lock() {
+                    guard.push((id, norm));
+                }
+            }),
+            end_edit: Box::new(|_| {}),
+            request_resize: Box::new(|_, _| true),
+            get_param: Box::new(move |id| p_get.get_normalized(id).unwrap_or(0.0)),
+            get_param_plain: Box::new(move |id| p_plain.get_plain(id).unwrap_or(0.0)),
+            format_param: Box::new(move |id| {
+                let plain = p_fmt.get_plain(id).unwrap_or(0.0);
+                p_fmt.format_value(id, plain).unwrap_or_default()
+            }),
+            get_meter: Box::new(|_| 0.0),
+            get_state: Box::new(Vec::new),
+            set_state: Box::new(|_| {}),
+            transport: Box::new(|| None),
+        });
+
+        let plugin_ctx = PluginContext::new(bridge, params);
+        let mut harness = Self {
+            ctx,
+            plugin_ctx,
+            ui: GrooveUi::new_for_test(dialogs),
+            automated_ids,
+            last_shapes: Vec::new(),
+            time_sec: 0.0,
+        };
+        harness.step(Vec::new());
+        harness
+    }
+
+    fn step(&mut self, events: Vec<egui::Event>) {
+        self.time_sec += 1.0 / 60.0;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(1040.0, 680.0),
+            )),
+            time: Some(self.time_sec),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let output = self.ctx.run_ui(raw_input, |ui| {
+            use truce_egui::EditorUi as _;
+            self.ui.ui(ui, &self.plugin_ctx);
+        });
+        self.last_shapes = output.shapes;
+    }
+
+    fn text_centers(&self, exact_or_prefix: &str, exact: bool) -> Vec<Pos2> {
+        let mut out = Vec::new();
+        collect_text_centers(&self.last_shapes, exact_or_prefix, exact, &mut out);
+        out.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+        out
+    }
+
+    fn click_pos(&mut self, pos: Pos2) {
+        self.step(vec![egui::Event::PointerMoved(pos)]);
+        self.step(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        self.step(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        self.step(Vec::new());
+    }
+
+    fn click_text_nth(&mut self, label: &str, exact: bool, idx: usize) {
+        let hits = self.text_centers(label, exact);
+        assert!(
+            idx < hits.len(),
+            "missing rendered UI text `{label}` (exact={exact}, idx={idx}, found={})",
+            hits.len()
+        );
+        self.click_pos(hits[idx]);
+    }
+}
+
+fn scan_shape(
+    shape: &egui::epaint::Shape,
+    needle: &str,
+    exact: bool,
+    out: &mut Vec<Pos2>,
+) {
+    match shape {
+        egui::epaint::Shape::Text(ts) => {
+            let txt = ts.galley.text();
+            let matched = if exact {
+                txt == needle
+            } else {
+                txt.contains(needle)
+            };
+            if matched {
+                out.push(ts.pos + ts.galley.size() * 0.5);
+            }
+        }
+        egui::epaint::Shape::Vec(children) => {
+            for ch in children {
+                scan_shape(ch, needle, exact, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_text_centers(
+    shapes: &[egui::epaint::ClippedShape],
+    needle: &str,
+    exact: bool,
+    out: &mut Vec<Pos2>,
+) {
+    for cs in shapes {
+        scan_shape(&cs.shape, needle, exact, out);
+    }
+}
+
+#[test]
+fn open_score_button_loads_valid_pasko_json_and_rejects_invalid_json() {
+    let tmp = temp_test_dir("open_score");
+    let bad_path = tmp.join("broken.pasko.json");
+    let valid_path = tmp.join("valid.pasko.json");
+    let archived_path = tmp.join("archived.pasko.json");
+    fs::write(&bad_path, "{ not valid json").expect("write bad json");
+
+    let mut bp = golden_blueprint();
+    bp.generation_recipe.hardware_profile = "custom".to_string();
+    bp.generation_recipe.target_track_count = 6;
+    bp.generation_recipe.track_overrides = vec![groove_ir::TrackOverride {
+        track_index: 0,
+        midi_channel: 12,
+        muted: false,
+        custom_label: Some("CustomDrums".to_string()),
+    }];
+    fs::write(
+        &valid_path,
+        bp.to_json_string_pretty().expect("serialize blueprint"),
+    )
+    .expect("write valid pasko");
+
+    let score_queue = Arc::new(Mutex::new(vec![Some(bad_path), Some(valid_path)]));
+    let q_clone = Arc::clone(&score_queue);
+    let save_target = archived_path.clone();
+
+    let params = Plugin::create().params_arc();
+    let mut h = TestHostHarness::new(
+        Arc::clone(&params),
+        DialogHooks {
+            pick_audio: Box::new(|| None),
+            pick_score: Box::new(move || {
+                let mut g = q_clone.lock().expect("lock queue");
+                if g.is_empty() { None } else { g.remove(0) }
+            }),
+            save_score: Box::new(move || Some(save_target.clone())),
+        },
+    );
+
+    // 1. Clicking Open Score with invalid JSON sets readable rejection banner cleanly.
+    h.click_text_nth("Open Score", true, 0);
+    assert!(
+        h.ui.status_override()
+            .is_some_and(|s| s.starts_with("Score rejected:")),
+        "expected Score rejected banner, got {:?}",
+        h.ui.status_override()
+    );
+    assert!(params.ui_snapshot().is_none());
+
+    // 2. Clicking Open Score with valid .pasko.json clears status, compiles custom routing, and syncs host params.
+    h.click_text_nth("Open Score", true, 0);
+    assert_eq!(h.ui.status_override(), None);
+    let snap = params
+        .ui_snapshot()
+        .expect("snapshot loaded via Open Score button");
+    assert_eq!(snap.recipe.hardware_profile, "custom");
+    let arr = snap.arrangement.expect("compiled arrangement");
+    assert_eq!(arr.tracks[0].midi_channel, 12);
+    assert_eq!(arr.tracks[0].role_label, "CustomDrums");
+    assert!(!h.automated_ids.lock().expect("lock auto").is_empty());
+
+    // 3. Clicking Archive Score writes roundtrip-valid .pasko.json back to disk.
+    h.click_text_nth("Archive Score", true, 0);
+    assert!(archived_path.is_file());
+    let reloaded =
+        SongBlueprint::from_json_str(&fs::read_to_string(&archived_path).expect("read archive"))
+            .expect("archived score valid");
+    assert_eq!(reloaded.generation_recipe.hardware_profile, "custom");
+    assert_eq!(reloaded.generation_recipe.track_overrides[0].midi_channel, 12);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn feed_the_maestro_button_rejects_bad_file_starts_and_cancels_analysis() {
+    let tmp = temp_test_dir("feed_maestro");
+    let bad_audio = tmp.join("bad.txt");
+    fs::write(&bad_audio, b"not audio").expect("write bad audio");
+    let real_wav = workspace_root().join("tests/fixtures/electronic_124bpm_loop.wav");
+    assert!(real_wav.is_file());
+
+    let audio_queue = Arc::new(Mutex::new(vec![Some(bad_audio), Some(real_wav)]));
+    let q_clone = Arc::clone(&audio_queue);
+
+    let params = Plugin::create().params_arc();
+    let mut h = TestHostHarness::new(
+        Arc::clone(&params),
+        DialogHooks {
+            pick_audio: Box::new(move || {
+                let mut g = q_clone.lock().expect("lock queue");
+                if g.is_empty() { None } else { g.remove(0) }
+            }),
+            pick_score: Box::new(|| None),
+            save_score: Box::new(|| None),
+        },
+    );
+
+    // 1. Clicking Feed the Maestro... with unsupported extension shows Paskovich rejection copy.
+    h.click_text_nth("Feed the Maestro...", true, 0);
+    assert_eq!(
+        h.ui.status_override(),
+        Some("Even Paskovich has standards. Submit valid WAV, FLAC, AIFF, or MP3.")
+    );
+    assert!(!h.ui.is_analyzing());
+
+    // 2. Clicking Feed the Maestro... with valid WAV spawns analyzer job & renders Cancel control.
+    h.click_text_nth("Feed the Maestro...", true, 0);
+    assert!(h.ui.is_analyzing(), "expected analyzer job running");
+    h.step(Vec::new());
+    assert!(
+        !h.text_centers("Cancel", true).is_empty(),
+        "expected Cancel button while analyzing"
+    );
+
+    // 3. Clicking Cancel terminates the job cleanly and resets state.
+    h.click_text_nth("Cancel", true, 0);
+    let cancel_deadline = Instant::now() + Duration::from_secs(5);
+    while h.ui.is_analyzing() {
+        assert!(Instant::now() < cancel_deadline, "Cancel timed out");
+        h.step(Vec::new());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        h.ui.status_override(),
+        Some("The Maestro walked out of the rehearsal hall. Try again.")
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn custom_routing_ensemble_dropdown_and_track_rack_controls_update_midi_and_persist() {
+    let params = Plugin::create().params_arc();
+    let mut h = TestHostHarness::new(Arc::clone(&params), DialogHooks::default());
+
+    // 1. Custom Routing MUST work even before loading any blueprint or audio.
+    assert_eq!(params.active_hardware_profile(), "roland_mc707_8ch");
+    h.click_text_nth("Ensemble:", false, 0);
+    h.click_text_nth("Custom Routing", true, 0);
+    assert_eq!(params.active_hardware_profile(), "custom");
+    assert!(
+        !h.text_centers("Ensemble: Custom", true).is_empty(),
+        "top bar must display selected Custom ensemble before blueprint load"
+    );
+
+    // 2. Loading freshly analyzed audio must preserve pre-selected Custom ensemble profile.
+    params
+        .load_analyzed_blueprint(golden_blueprint())
+        .expect("load analyzed blueprint");
+    h.step(Vec::new());
+    assert_eq!(params.active_hardware_profile(), "custom");
+    assert!(!h.text_centers("Ensemble: Custom", true).is_empty());
+
+    // 3. Edit Track 0 channel (Ch 1 -> Ch 10) directly through egui ComboBox click.
+    assert_eq!(params.latest_arrangement().unwrap().tracks[0].midi_channel, 1);
+    h.click_text_nth("Ch 1", true, 0);
+    h.click_text_nth("Ch 10", true, 0);
+    let arr_after_ch = params.latest_arrangement().expect("arrangement after ch edit");
+    assert_eq!(arr_after_ch.tracks[0].midi_channel, 10);
+    assert_eq!(
+        arr_after_ch.tracks[1].midi_channel, 2,
+        "non-edited tracks must retain existing channels when custom routing is active"
+    );
+
+    // 4. Switch Ensemble to GM Standard (ch 10 drums) then back to Custom Routing,
+    //    then toggle Mute on Track 1 via Track Rack button click.
+    h.click_text_nth("Ensemble: Custom", true, 0);
+    h.click_text_nth("GM Standard (16ch)", true, 0);
+    assert_eq!(params.active_hardware_profile(), "gm_standard_16ch");
+    h.step(Vec::new());
+    assert_eq!(params.latest_arrangement().unwrap().tracks[0].midi_channel, 10);
+
+    // Re-pick Custom Routing & change Track 0 -> Ch 14, mute Track 1 -> verifies UI click path.
+    h.click_text_nth("Ensemble: GM Standard (16ch)", true, 0);
+    h.click_text_nth("Custom Routing", true, 0);
+    assert_eq!(params.active_hardware_profile(), "custom");
+    h.step(Vec::new());
+
+    h.click_text_nth("Ch 10", true, 0);
+    h.click_text_nth("Ch 14", true, 0);
+    // Click Mute (`M`) on Track 1 (Bass)
+    h.click_text_nth("M", true, 1);
+
+    let custom_arr = params.latest_arrangement().expect("custom arrangement");
+    assert_eq!(custom_arr.tracks[0].midi_channel, 14);
+    assert!(!custom_arr.tracks[0].muted);
+    assert!(custom_arr.tracks[1].muted);
+
+    // 5. Verify Solo (`S`) button isolates Track 0 cleanly, then un-solo.
+    h.click_text_nth("S", true, 0);
+    let solo_arr = params.latest_arrangement().expect("solo arrangement");
+    assert!(!solo_arr.tracks[0].muted);
+    assert!(solo_arr.tracks[2].muted);
+    h.click_text_nth("S", true, 0);
+
+    // 6. Updating musical parameters preserves Custom Routing profile + overrides.
+    params
+        .update_recipe_and_recompile(|r, _| r.groove_fidelity = 0.72)
+        .expect("recompile with custom routing intact");
+    assert_custom_routing_smf_and_host_playback(&params);
+}
+
+fn assert_custom_routing_smf_and_host_playback(params: &GrooveParams) {
+    let custom_snap = params.ui_snapshot().expect("snapshot");
+    assert_eq!(custom_snap.recipe.hardware_profile, "custom");
+    let final_arr = custom_snap.arrangement.expect("arrangement");
+    assert_eq!(final_arr.tracks[0].midi_channel, 14);
+    assert!(final_arr.tracks[1].muted);
+
+    let full_smf = export_smf_bytes(&final_arr, &ExportScope::FullSong).expect("export smf");
+    let _ = validate_smf_bytes(&full_smf).expect("validate smf");
+    let mid_parsed = midly::Smf::parse(&full_smf).expect("parse smf");
+    // Conductor track 0 + track 0 (Ch 14 -> zero-based 13) + muted track 1 (0 note events)
+    let mut track0_channels = BTreeSet::new();
+    for ev in &mid_parsed.tracks[1] {
+        if let midly::TrackEventKind::Midi { channel, .. } = ev.kind {
+            track0_channels.insert(channel.as_int());
+        }
+    }
+    assert_eq!(track0_channels, BTreeSet::from([13u8]));
+    let track1_notes = mid_parsed.tracks[2]
+        .iter()
+        .filter(|e| matches!(e.kind, midly::TrackEventKind::Midi { .. }))
+        .count();
+    assert_eq!(track1_notes, 0, "muted track must emit zero MIDI notes in SMF");
+
+    // Verify DAW playback + GBIR snapshot save/restore preserves Custom Routing (0-based channel 13 for Ch 14).
+    let mut host_plugin = Plugin::create();
+    host_plugin.init();
+    let p_state_src = host_plugin.params();
+    p_state_src
+        .load_blueprint_and_compile(golden_blueprint(), Vec::new(), true)
+        .expect("init bp");
+    p_state_src
+        .edit_track_route(0, 1, |r| r.midi_channel = 14)
+        .expect("route track 0 -> Ch 14");
+    p_state_src
+        .edit_track_route(1, 2, |r| r.muted = true)
+        .expect("mute track 1");
+    let blob = snapshot_plugin(&host_plugin);
+
+    let live = driver!(Plugin)
+        .sample_rate(48_000.0)
+        .block_size(512)
+        .bpm(124.0)
+        .playing(true)
+        .duration(Duration::from_secs(4))
+        .capture_audio(false)
+        .capture_output_events(true)
+        .state_blob(blob)
+        .set_param(groove_plugin::GrooveParamsParamId::OutputMode, 0.5)
+        .run();
+
+    let note_channels: BTreeMap<u8, usize> =
+        live.output_events.iter().fold(BTreeMap::new(), |mut acc, ev| {
+            if let EventBody::NoteOn { channel, .. } = ev.body {
+                *acc.entry(channel).or_insert(0) += 1;
+            }
+            acc
+        });
+    assert!(
+        note_channels.get(&13).copied().unwrap_or(0) > 0,
+        "custom routed Ch 14 (0-based 13) must emit NoteOn events, got {note_channels:?}"
+    );
+    assert_eq!(
+        note_channels.get(&1).copied().unwrap_or(0),
+        0,
+        "muted Track 1 (Ch 2 -> 0-based 1) must stay silent, got {note_channels:?}"
+    );
+    assert_eq!(live.plugin.params().active_hardware_profile(), "custom");
+    assert_eq!(
+        live.plugin.params().output_mode.value() as u8,
+        OutputModeParam::HostOnly as u8
+    );
+}

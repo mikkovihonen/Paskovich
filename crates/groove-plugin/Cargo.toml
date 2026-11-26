@@ -45,6 +45,7 @@ clap-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 midir.workspace = true
+midly.workspace = true
 truce-test.workspace = true
 
 [[test]]

@@ -568,11 +568,22 @@ fn open_connection(
         if let CoreMidiPortTarget::HardwareNameContains(needle) = target {
             let lower = needle.to_ascii_lowercase();
             let ports = midi_out.ports();
-            if let Some(matched) = ports.into_iter().find(|p| {
-                midi_out
-                    .port_name(p)
-                    .is_ok_and(|name| name.to_ascii_lowercase().contains(&lower))
-            }) {
+            let matched = ports
+                .iter()
+                .find(|p| {
+                    midi_out
+                        .port_name(p)
+                        .is_ok_and(|name| name.eq_ignore_ascii_case(needle))
+                })
+                .or_else(|| {
+                    ports.iter().find(|p| {
+                        midi_out
+                            .port_name(p)
+                            .is_ok_and(|name| name.to_ascii_lowercase().contains(&lower))
+                    })
+                })
+                .cloned();
+            if let Some(matched) = matched {
                 let resolved_name = midi_out
                     .port_name(&matched)
                     .unwrap_or_else(|_| needle.clone());

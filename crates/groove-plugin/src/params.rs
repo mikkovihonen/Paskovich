@@ -327,8 +327,8 @@ impl GrooveParams {
         );
 
         let persisted = PersistedPluginState {
-            blueprint: Some(blueprint),
-            recipe: compiled_recipe_from_params(self, &track_routing, &compiled),
+            blueprint: Some(blueprint.clone()),
+            recipe: compiled_recipe_from_params(self, &blueprint.generation_recipe, &track_routing),
             track_routing,
         };
 
@@ -403,6 +403,44 @@ impl GrooveParams {
             .and_then(|g| g.clone())
     }
 
+    /// Import freshly analyzed audio [`SongBlueprint`] while preserving the user's current
+    /// `Ensemble` hardware profile, `Percussion Seating`, `Orchestra Size`, and Maestro knobs.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if validation or compilation fails.
+    pub fn load_analyzed_blueprint(
+        &self,
+        blueprint: SongBlueprint,
+    ) -> Result<Arc<CompiledArrangement>, String> {
+        let mut blueprint = blueprint;
+        let preferred_profile = self.active_hardware_profile();
+        blueprint.generation_recipe =
+            self.apply_params_to_recipe(&blueprint.generation_recipe);
+        blueprint.generation_recipe.hardware_profile = preferred_profile;
+        blueprint.generation_recipe.track_overrides.clear();
+        self.load_blueprint_and_compile(blueprint, Vec::new(), false)
+    }
+
+    /// Return the currently selected ensemble hardware profile ID (`roland_mc707_8ch`,
+    /// `gm_standard_16ch`, or `custom`), whether or not a blueprint has been loaded yet.
+    #[must_use]
+    pub fn active_hardware_profile(&self) -> String {
+        self.shared
+            .host_state
+            .lock()
+            .ok()
+            .map(|h| {
+                h.blueprint
+                    .as_ref()
+                    .map_or_else(
+                        || h.recipe.hardware_profile.clone(),
+                        |bp| bp.generation_recipe.hardware_profile.clone(),
+                    )
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "roland_mc707_8ch".to_string())
+    }
+
     /// Snapshot off-audio UI inspection data cleanly without locking inside `process()`.
     #[must_use]
     pub fn ui_snapshot(&self) -> Option<UiBlueprintSnapshot> {
@@ -463,12 +501,53 @@ impl GrooveParams {
 
     /// Apply a hardware routing profile (`roland_mc707_8ch`, `gm_standard_16ch`, or `custom`).
     ///
+    /// Works both before and after a blueprint is loaded: switching back to a hardware preset
+    /// resets per-track overrides, whereas switching to `custom` preserves active routes (or
+    /// snapshots the current compiled channel assignment into editable custom routes).
+    ///
     /// # Errors
     /// Returns an error if compilation fails.
     pub fn apply_hardware_profile(&self, profile_id: &str) -> Result<(), String> {
         if !self.shared.has_blueprint.load(Ordering::Acquire) {
+            let updated_recipe = {
+                let mut host = self
+                    .shared
+                    .host_state
+                    .lock()
+                    .map_err(|_| "state lock poisoned".to_string())?;
+                host.recipe = self.apply_params_to_recipe(&host.recipe);
+                host.recipe.hardware_profile = profile_id.to_string();
+                match profile_id {
+                    "roland_mc707_8ch" => {
+                        let profile = HardwareProfile::roland_mc707();
+                        host.recipe.drum_layout = DrumLayout::ConsolidatedMc707;
+                        host.recipe.target_track_count = profile.default_track_count;
+                        host.track_routing.clear();
+                    }
+                    "gm_standard_16ch" => {
+                        let profile = HardwareProfile::gm_standard();
+                        host.recipe.drum_layout = DrumLayout::ConsolidatedGm;
+                        host.recipe.target_track_count = profile.default_track_count;
+                        host.track_routing.clear();
+                    }
+                    _ => {}
+                }
+                host.recipe.clone()
+            };
+            self.write_recipe_to_params(&updated_recipe);
             return Ok(());
         }
+
+        let current_tracks: Vec<(u8, u8, bool)> = self
+            .latest_arrangement()
+            .map(|arr| {
+                arr.tracks
+                    .iter()
+                    .map(|t| (t.track_index, t.midi_channel, t.muted))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         self.update_recipe_and_recompile(|recipe, routing| {
             recipe.hardware_profile = profile_id.to_string();
             match profile_id {
@@ -484,13 +563,29 @@ impl GrooveParams {
                     recipe.target_track_count = profile.default_track_count;
                     routing.clear();
                 }
-                _ => {}
+                _ => {
+                    if routing.is_empty() {
+                        *routing = current_tracks
+                            .iter()
+                            .map(|&(track_index, midi_channel, muted)| TrackRouteConfig {
+                                track_index,
+                                midi_channel: midi_channel.clamp(1, 16),
+                                muted,
+                                solo: false,
+                                custom_label: None,
+                            })
+                            .collect();
+                    }
+                }
             }
         })
         .map(|_| ())
     }
 
     /// Update per-track MIDI channel / Mute / Solo routing from the Track Rack and recompile.
+    ///
+    /// Automatically switches the active ensemble profile to `"custom"` while keeping all other
+    /// existing track channel assignments intact.
     ///
     /// # Errors
     /// Returns an error if compilation fails.
@@ -500,7 +595,30 @@ impl GrooveParams {
         default_channel: u8,
         mutate_row: impl FnOnce(&mut TrackRouteConfig),
     ) -> Result<(), String> {
-        self.update_recipe_and_recompile(|_recipe, routing| {
+        let current_tracks: Vec<(u8, u8, bool)> = self
+            .latest_arrangement()
+            .map(|arr| {
+                arr.tracks
+                    .iter()
+                    .map(|t| (t.track_index, t.midi_channel, t.muted))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        self.update_recipe_and_recompile(|recipe, routing| {
+            recipe.hardware_profile = "custom".to_string();
+            if routing.is_empty() {
+                *routing = current_tracks
+                    .iter()
+                    .map(|&(idx, ch, muted)| TrackRouteConfig {
+                        track_index: idx,
+                        midi_channel: ch.clamp(1, 16),
+                        muted,
+                        solo: false,
+                        custom_label: None,
+                    })
+                    .collect();
+            }
             if let Some(pos) = routing.iter().position(|r| r.track_index == track_index) {
                 mutate_row(&mut routing[pos]);
             } else {
@@ -578,10 +696,10 @@ pub struct UiBlueprintSnapshot {
 
 fn compiled_recipe_from_params(
     params: &GrooveParams,
+    base_recipe: &GenerationRecipe,
     routing: &[TrackRouteConfig],
-    _compiled: &CompiledArrangement,
 ) -> GenerationRecipe {
-    let mut recipe = params.apply_params_to_recipe(&GenerationRecipe::default());
+    let mut recipe = params.apply_params_to_recipe(base_recipe);
     recipe.track_overrides = routing
         .iter()
         .map(|r| TrackOverride {
