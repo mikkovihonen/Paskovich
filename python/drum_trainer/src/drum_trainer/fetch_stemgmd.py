@@ -113,6 +113,9 @@ def _extract_full_stemgmd_space_safe(dest_dir: Path, keep_archives: bool) -> Non
 
     print("[extract] Unzipping StemGMD-full.zip ...", flush=True)
     subprocess.run(["unzip", "-q", "-o", str(full_zip), "-d", str(dest_dir)], check=True)
+    marker = dest_dir / "StemGMD" / ".full_extracted"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("StemGMD-full extracted\n", encoding="utf-8")
     if not keep_archives:
         full_zip.unlink(missing_ok=True)
         print("[cleanup] Removed StemGMD-full.zip after extraction", flush=True)
@@ -146,11 +149,15 @@ def fetch_stemgmd(
         targets.append(p2_files["StemGMD.zip"])
 
     required_bytes = sum(int(f["size"]) for f in targets)
+    missing_bytes = sum(
+        max(0, int(f["size"]) - ((dest_dir / f["key"]).stat().st_size if (dest_dir / f["key"]).is_file() else 0))
+        for f in targets
+    )
     free_bytes = shutil.disk_usage(dest_dir).free
-    if free_bytes < required_bytes + 10_000_000_000:
+    if free_bytes < missing_bytes + 10_000_000_000:
         raise RuntimeError(
             f"Not enough disk space in {dest_dir}: {free_bytes / 1e9:.1f} GB free, "
-            f"need > {(required_bytes + 10e9) / 1e9:.1f} GB"
+            f"need > {(missing_bytes + 10e9) / 1e9:.1f} GB (total archive set {required_bytes / 1e9:.1f} GB)"
         )
 
     for entry in targets:
@@ -162,15 +169,19 @@ def fetch_stemgmd(
         )
 
     if extract:
-        for name, sub in (
-            ("StemGMD_single_hits.zip", "StemGMD_single_hits"),
-            ("StemGMD_eval_session.zip", "StemGMD_eval_session"),
+        for name, sentinel in (
+            ("StemGMD_single_hits.zip", dest_dir / "StemGMD_single_hits"),
+            (
+                "StemGMD_eval_session.zip",
+                dest_dir / "StemGMD" / "audio" / "drummer1" / "eval_session",
+            ),
         ):
             zp = dest_dir / name
-            if zp.is_file() and not (dest_dir / sub).is_dir():
+            if zp.is_file() and not sentinel.is_dir():
                 print(f"[extract] {zp.name} -> {dest_dir}", flush=True)
                 subprocess.run(["unzip", "-q", "-o", str(zp), "-d", str(dest_dir)], check=True)
-        if mode == "all" and not (dest_dir / "StemGMD").is_dir():
+        full_marker = dest_dir / "StemGMD" / ".full_extracted"
+        if mode == "all" and not full_marker.is_file():
             _extract_full_stemgmd_space_safe(dest_dir, keep_archives=keep_archives)
 
     return dest_dir
