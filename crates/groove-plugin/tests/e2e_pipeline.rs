@@ -452,11 +452,11 @@ fn e2e_feed_maestro_and_open_score_preserve_custom_routing() {
     let picked_audio = Arc::new(Mutex::new(Some(audio_fixture)));
     let mut h1 = E2eUiHarness::new(
         Arc::clone(&params),
-        DialogHooks {
-            pick_audio: Box::new(move || picked_audio.lock().expect("lock audio").take()),
-            pick_score: Box::new(|| None),
-            save_score: Box::new(|| None),
-        },
+        DialogHooks::from_sync(
+            move || picked_audio.lock().expect("lock audio").take(),
+            || None,
+            || None,
+        ),
     );
 
     // 1. Click "Feed the Maestro..." -> full offline ML analysis completes cleanly.
@@ -486,11 +486,7 @@ fn e2e_feed_maestro_and_open_score_preserve_custom_routing() {
     let score_pick = score_path.clone();
     let mut h2 = E2eUiHarness::new(
         Arc::clone(&params2),
-        DialogHooks {
-            pick_audio: Box::new(|| None),
-            pick_score: Box::new(move || Some(score_pick.clone())),
-            save_score: Box::new(|| None),
-        },
+        DialogHooks::from_sync(|| None, move || Some(score_pick.clone()), || None),
     );
     h2.click_label("Open Score");
 
@@ -547,9 +543,20 @@ fn drive_coremidi_only_playback(
 }
 
 #[cfg(target_os = "macos")]
+fn create_midi_input_with_retry(name: &str) -> midir::MidiInput {
+    for attempt in 0..4 {
+        match midir::MidiInput::new(name) {
+            Ok(client) => return client,
+            Err(_) if attempt < 3 => thread::sleep(Duration::from_millis(50)),
+            Err(e) => panic!("create MidiInput: {e:?}"),
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn e2e_plugin_coremidi_live_loopback() {
-    use midir::MidiInput;
     use midir::ext::VirtualInput;
 
     let golden_path = workspace_root().join("tests/fixtures/golden_blueprint.json");
@@ -558,7 +565,7 @@ fn e2e_plugin_coremidi_live_loopback() {
 
     let port_name = format!("PaskovichPluginLoopback-{}", std::process::id());
     let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-    let midi_in = MidiInput::new("paskovich-plugin-e2e-loopback-rx").expect("create MidiInput");
+    let midi_in = create_midi_input_with_retry("paskovich-plugin-e2e-loopback-rx");
     let _rx_conn = midi_in
         .create_virtual(
             &port_name,

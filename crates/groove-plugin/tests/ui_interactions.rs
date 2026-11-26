@@ -213,14 +213,14 @@ fn open_score_button_loads_valid_pasko_json_and_rejects_invalid_json() {
     let params = Plugin::create().params_arc();
     let mut h = TestHostHarness::new(
         Arc::clone(&params),
-        DialogHooks {
-            pick_audio: Box::new(|| None),
-            pick_score: Box::new(move || {
+        DialogHooks::from_sync(
+            || None,
+            move || {
                 let mut g = q_clone.lock().expect("lock queue");
                 if g.is_empty() { None } else { g.remove(0) }
-            }),
-            save_score: Box::new(move || Some(save_target.clone())),
-        },
+            },
+            move || Some(save_target.clone()),
+        ),
     );
 
     // 1. Clicking Open Score with invalid JSON sets readable rejection banner cleanly.
@@ -271,14 +271,14 @@ fn feed_the_maestro_button_rejects_bad_file_starts_and_cancels_analysis() {
     let params = Plugin::create().params_arc();
     let mut h = TestHostHarness::new(
         Arc::clone(&params),
-        DialogHooks {
-            pick_audio: Box::new(move || {
+        DialogHooks::from_sync(
+            move || {
                 let mut g = q_clone.lock().expect("lock queue");
                 if g.is_empty() { None } else { g.remove(0) }
-            }),
-            pick_score: Box::new(|| None),
-            save_score: Box::new(|| None),
-        },
+            },
+            || None,
+            || None,
+        ),
     );
 
     // 1. Clicking Feed the Maestro... with unsupported extension shows Paskovich rejection copy.
@@ -458,4 +458,69 @@ fn assert_custom_routing_smf_and_host_playback(params: &GrooveParams) {
         live.plugin.params().output_mode.value() as u8,
         OutputModeParam::HostOnly as u8
     );
+}
+
+#[test]
+fn async_dialog_guard_blocks_duplicate_open_and_applies_completion_on_next_frame() {
+    let tmp = temp_test_dir("async_dialog");
+    let valid_path = tmp.join("async_valid.pasko.json");
+    let mut bp = golden_blueprint();
+    bp.generation_recipe.hardware_profile = "custom".to_string();
+    bp.generation_recipe.track_overrides = vec![groove_ir::TrackOverride {
+        track_index: 0,
+        midi_channel: 11,
+        muted: false,
+        custom_label: Some("AsyncRack".to_string()),
+    }];
+    fs::write(
+        &valid_path,
+        bp.to_json_string_pretty().expect("serialize bp"),
+    )
+    .expect("write bp");
+
+    let open_calls = Arc::new(Mutex::new(0usize));
+    let pending_cb: Arc<Mutex<Option<groove_plugin::editor::DialogCallback>>> =
+        Arc::new(Mutex::new(None));
+    let open_calls_hook = Arc::clone(&open_calls);
+    let pending_cb_hook = Arc::clone(&pending_cb);
+
+    let params = Plugin::create().params_arc();
+    let mut h = TestHostHarness::new(
+        Arc::clone(&params),
+        DialogHooks {
+            pick_audio: Box::new(|done| done(None)),
+            pick_score: Box::new(move |done| {
+                *open_calls_hook.lock().expect("lock calls") += 1;
+                *pending_cb_hook.lock().expect("lock cb") = Some(done);
+            }),
+            save_score: Box::new(|done| done(None)),
+        },
+    );
+
+    // 1. First click starts dialog; second click while dialog is open must be ignored.
+    h.click_text_nth("Open Score", true, 0);
+    h.click_text_nth("Open Score", true, 0);
+    assert_eq!(*open_calls.lock().expect("calls"), 1);
+    assert!(params.ui_snapshot().is_none());
+
+    // 2. Completing callback from outside on_frame applies on next frame and releases the guard.
+    let cb = pending_cb
+        .lock()
+        .expect("lock cb")
+        .take()
+        .expect("pending callback");
+    cb(Some(valid_path));
+    h.step(Vec::new());
+    let snap = params.ui_snapshot().expect("loaded async score");
+    assert_eq!(snap.recipe.hardware_profile, "custom");
+    assert_eq!(snap.arrangement.expect("arr").tracks[0].midi_channel, 11);
+
+    // 3. Subsequent click works again once previous dialog completed.
+    h.click_text_nth("Open Score", true, 0);
+    assert_eq!(*open_calls.lock().expect("calls"), 2);
+    if let Some(cb2) = pending_cb.lock().expect("lock cb2").take() {
+        cb2(None);
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
 }

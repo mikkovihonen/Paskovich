@@ -2,6 +2,7 @@
 //! Concert Hall Noir & Tarnished Brass aesthetic, offline analyzer bridge,
 //! `CoreMIDI` selector (`Paskovich Out`), and native macOS `.mid` drag-out.
 
+use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -484,35 +485,205 @@ fn sync_params_to_host(state: &PluginContext<GrooveParams>, prev_norms: &[(u32, 
     }
 }
 
+/// Completion callback invoked once a file picker or save panel closes.
+#[doc(hidden)]
+pub type DialogCallback = Box<dyn FnOnce(Option<PathBuf>) + Send>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialogAction {
+    PickAudio,
+    PickScore,
+    SaveScore,
+}
+
+struct DialogBusyGuard {
+    in_flight: Arc<AtomicBool>,
+    done: Option<DialogCallback>,
+}
+
+impl DialogBusyGuard {
+    fn complete(mut self, path: Option<PathBuf>) {
+        if let Some(cb) = self.done.take() {
+            cb(path);
+        }
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for DialogBusyGuard {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+type PendingDialogQueue = Arc<Mutex<VecDeque<(DialogAction, Option<PathBuf>)>>>;
+
+#[cfg(target_os = "macos")]
+struct OneShotDialogTask {
+    work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C-unwind" fn run_oneshot_dialog_timer(
+    timer: *mut objc2_core_foundation::CFRunLoopTimer,
+    info: *mut c_void,
+) {
+    // Extract the closure BEFORE `invalidate()`: if `CFRunLoop` holds the last retain on `timer`,
+    // `CFRunLoopTimerInvalidate` immediately invokes `release_oneshot_dialog_task(info)`.
+    let maybe_work = if info.is_null() {
+        None
+    } else {
+        // SAFETY: `info` stays alive until `CFRunLoopTimerInvalidate` runs below.
+        let task = unsafe { &*info.cast::<OneShotDialogTask>() };
+        task.work.lock().ok().and_then(|mut g| g.take())
+    };
+    if !timer.is_null() {
+        // SAFETY: `timer` is the live `CFRunLoopTimer` passed by CoreFoundation.
+        unsafe { (&*timer).invalidate() };
+    }
+    if let Some(work) = maybe_work {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C-unwind" fn release_oneshot_dialog_task(info: *const c_void) {
+    if !info.is_null() {
+        // SAFETY: Reclaims the `OneShotDialogTask` allocated in `spawn_native_file_dialog`.
+        unsafe { drop(Box::from_raw(info.cast::<OneShotDialogTask>().cast_mut())) };
+    }
+}
+
+/// Dispatch native macOS `NSOpenPanel`/`NSSavePanel` off `on_frame()` onto the main `CFRunLoop`
+/// (without holding `DispatchQueue::main()` or `baseview`'s `WindowState.window_handler` `RefCell`),
+/// preventing re-entrant `RefCell` panics when `AppKit` posts key-window notifications.
+fn spawn_native_file_dialog(
+    build_and_run: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    done: DialogCallback,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let payload = Box::new(|| {
+            let picked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                objc2::rc::autoreleasepool(|_| build_and_run())
+            }))
+            .unwrap_or_default();
+            done(picked);
+        });
+        let raw_task = Box::into_raw(Box::new(OneShotDialogTask {
+            work: Mutex::new(Some(payload)),
+        }));
+        let mut ctx = objc2_core_foundation::CFRunLoopTimerContext {
+            version: 0,
+            info: raw_task.cast(),
+            retain: None,
+            release: Some(release_oneshot_dialog_task),
+            copyDescription: None,
+        };
+        // SAFETY: Valid `CFRunLoopTimerContext` with `release_oneshot_dialog_task` destructor.
+        let maybe_timer = unsafe {
+            objc2_core_foundation::CFRunLoopTimer::new(
+                None,
+                objc2_core_foundation::CFAbsoluteTimeGetCurrent(),
+                0.0,
+                0,
+                0,
+                Some(run_oneshot_dialog_timer),
+                &raw mut ctx,
+            )
+        };
+        if let (Some(timer), Some(main_loop)) =
+            (maybe_timer, objc2_core_foundation::CFRunLoop::main())
+        {
+            // SAFETY: Adding timer to main `CFRunLoop` in common modes and waking loop immediately.
+            unsafe {
+                main_loop.add_timer(Some(&timer), objc2_core_foundation::kCFRunLoopCommonModes);
+            }
+            main_loop.wake_up();
+            return;
+        }
+        // Fallback if main `CFRunLoop` was unavailable before `NSApplication` init.
+        // SAFETY: Timer creation failed or no main runloop; extract task cleanly or run on main queue.
+        let fallback_task = unsafe { Box::from_raw(raw_task) };
+        if let Some(work) = fallback_task.work.lock().ok().and_then(|mut g| g.take()) {
+            dispatch2::DispatchQueue::main().exec_async(work);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::thread::spawn(move || {
+            let picked =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_and_run))
+                    .unwrap_or_default();
+            done(picked);
+        });
+    }
+}
+
 /// Injectable file picker hooks for `"Feed the Maestro..."`, `"Open Score"`, and `"Archive Score"`.
 #[doc(hidden)]
 pub struct DialogHooks {
-    pub pick_audio: Box<dyn FnMut() -> Option<PathBuf> + Send>,
-    pub pick_score: Box<dyn FnMut() -> Option<PathBuf> + Send>,
-    pub save_score: Box<dyn FnMut() -> Option<PathBuf> + Send>,
+    pub pick_audio: Box<dyn FnMut(DialogCallback) + Send>,
+    pub pick_score: Box<dyn FnMut(DialogCallback) + Send>,
+    pub save_score: Box<dyn FnMut(DialogCallback) + Send>,
+}
+
+impl DialogHooks {
+    #[doc(hidden)]
+    pub fn from_sync<FA, FS, FW>(
+        mut pick_audio: FA,
+        mut pick_score: FS,
+        mut save_score: FW,
+    ) -> Self
+    where
+        FA: FnMut() -> Option<PathBuf> + Send + 'static,
+        FS: FnMut() -> Option<PathBuf> + Send + 'static,
+        FW: FnMut() -> Option<PathBuf> + Send + 'static,
+    {
+        Self {
+            pick_audio: Box::new(move |done| done(pick_audio())),
+            pick_score: Box::new(move |done| done(pick_score())),
+            save_score: Box::new(move |done| done(save_score())),
+        }
+    }
 }
 
 impl Default for DialogHooks {
     fn default() -> Self {
         Self {
-            pick_audio: Box::new(|| {
-                rfd::FileDialog::new()
-                    .add_filter(
-                        "Audio Files",
-                        &["wav", "aif", "aiff", "flac", "mp3", "m4a", "ogg", "caf"],
-                    )
-                    .pick_file()
+            pick_audio: Box::new(|done| {
+                spawn_native_file_dialog(
+                    || {
+                        rfd::FileDialog::new()
+                            .add_filter(
+                                "Audio Files",
+                                &["wav", "aif", "aiff", "flac", "mp3", "m4a", "ogg", "caf"],
+                            )
+                            .pick_file()
+                    },
+                    done,
+                );
             }),
-            pick_score: Box::new(|| {
-                rfd::FileDialog::new()
-                    .add_filter("Paskovich Score (.pasko.json)", &["json"])
-                    .pick_file()
+            pick_score: Box::new(|done| {
+                spawn_native_file_dialog(
+                    || {
+                        rfd::FileDialog::new()
+                            .add_filter("Paskovich Score (.pasko.json)", &["json"])
+                            .pick_file()
+                    },
+                    done,
+                );
             }),
-            save_score: Box::new(|| {
-                rfd::FileDialog::new()
-                    .set_file_name("paskovich_score.pasko.json")
-                    .add_filter("Paskovich Score (.pasko.json)", &["json"])
-                    .save_file()
+            save_score: Box::new(|done| {
+                spawn_native_file_dialog(
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name("paskovich_score.pasko.json")
+                            .add_filter("Paskovich Score (.pasko.json)", &["json"])
+                            .save_file()
+                    },
+                    done,
+                );
             }),
         }
     }
@@ -525,6 +696,8 @@ pub struct GrooveUi {
     dropped_audio: Arc<Mutex<Option<PathBuf>>>,
     hovering_audio: Arc<AtomicBool>,
     dialogs: DialogHooks,
+    dialog_in_flight: Arc<AtomicBool>,
+    pending_dialog_results: PendingDialogQueue,
     active_job: Option<AnalyzerJobHandle>,
     analysis_progress: f32,
     analysis_stage: String,
@@ -562,6 +735,8 @@ impl GrooveUi {
             dropped_audio,
             hovering_audio,
             dialogs,
+            dialog_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_dialog_results: Arc::new(Mutex::new(VecDeque::new())),
             active_job: None,
             analysis_progress: 0.0,
             analysis_stage: String::new(),
@@ -642,7 +817,71 @@ impl GrooveUi {
         }
     }
 
+    fn request_dialog(&mut self, ctx: &egui::Context, action: DialogAction) {
+        if self.dialog_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let result_slot = Arc::clone(&self.pending_dialog_results);
+        let ctx_clone = ctx.clone();
+        let guard = DialogBusyGuard {
+            in_flight: Arc::clone(&self.dialog_in_flight),
+            done: Some(Box::new(move |picked| {
+                if let Ok(mut pending) = result_slot.lock() {
+                    pending.push_back((action, picked));
+                }
+                ctx_clone.request_repaint();
+            })),
+        };
+        let done: DialogCallback = Box::new(move |picked| guard.complete(picked));
+        match action {
+            DialogAction::PickAudio => (self.dialogs.pick_audio)(done),
+            DialogAction::PickScore => (self.dialogs.pick_score)(done),
+            DialogAction::SaveScore => (self.dialogs.save_score)(done),
+        }
+    }
+
+    fn process_pending_dialogs(&mut self, state: &PluginContext<GrooveParams>) {
+        let params = state.params();
+        loop {
+            let next = self
+                .pending_dialog_results
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.pop_front());
+            let Some((action, maybe_path)) = next else {
+                break;
+            };
+            let Some(path) = maybe_path else {
+                continue;
+            };
+            match action {
+                DialogAction::PickAudio => self.start_audio_analysis(&path),
+                DialogAction::PickScore => {
+                    let prev_norms = capture_param_norms(params);
+                    match params.load_blueprint_json(&path) {
+                        Ok(()) => {
+                            sync_params_to_host(state, &prev_norms);
+                            self.status_override = None;
+                        }
+                        Err(e) => {
+                            self.status_override = Some(format!("Score rejected: {e}"));
+                        }
+                    }
+                }
+                DialogAction::SaveScore => match params.save_blueprint_json(&path) {
+                    Ok(()) => {
+                        self.status_override = Some(format!("Archived {}", path.display()));
+                    }
+                    Err(e) => {
+                        self.status_override = Some(format!("Archive failed: {e}"));
+                    }
+                },
+            }
+        }
+    }
+
     fn poll_background_events(&mut self, ctx: &egui::Context, state: &PluginContext<GrooveParams>) {
+        self.process_pending_dialogs(state);
         let params = state.params();
         #[cfg(target_os = "macos")]
         let outbound_active = groove_macos_drag::is_outbound_drag_active();
@@ -906,41 +1145,22 @@ impl GrooveUi {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
-                if ui.button("Feed the Maestro...").clicked()
-                    && let Some(path) = (self.dialogs.pick_audio)()
-                {
-                    self.start_audio_analysis(&path);
+                if ui.button("Feed the Maestro...").clicked() {
+                    self.request_dialog(ui.ctx(), DialogAction::PickAudio);
                 }
 
-                if ui.button("Open Score").clicked()
-                    && let Some(path) = (self.dialogs.pick_score)()
-                {
-                    let prev_norms = capture_param_norms(params);
-                    match params.load_blueprint_json(&path) {
-                        Ok(()) => {
-                            sync_params_to_host(state, &prev_norms);
-                            self.status_override = None;
-                        }
-                        Err(e) => {
-                            self.status_override = Some(format!("Score rejected: {e}"));
-                        }
-                    }
+                if ui.button("Open Score").clicked() {
+                    self.request_dialog(ui.ctx(), DialogAction::PickScore);
                 }
 
                 if ui
                     .add_enabled(snapshot.is_some(), egui::Button::new("Archive Score"))
                     .clicked()
-                    && let Some(path) = (self.dialogs.save_score)()
                 {
-                    match params.save_blueprint_json(&path) {
-                        Ok(()) => {
-                            self.status_override = Some(format!("Archived {}", path.display()));
-                        }
-                        Err(e) => {
-                            self.status_override = Some(format!("Archive failed: {e}"));
-                        }
-                    }
+                    self.request_dialog(ui.ctx(), DialogAction::SaveScore);
                 }
+
+                self.process_pending_dialogs(state);
 
                 let fallback_profile = params.active_hardware_profile();
                 let active_profile = snapshot.map_or(
