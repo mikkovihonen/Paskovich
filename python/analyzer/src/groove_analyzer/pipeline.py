@@ -102,7 +102,9 @@ def _ingest_and_normalize(
         audio = np.stack([audio, audio], axis=1)
     duration_sec = float(len(audio) / sr)
     if duration_sec <= 0.0:
-        raise RuntimeError("decoded audio has zero duration")
+        raise RuntimeError("SILENT_AUDIO: decoded audio has zero duration")
+    if float(np.max(np.abs(audio))) < 1e-5:
+        raise RuntimeError("SILENT_AUDIO: decoded audio contains no audible signal")
 
     lufs: float | None = None
     if duration_sec >= 0.45:
@@ -406,10 +408,10 @@ def run_analysis(
 
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            emit("verify_models", 0.02, "Verifying offline ML checkpoints and SHA-256 digests")
+            emit("verify_models", 0.02, "Inspecting your questionable source material...")
             manifest = verify_local_models(models_dir)
 
-            emit("ingest", 0.06, f"Normalizing {input_audio.name} to 44.1 kHz stereo float32")
+            emit("ingest", 0.06, "Inspecting your questionable source material...")
             input_sub = job_root / "input"
             norm_wav = input_sub / f"{job_uuid}.wav"
             source_sha, duration_sec, integrated_lufs = _ingest_and_normalize(
@@ -419,7 +421,7 @@ def run_analysis(
             emit(
                 "demix",
                 0.16,
-                "Running htdemucs_6s (fast MLX)" if fast_mode else "Running BS-RoFormer 6-stem separation",
+                "Separating the wheat from your mixdown...",
             )
             stems_6_dir = job_root / "stems_6"
             if fast_mode:
@@ -427,16 +429,16 @@ def run_analysis(
             else:
                 stem_6_paths = _separate_6_stems_bs_roformer(input_sub, stems_6_dir, manifest)
 
-            emit("drums", 0.42, "Running LarsNet 5-stem drum sub-separation")
+            emit("drums", 0.42, "Isolating percussion before the Maestro loses patience...")
             drum_sub_paths = _separate_drums_larsnet(
                 stem_6_paths["drums"], job_root / "drum_stems", manifest
             )
 
-            emit("beats", 0.60, "Tracking beats, downbeats, and tempo drift with Beat This!")
+            emit("beats", 0.60, "Measuring how badly the drummer drifted...")
             beats_s, downbeats_s = _track_beats_beat_this(norm_wav, manifest)
             grid, tempo_map = build_beat_grid(beats_s, downbeats_s, duration_sec)
 
-            emit("structure", 0.74, "Predicting song structure with allin1-mlx")
+            emit("structure", 0.74, "Cataloguing movements and questionable drop decisions...")
             raw_segments = _analyze_structure_allin1_mlx(
                 norm_wav, stems_6_dir, job_root, manifest
             )
@@ -460,7 +462,7 @@ def run_analysis(
                 )
                 section_spans_sec.append((sec_id, t0, max(t0 + 0.05, t1)))
 
-            emit("features", 0.85, "Extracting drum onsets, Basic Pitch contours, and chroma chords")
+            emit("features", 0.85, "Discarding your melodies. Keeping only the skeleton...")
             drum_raw, drum_energy = extract_drum_stems(drum_sub_paths, grid, section_spans_sec)
 
             tonal_paths = {k: v for k, v in stem_6_paths.items() if k != "drums"}
@@ -475,7 +477,7 @@ def run_analysis(
 
             all_raw_stems = drum_raw + tonal_raw
             if not all_raw_stems:
-                raise RuntimeError("No audible rhythmic or melodic stems extracted from input audio")
+                raise RuntimeError("SILENT_AUDIO: no audible rhythmic or melodic stems extracted")
             all_energy = {**drum_energy, **tonal_energy}
             sections, stems = finalize_sections_and_stems(
                 all_raw_stems, all_energy, snapped_sections
@@ -529,7 +531,7 @@ def run_analysis(
             tmp_out.write_text(blueprint.model_dump_json(indent=2), encoding="utf-8")
             tmp_out.replace(out_blueprint_json)
 
-        emit("complete", 1.0, f"Wrote SongBlueprint to {out_blueprint_json}")
+        emit("complete", 1.0, "Applying superior Paskovich counterpoint...")
         return blueprint
     finally:
         if owns_work_dir:

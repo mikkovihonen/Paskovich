@@ -269,6 +269,15 @@ fn mc707_8track_blueprint() -> SongBlueprint {
     }
 }
 
+fn monophonic_1track_blueprint() -> SongBlueprint {
+    let mut bp = mc707_8track_blueprint();
+    bp.source_meta.filename = "Nokia_1998_Sketch.wav".to_string();
+    bp.generation_recipe.seed = 0x3310_0001;
+    bp.generation_recipe.target_track_count = 1;
+    bp.generation_recipe.hardware_profile = "custom".to_string();
+    bp
+}
+
 fn save_plugin_state(bp: SongBlueprint, out_path: &PathBuf) {
     let mut plugin = Plugin::create();
     plugin.init();
@@ -291,6 +300,10 @@ fn main() {
     save_plugin_state(
         mc707_8track_blueprint(),
         &out_dir.join("mc707_8track.pluginstate"),
+    );
+    save_plugin_state(
+        monophonic_1track_blueprint(),
+        &out_dir.join("monophonic_1track.pluginstate"),
     );
 
     println!("Wrote test_states into {}", out_dir.display());

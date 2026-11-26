@@ -1,17 +1,18 @@
 [vendor]
-name = "GrooveBlueprint"
+name = "Paskovich"
 id = "local.grooveblueprint"
 url = "https://localhost/grooveblueprint"
 au_manufacturer = "GrvB"
 
 [[plugin]]
-name = "GrooveBlueprint"
+name = "Paskovich"
 bundle_id = "groove-blueprint"
 crate = "groove-plugin"
 category = "midi"
 fourcc = "GBlp"
 au_tag = "MIDI"
 vst3_subcategory = "Tools"
+macos_icon = "assets/Paskovich.icns"
 midi_input = true
 midi_output = true
 midi_output_ports = 2

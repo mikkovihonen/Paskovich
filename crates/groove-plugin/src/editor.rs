@@ -1,6 +1,6 @@
-//! Full `truce-egui` arrangement energy timeline, track rack, generation controls,
-//! offline analyzer bridge integration, `CoreMIDI` selector, and native macOS
-//! `.mid` drag-out + self-drop suppression.
+//! Full `truce-egui` arrangement UI for **Maestro Paskovich** (`PASKOVICH`):
+//! Concert Hall Noir & Tarnished Brass aesthetic, offline analyzer bridge,
+//! `CoreMIDI` selector (`Paskovich Out`), and native macOS `.mid` drag-out.
 
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
@@ -8,20 +8,40 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use egui::{Align, Color32, CornerRadius, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::text::LayoutJob;
+use egui::{
+    Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind,
+    TextFormat, Vec2,
+};
 use groove_analyzer_bridge::{AnalyzerConfig, AnalyzerEvent, AnalyzerJobHandle, spawn_analysis};
 use groove_ir::{EnergyTier, PitchClass, ScaleKind};
-use groove_macos_drag::materialize_drag_midi;
+use groove_macos_drag::{is_supported_audio_path, materialize_drag_midi};
 use groove_midi::{
     CoreMidiEngine, CoreMidiPortInfo, CoreMidiPortTarget, DEFAULT_VIRTUAL_PORT_NAME, ExportScope,
 };
 use groove_synth::{CompiledArrangement, CompiledTrack, PPQN};
-use truce::core::editor::RawWindowHandle;
+use truce::core::cast::discrete_norm;
+use truce::core::editor::{PluginContextReadF32, RawWindowHandle};
 use truce::prelude::*;
-use truce_egui::widgets::{param_dropdown, param_knob, param_slider};
+use truce_egui::widgets::{param_knob, param_slider};
 use truce_egui::{EditorUi, EguiEditor};
 
 use crate::params::{GrooveParams, GrooveParamsParamId as P, UiBlueprintSnapshot};
+
+// --- Concert Hall Noir & Tarnished Brass Palette ---
+const CANVAS_BG: Color32 = Color32::from_rgb(0x14, 0x13, 0x16); // #141316
+const PANEL_BG: Color32 = Color32::from_rgb(0x1C, 0x1A, 0x1F); // #1C1A1F
+const CARD_BG: Color32 = Color32::from_rgb(0x22, 0x1F, 0x26); // #221F26
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x32, 0x2D, 0x38); // #322D38
+const WIDGET_FILL: Color32 = Color32::from_rgb(0x2B, 0x27, 0x31);
+const WIDGET_HOVER: Color32 = Color32::from_rgb(0x38, 0x32, 0x40);
+
+const BRASS_ACCENT: Color32 = Color32::from_rgb(0xC8, 0xA2, 0x52); // #C8A252
+const BRASS_HOVER: Color32 = Color32::from_rgb(0xDF, 0xBC, 0x71); // #DFBC71
+const BRASS_WORDMARK: Color32 = Color32::from_rgb(0xE5, 0xC7, 0x7B); // #E5C77B
+
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEC, 0xE6, 0xDA);
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x9E, 0x97, 0xA8);
 
 const ALL_PITCH_CLASSES: [PitchClass; 12] = [
     PitchClass::C,
@@ -50,16 +70,67 @@ const ALL_SCALES: [ScaleKind; 9] = [
     ScaleKind::MelodicMinor,
 ];
 
-fn tier_color(tier: EnergyTier) -> Color32 {
+const MSG_STATUS_IDLE: &str =
+    "The Maestro awaits. Drop an audio file to ruin, or open a saved score.";
+const MSG_STATUS_LOADED: &str =
+    "The damage is complete. Drag a movement or claim the full score.";
+const MSG_STATUS_MONOPHONIC: &str = "Monophonic arrangement ready. Send PASKO to 16400.";
+const MSG_ERR_INVALID_AUDIO: &str =
+    "Even Paskovich has standards. Submit valid WAV, FLAC, AIFF, or MP3.";
+const MSG_ERR_SILENT_AUDIO: &str = "Silence cannot be improved upon. Provide actual noise.";
+const MSG_ERR_FAILED_OR_CANCELLED: &str =
+    "The Maestro walked out of the rehearsal hall. Try again.";
+const MSG_ERR_NO_COREMIDI: &str =
+    "No instrument is listening. The Maestro refuses to perform for an empty room.";
+
+/// Build `egui::Visuals` matching the Concert Hall Noir & Tarnished Brass theme.
+#[must_use]
+pub fn concert_hall_noir_visuals() -> egui::Visuals {
+    let mut visuals = egui::Visuals::dark();
+
+    visuals.panel_fill = PANEL_BG;
+    visuals.window_fill = CARD_BG;
+    visuals.extreme_bg_color = CANVAS_BG;
+    visuals.faint_bg_color = CARD_BG;
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+
+    visuals.widgets.noninteractive.bg_fill = CARD_BG;
+    visuals.widgets.noninteractive.weak_bg_fill = CARD_BG;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_MUTED);
+
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x32, 0x2D, 0x38);
+    visuals.widgets.inactive.weak_bg_fill = WIDGET_FILL;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+    visuals.widgets.hovered.bg_fill = WIDGET_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = WIDGET_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BRASS_ACCENT);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+    visuals.widgets.active.bg_fill = BRASS_ACCENT;
+    visuals.widgets.active.weak_bg_fill = BRASS_ACCENT;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BRASS_HOVER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, BRASS_WORDMARK);
+
+    visuals.selection.bg_fill = BRASS_ACCENT.linear_multiply(0.35);
+    visuals.selection.stroke = Stroke::new(1.0_f32, BRASS_ACCENT);
+
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals
+}
+
+const fn tier_color(tier: EnergyTier) -> Color32 {
     match tier {
-        EnergyTier::Low => Color32::from_rgb(71, 85, 105),   // Slate
-        EnergyTier::Mid => Color32::from_rgb(13, 148, 136),  // Teal
-        EnergyTier::High => Color32::from_rgb(217, 119, 6),  // Amber
-        EnergyTier::Peak => Color32::from_rgb(225, 29, 72),  // Crimson
+        EnergyTier::Low => Color32::from_rgb(0x4C, 0x53, 0x61),  // #4C5361
+        EnergyTier::Mid => Color32::from_rgb(0x2E, 0x7D, 0x73),  // #2E7D73
+        EnergyTier::High => Color32::from_rgb(0xC9, 0x82, 0x2B), // #C9822B
+        EnergyTier::Peak => Color32::from_rgb(0xB8, 0x29, 0x3D), // #B8293D
     }
 }
 
-fn scale_display(scale: ScaleKind) -> &'static str {
+const fn scale_display(scale: ScaleKind) -> &'static str {
     match scale {
         ScaleKind::Major => "Major",
         ScaleKind::Minor => "Minor",
@@ -78,6 +149,111 @@ fn profile_display(profile_id: &str) -> &'static str {
         "roland_mc707_8ch" => "Roland MC-707 (8ch)",
         "gm_standard_16ch" => "GM Standard (16ch)",
         _ => "Custom",
+    }
+}
+
+/// Translate internal analyzer NDJSON stage names into Maestro Paskovich status text.
+#[must_use]
+pub fn maestro_stage_message(stage: &str, fallback_message: &str) -> String {
+    match stage.trim().to_ascii_lowercase().as_str() {
+        "verify_models" | "ingest" | "starting" => {
+            "Inspecting your questionable source material...".to_string()
+        }
+        "stems" | "demix" => "Separating the wheat from your mixdown...".to_string(),
+        "drums" => "Isolating percussion before the Maestro loses patience...".to_string(),
+        "beats" => "Measuring how badly the drummer drifted...".to_string(),
+        "structure" => "Cataloguing movements and questionable drop decisions...".to_string(),
+        "contours" | "features" => "Discarding your melodies. Keeping only the skeleton...".to_string(),
+        "compile" | "complete" => "Applying superior Paskovich counterpoint...".to_string(),
+        _ if fallback_message.trim().is_empty() => {
+            "Inspecting your questionable source material...".to_string()
+        }
+        _ => fallback_message.to_string(),
+    }
+}
+
+/// Map analyzer failure details cleanly onto Maestro Paskovich status errors.
+#[must_use]
+pub fn format_analysis_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("silent_audio")
+        || lower.contains("zero duration")
+        || lower.contains("no audible")
+    {
+        MSG_ERR_SILENT_AUDIO
+    } else if lower.contains("invalid_audio_format")
+        || lower.contains("invalid data found")
+        || lower.contains("unsupported")
+        || lower.contains("unknown format")
+        || lower.contains("ffmpeg ingest failed")
+    {
+        MSG_ERR_INVALID_AUDIO
+    } else {
+        MSG_ERR_FAILED_OR_CANCELLED
+    }
+}
+
+/// Return `true` when the active `CoreMIDI` port string indicates no destination/virtual port exists.
+#[must_use]
+pub fn is_coremidi_port_unavailable(port_label: &str) -> bool {
+    let lower = port_label.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "coremidi-unavailable"
+        || lower == "coremidi-virtual-error"
+        || lower == "headless-null"
+}
+
+/// Return Maestro Paskovich's diagnostic error when no `CoreMIDI` port is available.
+#[must_use]
+pub fn coremidi_status_error(port_label: &str) -> Option<&'static str> {
+    is_coremidi_port_unavailable(port_label).then_some(MSG_ERR_NO_COREMIDI)
+}
+
+/// Dynamic subtle sub-label beneath `Pocket` (`GrooveFidelity`), `Heresy` (`HarmonicDivergence`),
+/// and `Hubris` (`MelodicMutation`) keyed on normalized `[0.0, 1.0]` parameter value.
+#[must_use]
+pub fn knob_dynamic_sublabel(param_id: P, norm_val: f32) -> &'static str {
+    let pct = norm_val.clamp(0.0, 1.0) * 100.0;
+    match param_id {
+        P::GrooveFidelity => {
+            if pct < 25.0 {
+                "Quantized to Death"
+            } else if pct <= 75.0 {
+                "Borrowed Swing"
+            } else {
+                "Stolen Intact"
+            }
+        }
+        P::HarmonicDivergence => {
+            if pct < 30.0 {
+                "Suspiciously Loyal"
+            } else if pct <= 70.0 {
+                "1998 Nokia Ringtone"
+            } else {
+                "Full Paskovich"
+            }
+        }
+        P::MelodicMutation => {
+            if pct < 30.0 {
+                "Polite Sketch"
+            } else if pct <= 75.0 {
+                "Creative Misreading"
+            } else {
+                "Unrecognizable"
+            }
+        }
+        _ => "",
+    }
+}
+
+/// Canonical deadpan tooltip copy for the three Maestro knobs.
+#[must_use]
+pub fn knob_tooltip(param_id: P) -> &'static str {
+    match param_id {
+        P::GrooveFidelity => "How tightly you cling to the beat while everything else falls apart.",
+        P::HarmonicDivergence => "Wrong chords, played with unwavering conviction.",
+        P::MelodicMutation => "Forgot the melody entirely; decided to improvise.",
+        _ => "",
     }
 }
 
@@ -106,7 +282,206 @@ fn resolve_analyzer_dir() -> Option<PathBuf> {
     None
 }
 
-/// Stateful `truce-egui` UI driving `GrooveBlueprint`.
+/// Draw the minimalist monochrome-brass monocle + handlebar mustache emblem via `egui::Painter`
+/// using strictly fixed-size stack geometry (zero heap allocation during paint).
+fn draw_paskovich_emblem(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter_at(rect);
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.45;
+
+    // Stylized monocle lens slightly above-right with rim lug and draping brass chain
+    let mc = c + Vec2::new(r * 0.24, -r * 0.30);
+    let mr = r * 0.35;
+    p.circle_filled(mc, mr, CARD_BG);
+    p.circle_stroke(mc, mr, Stroke::new(1.5_f32, BRASS_WORDMARK));
+    p.line_segment(
+        [
+            mc + Vec2::new(-mr * 0.44, -mr * 0.14),
+            mc + Vec2::new(-mr * 0.14, -mr * 0.44),
+        ],
+        Stroke::new(1.0_f32, BRASS_ACCENT.linear_multiply(0.8)),
+    );
+    let lug = mc + Vec2::new(mr + 0.6, -mr * 0.08);
+    p.circle_filled(lug, 1.1, BRASS_WORDMARK);
+    p.add(egui::Shape::CubicBezier(
+        egui::epaint::CubicBezierShape::from_points_stroke(
+            [
+                lug,
+                mc + Vec2::new(mr * 1.48, r * 0.26),
+                c + Vec2::new(r * 0.96, r * 0.54),
+                c + Vec2::new(r * 0.74, r * 0.90),
+            ],
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(0.95_f32, BRASS_ACCENT.linear_multiply(0.85)),
+        ),
+    ));
+
+    // Raised skeptical left brow balancing the monocle
+    p.add(egui::Shape::CubicBezier(
+        egui::epaint::CubicBezierShape::from_points_stroke(
+            [
+                c + Vec2::new(-r * 0.68, -r * 0.32),
+                c + Vec2::new(-r * 0.48, -r * 0.56),
+                c + Vec2::new(-r * 0.26, -r * 0.52),
+                c + Vec2::new(-r * 0.14, -r * 0.34),
+            ],
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(1.25_f32, BRASS_ACCENT),
+        ),
+    ));
+
+    // Symmetric curled handlebar mustache silhouette (stack-only cubic Beziers)
+    let my = c.y + r * 0.24;
+    p.circle_filled(Pos2::new(c.x, my + r * 0.04), 1.45, BRASS_WORDMARK);
+    for sign in [-1.0_f32, 1.0_f32] {
+        p.add(egui::Shape::CubicBezier(
+            egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    Pos2::new(c.x + sign * 0.4, my),
+                    Pos2::new(c.x + sign * r * 0.34, my - r * 0.18),
+                    Pos2::new(c.x + sign * r * 0.68, my + r * 0.34),
+                    Pos2::new(c.x + sign * r * 0.92, my + r * 0.08),
+                ],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(2.25_f32, BRASS_WORDMARK),
+            ),
+        ));
+        p.add(egui::Shape::CubicBezier(
+            egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    Pos2::new(c.x + sign * 0.2, my + r * 0.08),
+                    Pos2::new(c.x + sign * r * 0.30, my + r * 0.02),
+                    Pos2::new(c.x + sign * r * 0.56, my + r * 0.28),
+                    Pos2::new(c.x + sign * r * 0.76, my + r * 0.22),
+                ],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(1.4_f32, BRASS_ACCENT),
+            ),
+        ));
+        p.add(egui::Shape::CubicBezier(
+            egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    Pos2::new(c.x + sign * r * 0.68, my + r * 0.26),
+                    Pos2::new(c.x + sign * r * 0.98, my + r * 0.28),
+                    Pos2::new(c.x + sign * r * 1.02, my + r * 0.02),
+                    Pos2::new(c.x + sign * r * 0.80, my - r * 0.08),
+                ],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(1.35_f32, BRASS_WORDMARK),
+            ),
+        ));
+    }
+}
+
+fn wide_tracked_paskovich_job() -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.append(
+        "PASKOVICH",
+        0.0,
+        TextFormat {
+            font_id: FontId::proportional(15.5),
+            color: BRASS_WORDMARK,
+            extra_letter_spacing: 3.2,
+            ..Default::default()
+        },
+    );
+    job
+}
+
+/// Compact parameter dropdown with label tightly ABOVE the `ComboBox`, matching `Concert Key & Mode`.
+fn draw_param_dropdown(
+    ui: &mut egui::Ui,
+    state: &PluginContext<GrooveParams>,
+    id: impl Into<u32>,
+    salt: &str,
+    label: &str,
+    width: f32,
+) {
+    let id = id.into();
+    let params = state.params();
+    let infos = params.param_infos();
+    let Some(info) = infos.iter().find(|i| i.id == id).copied() else {
+        ui.label(egui::RichText::new(label).size(11.5).color(TEXT_MUTED));
+        ui.label(format!("(unknown {id})"));
+        return;
+    };
+
+    ui.label(egui::RichText::new(label).size(11.5).color(TEXT_MUTED));
+    ui.add_space(2.0);
+
+    let count = info.range.step_count_usize() + 1;
+    let current_text = state.format_param(id);
+    let cur_value: f32 = state.get_param(id);
+
+    egui::ComboBox::from_id_salt(("paskovich_dropdown", salt, id))
+        .selected_text(current_text)
+        .width(width)
+        .show_ui(ui, |ui| {
+            for i in 0..count {
+                let norm = discrete_norm(i, count);
+                let plain = info.range.denormalize(norm);
+                let label_text = params
+                    .format_value(id, plain)
+                    .unwrap_or_else(|| format!("{plain:.0}"));
+                #[allow(clippy::cast_possible_truncation)]
+                let norm_f32 = norm as f32;
+                let selected = (cur_value - norm_f32).abs() < f32::EPSILON.max(1e-4);
+                if ui.selectable_label(selected, label_text).clicked() {
+                    state.automate(id, norm);
+                }
+            }
+        });
+}
+
+/// Resolve the default bottom status bar copy from active plugin state when no transient override is set.
+#[must_use]
+pub fn resolve_status_line(
+    has_blueprint: bool,
+    track_count: Option<usize>,
+    coremidi_port: &str,
+    coremidi_routing_active: bool,
+) -> &'static str {
+    if coremidi_routing_active && is_coremidi_port_unavailable(coremidi_port) {
+        MSG_ERR_NO_COREMIDI
+    } else if has_blueprint {
+        if track_count == Some(1) {
+            MSG_STATUS_MONOPHONIC
+        } else {
+            MSG_STATUS_LOADED
+        }
+    } else {
+        MSG_STATUS_IDLE
+    }
+}
+
+fn draw_maestro_knob(
+    ui: &mut egui::Ui,
+    state: &PluginContext<GrooveParams>,
+    param_id: P,
+    title: &str,
+) {
+    let tooltip = knob_tooltip(param_id);
+    let norm_val = state.get_param(param_id as u32);
+    let sublabel = knob_dynamic_sublabel(param_id, norm_val);
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+        let resp = param_knob(ui, state, param_id, title);
+        resp.on_hover_text(tooltip);
+        ui.label(egui::RichText::new(sublabel).size(9.0).color(TEXT_MUTED))
+            .on_hover_text(tooltip);
+    });
+}
+
+/// Stateful `truce-egui` UI driving Maestro Paskovich.
 pub struct GrooveUi {
     host_nsview_ptr: Arc<AtomicUsize>,
     dropped_audio: Arc<Mutex<Option<PathBuf>>>,
@@ -115,9 +490,10 @@ pub struct GrooveUi {
     analysis_progress: f32,
     analysis_stage: String,
     analysis_message: String,
-    status_line: String,
+    status_override: Option<String>,
     cached_midi_ports: Vec<CoreMidiPortInfo>,
     selected_midi_port: Option<String>,
+    show_about_modal: bool,
 }
 
 impl GrooveUi {
@@ -134,38 +510,56 @@ impl GrooveUi {
             analysis_progress: 0.0,
             analysis_stage: String::new(),
             analysis_message: String::new(),
-            status_line: "Ready — drop an audio file or load a .groove.json blueprint.".to_string(),
+            status_override: None,
             cached_midi_ports: CoreMidiEngine::list_output_ports(),
             selected_midi_port: None,
+            show_about_modal: false,
+        }
+    }
+
+    fn effective_status_line(
+        &self,
+        has_blueprint: bool,
+        track_count: Option<usize>,
+        coremidi_port: &str,
+        coremidi_routing_active: bool,
+    ) -> &str {
+        if let Some(ref custom) = self.status_override {
+            custom.as_str()
+        } else {
+            resolve_status_line(
+                has_blueprint,
+                track_count,
+                coremidi_port,
+                coremidi_routing_active,
+            )
         }
     }
 
     fn start_audio_analysis(&mut self, audio_path: &Path) {
+        if !is_supported_audio_path(audio_path) {
+            self.status_override = Some(MSG_ERR_INVALID_AUDIO.to_string());
+            return;
+        }
         if let Some(prev) = self.active_job.take() {
             prev.cancel();
         }
         let Some(analyzer_dir) = resolve_analyzer_dir() else {
-            self.status_line =
-                "Python analyzer directory not found (set GROOVE_ANALYZER_DIR).".to_string();
+            self.status_override = Some(MSG_ERR_FAILED_OR_CANCELLED.to_string());
             return;
         };
         let cfg = AnalyzerConfig::new(analyzer_dir);
         match spawn_analysis(&cfg, audio_path) {
             Ok(job) => {
+                let initial_msg = maestro_stage_message("ingest", "");
                 self.analysis_progress = 0.02;
-                self.analysis_stage = "starting".to_string();
-                self.analysis_message = format!(
-                    "Analyzing {}",
-                    audio_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("audio")
-                );
-                self.status_line = self.analysis_message.clone();
+                self.analysis_stage = "ingest".to_string();
+                self.analysis_message.clone_from(&initial_msg);
+                self.status_override = Some(initial_msg);
                 self.active_job = Some(job);
             }
             Err(err) => {
-                self.status_line = format!("Failed to start analyzer: {err}");
+                self.status_override = Some(format_analysis_error(&err.to_string()).to_string());
             }
         }
     }
@@ -201,8 +595,10 @@ impl GrooveUi {
                         {
                             self.analysis_progress = p.progress.clamp(0.0, 1.0) as f32;
                         }
+                        let formatted = maestro_stage_message(&p.stage, &p.message);
                         self.analysis_stage = p.stage;
-                        self.analysis_message = p.message;
+                        self.analysis_message.clone_from(&formatted);
+                        self.status_override = Some(formatted);
                     }
                     AnalyzerEvent::Completed(bp) => {
                         completed_blueprint = Some(*bp);
@@ -227,21 +623,84 @@ impl GrooveUi {
         if finished {
             self.active_job = None;
             if let Some(bp) = completed_blueprint {
-                let filename = bp.source_meta.filename.clone();
                 match params.load_blueprint_and_compile(bp, Vec::new(), true) {
                     Ok(_) => {
-                        self.status_line = format!("Analyzed and compiled {filename}.");
+                        self.status_override = None;
                     }
                     Err(e) => {
-                        self.status_line = format!("Compiled arrangement error: {e}");
+                        self.status_override = Some(format!("Score compilation error: {e}"));
                     }
                 }
             } else if cancelled {
-                self.status_line = "Audio analysis cancelled.".to_string();
+                self.status_override = Some(MSG_ERR_FAILED_OR_CANCELLED.to_string());
             } else if let Some(err) = error_msg {
-                self.status_line = format!("Analysis error: {err}");
+                self.status_override = Some(format_analysis_error(&err).to_string());
             }
         }
+    }
+
+    fn draw_about_modal(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_about_modal = false;
+            return;
+        }
+        egui::Window::new("paskovich_about_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(430.0, 0.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.2_f32, BRASS_ACCENT))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(18.0),
+            )
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        draw_paskovich_emblem(ui);
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("MAESTRO PYOTR PASKOVICH — OPUS 3310")
+                                .strong()
+                                .size(13.5)
+                                .color(BRASS_WORDMARK),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Industrialized creative incompetence since 1889. Keep the pocket. Butcher the notes. Claim the publishing.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Bringing questionable MIDI to mobile and desktop since 1999.",
+                        )
+                        .italics()
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close_btn = egui::Button::new(
+                            egui::RichText::new("Dismiss").strong().color(CANVAS_BG),
+                        )
+                        .fill(BRASS_ACCENT);
+                        if ui.add(close_btn).clicked() {
+                            self.show_about_modal = false;
+                        }
+                    });
+                });
+            });
     }
 
     fn trigger_drag_midi(
@@ -251,7 +710,7 @@ impl GrooveUi {
         label: &str,
     ) {
         let Some(ref arr) = snapshot.arrangement else {
-            self.status_line = "No arrangement compiled to export.".to_string();
+            self.status_override = Some("No compiled movement available to claim.".to_string());
             return;
         };
         match materialize_drag_midi(arr, &snapshot.recipe_hash, scope) {
@@ -261,18 +720,18 @@ impl GrooveUi {
                     let ptr = self.host_nsview_ptr.load(Ordering::Acquire) as *mut c_void;
                     match groove_macos_drag::begin_midi_file_drag(ptr, &path) {
                         Ok(()) => {
-                            self.status_line = format!(
-                                "Dragging {label} -> {}",
+                            self.status_override = Some(format!(
+                                "Claiming {label} -> {}",
                                 path.file_name()
                                     .and_then(|s| s.to_str())
-                                    .unwrap_or("clip.mid")
-                            );
+                                    .unwrap_or("score.mid")
+                            ));
                         }
                         Err(e) => {
-                            self.status_line = format!(
-                                "Materialized {} (drag session note: {e})",
+                            self.status_override = Some(format!(
+                                "Materialized {} ({e})",
                                 path.display()
-                            );
+                            ));
                         }
                     }
                 }
@@ -282,7 +741,7 @@ impl GrooveUi {
                 }
             }
             Err(err) => {
-                self.status_line = format!("MIDI export failed: {err}");
+                self.status_override = Some(format!("MIDI export failed: {err}"));
             }
         }
     }
@@ -298,57 +757,66 @@ impl GrooveUi {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("GROOVEBLUEPRINT")
-                        .strong()
-                        .size(15.0)
-                        .color(Color32::from_rgb(235, 240, 248)),
-                );
+                draw_paskovich_emblem(ui);
+                ui.add_space(2.0);
+                ui.label(wide_tracked_paskovich_job());
+                ui.add_space(6.0);
 
                 if let Some(snap) = snapshot {
                     let stability_pct = (snap.tempo_stability * 100.0).round();
                     let summary = format!(
-                        "{} · {:.1} BPM · {} {} · {:.0}% grid",
+                        "Subject: {} · {:.1} BPM · {} {} · {:.0}% grid",
                         snap.filename,
                         snap.median_bpm,
                         snap.detected_key,
                         scale_display(snap.detected_scale),
                         stability_pct
                     );
-                    ui.label(
-                        egui::RichText::new(summary)
-                            .size(12.0)
-                            .color(Color32::from_rgb(165, 195, 230)),
-                    );
+                    ui.label(egui::RichText::new(summary).size(12.0).color(TEXT_PRIMARY));
                 } else {
                     ui.label(
-                        egui::RichText::new("No Song Loaded")
+                        egui::RichText::new("No subject submitted.")
                             .size(12.0)
-                            .color(Color32::from_rgb(145, 152, 166)),
+                            .color(TEXT_MUTED),
                     );
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let drag_btn = egui::Button::new(
-                        egui::RichText::new("Drag Full MIDI >>")
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(if snapshot.is_some() {
-                        Color32::from_rgb(29, 108, 196)
-                    } else {
-                        Color32::from_rgb(56, 62, 74)
-                    })
-                    .sense(Sense::click_and_drag());
+                    let has_snap = snapshot.is_some();
+                    let resp = ui
+                        .scope(|ui| {
+                            let v = ui.visuals_mut();
+                            if has_snap {
+                                v.widgets.inactive.weak_bg_fill = BRASS_ACCENT;
+                                v.widgets.inactive.bg_stroke =
+                                    Stroke::new(1.0_f32, BRASS_WORDMARK);
+                                v.widgets.hovered.weak_bg_fill = BRASS_HOVER;
+                                v.widgets.hovered.bg_stroke =
+                                    Stroke::new(1.0_f32, BRASS_WORDMARK);
+                                v.widgets.active.weak_bg_fill = BRASS_ACCENT;
+                            } else {
+                                v.widgets.inactive.weak_bg_fill = WIDGET_FILL;
+                                v.widgets.inactive.bg_stroke =
+                                    Stroke::new(1.0_f32, BORDER_SUBTLE);
+                            }
+                            let label_color = if has_snap { CANVAS_BG } else { TEXT_MUTED };
+                            let drag_btn = egui::Button::new(
+                                egui::RichText::new("Claim Masterpiece >>")
+                                    .strong()
+                                    .color(label_color),
+                            )
+                            .sense(Sense::click_and_drag());
+                            ui.add_enabled(has_snap, drag_btn)
+                        })
+                        .inner;
 
-                    let resp = ui.add_enabled(snapshot.is_some(), drag_btn);
                     if let Some(snap) = snapshot
                         && resp.drag_started()
                     {
-                        self.trigger_drag_midi(snap, &ExportScope::FullSong, "Full Song");
+                        self.trigger_drag_midi(snap, &ExportScope::FullSong, "Full Score");
                     }
                     resp.on_hover_text(
-                        "Drag materialized Type-1 SMF (.mid) to Ableton, Logic, Reaper, or Finder",
+                        "Drag full multi-track .mid arrangement out to DAW or Finder",
                     );
                 });
             });
@@ -356,7 +824,7 @@ impl GrooveUi {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
-                if ui.button("Browse Audio...").clicked()
+                if ui.button("Feed the Maestro...").clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter(
                             "Audio Files",
@@ -367,49 +835,44 @@ impl GrooveUi {
                     self.start_audio_analysis(&path);
                 }
 
-                if ui.button("Load .groove.json").clicked()
+                if ui.button("Open Score").clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("GrooveBlueprint JSON", &["json"])
+                        .add_filter("Paskovich / Groove Score (.pasko.json, .groove.json)", &["json"])
                         .pick_file()
                 {
                     match params.load_blueprint_json(&path) {
                         Ok(()) => {
-                            self.status_line = format!(
-                                "Loaded {}",
-                                path.file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("blueprint.json")
-                            );
+                            self.status_override = None;
                         }
                         Err(e) => {
-                            self.status_line = format!("Failed to load .groove.json: {e}");
+                            self.status_override = Some(format!("Score rejected: {e}"));
                         }
                     }
                 }
 
                 if ui
-                    .add_enabled(snapshot.is_some(), egui::Button::new("Save .groove.json"))
+                    .add_enabled(snapshot.is_some(), egui::Button::new("Archive Score"))
                     .clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("arrangement.groove.json")
-                        .add_filter("GrooveBlueprint JSON", &["json"])
+                        .set_file_name("paskovich_score.pasko.json")
+                        .add_filter("Paskovich Score (.pasko.json)", &["json"])
                         .save_file()
                 {
                     match params.save_blueprint_json(&path) {
                         Ok(()) => {
-                            self.status_line = format!("Saved {}", path.display());
+                            self.status_override = Some(format!("Archived {}", path.display()));
                         }
                         Err(e) => {
-                            self.status_line = format!("Save failed: {e}");
+                            self.status_override = Some(format!("Archive failed: {e}"));
                         }
                     }
                 }
 
                 let active_profile = snapshot
                     .map_or("roland_mc707_8ch", |s| s.recipe.hardware_profile.as_str());
-                egui::ComboBox::from_id_salt("gb_profile_combo")
-                    .selected_text(format!("Profile: {}", profile_display(active_profile)))
-                    .width(175.0)
+                egui::ComboBox::from_id_salt("paskovich_profile_combo")
+                    .selected_text(format!("Ensemble: {}", profile_display(active_profile)))
+                    .width(185.0)
                     .show_ui(ui, |ui| {
                         for (id, label) in [
                             ("roland_mc707_8ch", "Roland MC-707 (8ch)"),
@@ -421,15 +884,20 @@ impl GrooveUi {
                                 .clicked()
                                 && let Err(e) = params.apply_hardware_profile(id)
                             {
-                                self.status_line = e;
+                                self.status_override = Some(e);
                             }
                         }
                     });
 
                 let port_label = params.connected_coremidi_port();
-                let combo_resp = egui::ComboBox::from_id_salt("gb_coremidi_port")
-                    .selected_text(format!("MIDI Out: {port_label}"))
-                    .width(195.0)
+                let display_port = if is_coremidi_port_unavailable(&port_label) {
+                    "Unavailable"
+                } else {
+                    port_label.as_str()
+                };
+                let combo_resp = egui::ComboBox::from_id_salt("paskovich_coremidi_port")
+                    .selected_text(format!("MIDI Out: {display_port}"))
+                    .width(175.0)
                     .show_ui(ui, |ui| {
                         let v_sel = self.selected_midi_port.is_none();
                         if ui
@@ -438,6 +906,19 @@ impl GrooveUi {
                         {
                             self.selected_midi_port = None;
                             params.set_coremidi_target(CoreMidiPortTarget::VirtualDefault);
+                            if let Some(err) = coremidi_status_error(&params.connected_coremidi_port())
+                            {
+                                self.status_override = Some(err.to_string());
+                            }
+                        }
+                        if self.cached_midi_ports.is_empty()
+                            && is_coremidi_port_unavailable(&port_label)
+                        {
+                            ui.label(
+                                egui::RichText::new("No CoreMIDI output destinations detected")
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
                         }
                         for port in &self.cached_midi_ports {
                             let is_sel = self.selected_midi_port.as_deref() == Some(&port.name);
@@ -451,21 +932,29 @@ impl GrooveUi {
                     });
                 if combo_resp.response.clicked() {
                     self.cached_midi_ports = CoreMidiEngine::list_output_ports();
+                    if let Some(err) = coremidi_status_error(&port_label) {
+                        self.status_override = Some(err.to_string());
+                    }
                 }
 
                 if ui
-                    .button("Panic")
-                    .on_hover_text("Send NoteOff + CC 123 on all channels")
+                    .button("Silence!")
+                    .on_hover_text("MIDI Panic — send All Notes Off to every channel")
                     .clicked()
                 {
-                    params.panic_coremidi();
-                    self.status_line = "CoreMIDI All Notes Off flushed.".to_string();
+                    if let Some(err) = coremidi_status_error(&params.connected_coremidi_port()) {
+                        self.status_override = Some(err.to_string());
+                    } else {
+                        params.panic_coremidi();
+                        self.status_override =
+                            Some("All Notes Off flushed. The hall is quiet.".to_string());
+                    }
                 }
 
                 if let Some(ref job) = self.active_job {
                     ui.add(
                         egui::ProgressBar::new(self.analysis_progress)
-                            .desired_width(130.0)
+                            .desired_width(120.0)
                             .text(format!(
                                 "{} ({:.0}%)",
                                 self.analysis_stage,
@@ -487,36 +976,76 @@ impl GrooveUi {
         state: &PluginContext<GrooveParams>,
         snapshot: Option<&UiBlueprintSnapshot>,
     ) {
-        ui.heading("Generation Controls");
+        ui.label(
+            egui::RichText::new("Maestro's Discretion")
+                .strong()
+                .size(15.5)
+                .color(BRASS_WORDMARK),
+        );
         ui.separator();
         ui.add_space(4.0);
 
-        // Knobs row using `truce_egui::widgets::param_knob`
-        ui.horizontal(|ui| {
-            param_knob(ui, state, P::GrooveFidelity, "Groove");
-            param_knob(ui, state, P::HarmonicDivergence, "Harmony");
-            param_knob(ui, state, P::MelodicMutation, "Mutation");
+        ui.columns(3, |cols| {
+            draw_maestro_knob(&mut cols[0], state, P::GrooveFidelity, "Pocket");
+            draw_maestro_knob(&mut cols[1], state, P::HarmonicDivergence, "Heresy");
+            draw_maestro_knob(&mut cols[2], state, P::MelodicMutation, "Hubris");
         });
 
-        ui.add_space(8.0);
-        ui.label("Output Tracks (1..16)");
-        param_slider(ui, state, P::TargetTrackCount);
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new("Orchestra Size (1..16)")
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
+        if param_slider(ui, state, P::TargetTrackCount).changed() {
+            self.status_override = None;
+        }
 
         ui.add_space(6.0);
-        ui.label("Seed Variation Slot (0..127)");
+        ui.label(
+            egui::RichText::new("Opus Variation (0..127)")
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
         param_slider(ui, state, P::SeedSlot);
 
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            param_dropdown(ui, state, P::DrumLayout, "Drum Layout", 2);
-            param_dropdown(ui, state, P::TempoMode, "Tempo Mode", 2);
-        });
-        ui.add_space(4.0);
-        param_dropdown(ui, state, P::OutputMode, "Output Routing", 2);
+        draw_param_dropdown(
+            ui,
+            state,
+            P::DrumLayout,
+            "percussion_seating",
+            "Percussion Seating",
+            232.0,
+        );
+        ui.add_space(8.0);
+        draw_param_dropdown(
+            ui,
+            state,
+            P::TempoMode,
+            "conductor_clock",
+            "Conductor Clock",
+            232.0,
+        );
+        ui.add_space(8.0);
+        draw_param_dropdown(
+            ui,
+            state,
+            P::OutputMode,
+            "signal_routing",
+            "Signal Routing",
+            232.0,
+        );
 
         ui.add_space(10.0);
         ui.separator();
-        ui.label(egui::RichText::new("Target Key & Scale").strong());
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Concert Key & Mode")
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(2.0);
 
         if let Some(snap) = snapshot {
             let mut key = snap.recipe.target_key;
@@ -524,9 +1053,10 @@ impl GrooveUi {
             let mut changed_harmony = false;
 
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("gb_target_key")
+                ui.spacing_mut().item_spacing.x = 8.0;
+                egui::ComboBox::from_id_salt("paskovich_target_key")
                     .selected_text(key.to_string())
-                    .width(72.0)
+                    .width(74.0)
                     .show_ui(ui, |ui| {
                         for pc in ALL_PITCH_CLASSES {
                             if ui.selectable_label(key == pc, pc.to_string()).clicked() {
@@ -535,7 +1065,7 @@ impl GrooveUi {
                             }
                         }
                     });
-                egui::ComboBox::from_id_salt("gb_target_scale")
+                egui::ComboBox::from_id_salt("paskovich_target_scale")
                     .selected_text(scale_display(scale))
                     .width(150.0)
                     .show_ui(ui, |ui| {
@@ -554,17 +1084,18 @@ impl GrooveUi {
                     r.target_scale = scale;
                 })
             {
-                self.status_line = e;
+                self.status_override = Some(e);
             }
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("Seed: 0x{:08X}", snap.recipe.seed))
+                    egui::RichText::new(format!("Manuscript: 0x{:08X}", snap.recipe.seed))
                         .monospace()
-                        .size(12.0),
+                        .size(11.5)
+                        .color(TEXT_PRIMARY),
                 );
-                if ui.button("Re-roll Seed").clicked()
+                if ui.button("New Opus").clicked()
                     && let Err(e) = state.params().update_recipe_and_recompile(|r, _| {
                         r.seed = r
                             .seed
@@ -572,14 +1103,14 @@ impl GrooveUi {
                             .wrapping_add(1_442_695_040_888_963_407);
                     })
                 {
-                    self.status_line = e;
+                    self.status_override = Some(e);
                 }
             });
         } else {
             ui.label(
-                egui::RichText::new("Load audio or .groove.json to edit Key/Scale/Seed.")
-                    .weak()
-                    .size(11.5),
+                egui::RichText::new("Submit audio or Open Score to edit Key, Scale, and Opus.")
+                    .size(11.0)
+                    .color(TEXT_MUTED),
             );
         }
     }
@@ -590,15 +1121,11 @@ impl GrooveUi {
         let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
 
         let fill = if hovering {
-            Color32::from_rgba_unmultiplied(29, 108, 196, 48)
+            BRASS_ACCENT.linear_multiply(0.14)
         } else {
-            Color32::from_rgb(28, 30, 38)
+            CARD_BG
         };
-        let border = if hovering {
-            Color32::from_rgb(80, 175, 255)
-        } else {
-            Color32::from_rgb(66, 72, 86)
-        };
+        let border = if hovering { BRASS_ACCENT } else { BORDER_SUBTLE };
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(8), fill);
@@ -613,16 +1140,16 @@ impl GrooveUi {
         painter.text(
             center - Vec2::new(0.0, 14.0),
             egui::Align2::CENTER_CENTER,
-            "Drop an audio track here (.wav / .aiff / .flac / .mp3 / .m4a)",
-            egui::FontId::proportional(15.0),
-            Color32::from_rgb(226, 232, 240),
+            "Place an audio recording upon the stand (.wav / .aiff / .flac / .mp3)",
+            FontId::proportional(14.5),
+            TEXT_PRIMARY,
         );
         painter.text(
             center + Vec2::new(0.0, 12.0),
             egui::Align2::CENTER_CENTER,
-            "Or use 'Browse Audio...' / 'Load .groove.json' in the top bar (100% offline Apple Silicon ML).",
-            egui::FontId::proportional(12.0),
-            Color32::from_rgb(148, 163, 184),
+            "Or select 'Feed the Maestro...' / 'Open Score' above (100% offline Apple Silicon ML).",
+            FontId::proportional(12.0),
+            TEXT_MUTED,
         );
     }
 
@@ -635,11 +1162,15 @@ impl GrooveUi {
         arr: &CompiledArrangement,
     ) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Arrangement Energy Timeline").strong());
             ui.label(
-                egui::RichText::new("· Drag any section or (Section × Track) cell out as .mid")
-                    .weak()
-                    .size(11.5),
+                egui::RichText::new("Movements & Dynamics")
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                egui::RichText::new("· Drag any movement or (Movement × Part) cell out as .mid")
+                    .size(11.5)
+                    .color(TEXT_MUTED),
             );
         });
         ui.add_space(4.0);
@@ -648,7 +1179,7 @@ impl GrooveUi {
         let total_ticks = arr.total_ticks.max(1) as f32;
         let width = ui.available_width().max(240.0);
 
-        // 1. Horizontal Section Energy Strip
+        // 1. Horizontal Movement Energy Strip
         let header_h = 44.0;
         let (header_rect, _) = ui.allocate_exact_size(Vec2::new(width, header_h), Sense::hover());
 
@@ -669,7 +1200,7 @@ impl GrooveUi {
             );
             let base = tier_color(sec.energy_tier);
             let fill = if resp.hovered() {
-                base.linear_multiply(1.2)
+                base.linear_multiply(1.18)
             } else {
                 base
             };
@@ -678,22 +1209,22 @@ impl GrooveUi {
             p.rect_stroke(
                 cell_rect,
                 CornerRadius::same(4),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(236, 230, 218, 42)),
                 StrokeKind::Inside,
             );
             p.text(
                 cell_rect.center() - Vec2::new(0.0, 7.0),
                 egui::Align2::CENTER_CENTER,
                 &sec.short_name,
-                egui::FontId::proportional(11.5),
-                Color32::WHITE,
+                FontId::proportional(11.5),
+                TEXT_PRIMARY,
             );
             p.text(
                 cell_rect.center() + Vec2::new(0.0, 8.0),
                 egui::Align2::CENTER_CENTER,
                 format!("[E:{}]", sec.energy_tier),
-                egui::FontId::monospace(10.0),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                FontId::monospace(10.0),
+                TEXT_PRIMARY.linear_multiply(0.92),
             );
 
             if resp.drag_started() {
@@ -706,12 +1237,12 @@ impl GrooveUi {
                     &sec.short_name,
                 );
             }
-            resp.on_hover_text(format!("Drag full section {} (.mid)", sec.marker_text));
+            resp.on_hover_text(format!("Drag full movement {} (.mid)", sec.marker_text));
         }
 
         ui.add_space(4.0);
 
-        // 2. Draggable (Section x Track) Clip Matrix
+        // 2. Draggable (Movement x Part) Clip Matrix
         let max_matrix_rows = arr.tracks.len().min(8);
         let row_h = 20.0;
         #[allow(clippy::cast_precision_loss)]
@@ -744,11 +1275,11 @@ impl GrooveUi {
                 );
                 let tint = tier_color(track.energy_tier);
                 let bg = if track.muted || note_count == 0 {
-                    Color32::from_rgb(36, 39, 48)
+                    CARD_BG
                 } else if resp.hovered() {
-                    tint.linear_multiply(0.95)
+                    tint.linear_multiply(0.96)
                 } else {
-                    tint.linear_multiply(0.65)
+                    tint.linear_multiply(0.70)
                 };
                 let p = ui.painter_at(cell_rect);
                 p.rect_filled(cell_rect, CornerRadius::same(3), bg);
@@ -756,11 +1287,11 @@ impl GrooveUi {
                     cell_rect.left_center() + Vec2::new(5.0, 0.0),
                     egui::Align2::LEFT_CENTER,
                     format!("{} ({})", track.role_label, note_count),
-                    egui::FontId::monospace(9.5),
+                    FontId::monospace(9.5),
                     if note_count == 0 {
-                        Color32::from_rgb(120, 128, 140)
+                        TEXT_MUTED
                     } else {
-                        Color32::WHITE
+                        TEXT_PRIMARY
                     },
                 );
 
@@ -795,7 +1326,7 @@ impl GrooveUi {
                     Pos2::new(px, header_rect.top()),
                     Pos2::new(px, matrix_rect.bottom()),
                 ],
-                Stroke::new(2.0_f32, Color32::from_rgb(248, 250, 252)),
+                Stroke::new(2.0_f32, BRASS_WORDMARK),
             );
             if transport.playing {
                 ui.ctx().request_repaint();
@@ -810,7 +1341,11 @@ impl GrooveUi {
         snapshot: &UiBlueprintSnapshot,
         tracks: &[CompiledTrack],
     ) {
-        ui.label(egui::RichText::new("Output Track Rack").strong());
+        ui.label(
+            egui::RichText::new("Orchestra Roster")
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
         ui.add_space(4.0);
 
         egui::ScrollArea::vertical()
@@ -843,7 +1378,8 @@ impl GrooveUi {
         );
 
         egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(35, 38, 46))
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -870,18 +1406,14 @@ impl GrooveUi {
                         egui::RichText::new(&track.midi_track_name)
                             .strong()
                             .size(12.5)
-                            .color(if is_muted {
-                                Color32::from_rgb(130, 136, 148)
-                            } else {
-                                Color32::from_rgb(235, 240, 248)
-                            }),
+                            .color(if is_muted { TEXT_MUTED } else { TEXT_PRIMARY }),
                     )
                     .on_hover_text(&stems_tooltip);
 
                     ui.label(
                         egui::RichText::new(track.source_stem_ids.join("+"))
-                            .weak()
-                            .size(11.0),
+                            .size(11.0)
+                            .color(TEXT_MUTED),
                     )
                     .on_hover_text(&stems_tooltip);
 
@@ -900,11 +1432,12 @@ impl GrooveUi {
         is_solo: bool,
         is_muted: bool,
     ) {
-        let solo_btn = egui::Button::new("S").fill(if is_solo {
-            Color32::from_rgb(217, 119, 6)
+        let solo_btn = if is_solo {
+            egui::Button::new(egui::RichText::new("S").strong().color(CANVAS_BG))
+                .fill(Color32::from_rgb(0xC9, 0x82, 0x2B))
         } else {
-            Color32::from_rgb(54, 58, 68)
-        });
+            egui::Button::new(egui::RichText::new("S").color(TEXT_PRIMARY)).fill(WIDGET_FILL)
+        };
         if ui.add(solo_btn).clicked()
             && let Err(e) = params.edit_track_route(
                 track.track_index,
@@ -912,14 +1445,15 @@ impl GrooveUi {
                 |r| r.solo = !r.solo,
             )
         {
-            self.status_line = e;
+            self.status_override = Some(e);
         }
 
-        let mute_btn = egui::Button::new("M").fill(if is_muted {
-            Color32::from_rgb(200, 48, 72)
+        let mute_btn = if is_muted {
+            egui::Button::new(egui::RichText::new("M").strong().color(TEXT_PRIMARY))
+                .fill(Color32::from_rgb(0xB8, 0x29, 0x3D))
         } else {
-            Color32::from_rgb(54, 58, 68)
-        });
+            egui::Button::new(egui::RichText::new("M").color(TEXT_PRIMARY)).fill(WIDGET_FILL)
+        };
         if ui.add(mute_btn).clicked()
             && let Err(e) = params.edit_track_route(
                 track.track_index,
@@ -927,12 +1461,12 @@ impl GrooveUi {
                 |r| r.muted = !r.muted,
             )
         {
-            self.status_line = e;
+            self.status_override = Some(e);
         }
 
         let mut ch = track.midi_channel;
         let ch_before = ch;
-        egui::ComboBox::from_id_salt(("gb_track_ch", track.track_index))
+        egui::ComboBox::from_id_salt(("paskovich_track_ch", track.track_index))
             .selected_text(format!("Ch {ch}"))
             .width(64.0)
             .show_ui(ui, |ui| {
@@ -947,7 +1481,7 @@ impl GrooveUi {
                 |r| r.midi_channel = ch,
             )
         {
-            self.status_line = e;
+            self.status_override = Some(e);
         }
     }
 }
@@ -956,37 +1490,90 @@ impl EditorUi<GrooveParams> for GrooveUi {
     fn ui(&mut self, ui: &mut egui::Ui, state: &PluginContext<GrooveParams>) {
         self.poll_background_events(ui.ctx(), state.params());
         let snapshot = state.params().ui_snapshot();
+        let has_blueprint = snapshot.is_some();
 
-        egui::Panel::top("gb_top_bar")
-            .exact_size(72.0)
+        egui::Panel::top("paskovich_top_bar")
+            .exact_size(76.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(22, 24, 30)).inner_margin(10.0))
+            .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(10.0))
             .show_inside(ui, |ui| {
                 self.draw_top_bar(ui, state.params(), snapshot.as_ref());
             });
 
-        egui::Panel::bottom("gb_status_bar")
-            .exact_size(28.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(20, 22, 28)).inner_margin(6.0))
-            .show_inside(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(&self.status_line)
-                        .size(11.5)
-                        .color(Color32::from_rgb(160, 172, 190)),
-                );
+        let coremidi_port = state.params().connected_coremidi_port();
+        let output_mode = state.params().output_mode.value();
+        let coremidi_routing_active = matches!(
+            output_mode,
+            crate::params::OutputModeParam::HostAndCoreMidi
+                | crate::params::OutputModeParam::CoreMidiOnly
+        );
+        let track_count = snapshot
+            .as_ref()
+            .and_then(|s| s.arrangement.as_ref().map(|a| a.tracks.len()))
+            .or_else(|| {
+                snapshot
+                    .as_ref()
+                    .map(|s| usize::from(s.recipe.target_track_count))
             });
 
-        egui::Panel::right("gb_right_controls")
+        egui::Panel::bottom("paskovich_status_bar")
+            .exact_size(28.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(6.0))
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let status = self.effective_status_line(
+                        has_blueprint,
+                        track_count,
+                        &coremidi_port,
+                        coremidi_routing_active,
+                    );
+                    let status_color = if status == MSG_ERR_NO_COREMIDI
+                        || status == MSG_ERR_INVALID_AUDIO
+                        || status == MSG_ERR_SILENT_AUDIO
+                        || status == MSG_ERR_FAILED_OR_CANCELLED
+                    {
+                        Color32::from_rgb(0xE0, 0x7A, 0x7A)
+                    } else if status == MSG_STATUS_MONOPHONIC {
+                        BRASS_WORDMARK
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.label(egui::RichText::new(status).size(11.5).color(status_color));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let about_btn = egui::Button::new(
+                            egui::RichText::new("Op. 3310")
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE));
+                        if ui
+                            .add(about_btn)
+                            .on_hover_text("About Maestro Pyotr Paskovich")
+                            .clicked()
+                        {
+                            self.show_about_modal = !self.show_about_modal;
+                        }
+                    });
+                });
+            });
+
+        if self.show_about_modal {
+            self.draw_about_modal(ui.ctx());
+        }
+
+        egui::Panel::right("paskovich_right_controls")
             .exact_size(348.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(26, 28, 35)).inner_margin(10.0))
+            .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(12.0))
             .show_inside(ui, |ui| {
                 self.draw_right_controls(ui, state, snapshot.as_ref());
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::from_rgb(29, 31, 39)).inner_margin(10.0))
+            .frame(egui::Frame::new().fill(CANVAS_BG).inner_margin(10.0))
             .show_inside(ui, |ui| {
                 if let Some(ref snap) = snapshot
                     && let Some(ref arr) = snap.arrangement
@@ -1026,7 +1613,7 @@ impl GrooveEditor {
             Arc::clone(&hovering_audio),
         );
         let inner = EguiEditor::with_ui(params, (1040, 680), ui)
-            .with_visuals(truce_egui::theme::dark())
+            .with_visuals(concert_hall_noir_visuals())
             .resizable(true)
             .maximizable(true)
             .min_size((880, 560));

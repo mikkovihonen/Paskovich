@@ -519,7 +519,8 @@ impl GrooveParams {
         .map(|_| ())
     }
 
-    /// Persist the active [`SongBlueprint`] + live recipe as pretty-printed `.groove.json`.
+    /// Persist the active [`SongBlueprint`] + live recipe as pretty-printed score JSON
+    /// (`.pasko.json` or `.groove.json`).
     ///
     /// # Errors
     /// Returns an error if no blueprint is loaded, serialization fails, or writing fails.
@@ -532,14 +533,14 @@ impl GrooveParams {
                 .map_err(|_| "state lock poisoned".to_string())?;
             host.blueprint
                 .clone()
-                .ok_or_else(|| "Load or analyze a song before saving .groove.json".to_string())?
+                .ok_or_else(|| "Load or feed audio before archiving a score.".to_string())?
         };
         bp.generation_recipe = self.apply_params_to_recipe(&bp.generation_recipe);
         let json = bp.to_json_string_pretty().map_err(|e| e.to_string())?;
         std::fs::write(path, json).map_err(|e| e.to_string())
     }
 
-    /// Load a `.groove.json` file from disk, validate it against schema, and compile immediately.
+    /// Load a `.pasko.json` or `.groove.json` score from disk, validate against schema, and compile.
     ///
     /// # Errors
     /// Returns an error if file reading, validation, or compilation fails.

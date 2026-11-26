@@ -108,7 +108,7 @@ fn headless_coremidi_engine_dispatches_and_flushes_stuck_notes_on_panic_and_drop
 #[test]
 fn virtual_coremidi_engine_initializes_and_accepts_target_switch() {
     // Runs against real macOS CoreMIDI API (`MidiOutput::create_virtual`).
-    let engine = CoreMidiEngine::start("GrooveBlueprint Test Out");
+    let engine = CoreMidiEngine::start("Paskovich Test Out");
     let sender = engine.sender();
     sender.begin_block(44_100.0);
     sender.control_change(0, 0, 74, 96);

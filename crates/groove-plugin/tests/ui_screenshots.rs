@@ -1,7 +1,12 @@
 use std::fs;
 
 use groove_ir::SongBlueprint;
-use groove_plugin::Plugin;
+use groove_midi::DEFAULT_VIRTUAL_PORT_NAME;
+use groove_plugin::editor::{
+    coremidi_status_error, format_analysis_error, knob_dynamic_sublabel, knob_tooltip,
+    maestro_stage_message, resolve_status_line,
+};
+use groove_plugin::{GrooveParamsParamId as P, Plugin};
 use truce::core::PluginRuntime as _;
 use truce::prelude::*;
 use truce_test::{assert_editor_lifecycle, assert_has_editor, screenshot};
@@ -48,20 +53,130 @@ fn ui_workflow_profile_switch_track_routing_and_groove_json_roundtrip() {
     assert!(arr2.tracks[0].muted);
     assert!(!arr2.tracks[1].muted);
 
-    // 3. `.groove.json` Save & Load roundtrip preserves song structure cleanly.
-    let tmp = std::env::temp_dir().join(format!("gb-ui-test-{}.groove.json", std::process::id()));
-    params.save_blueprint_json(&tmp).expect("save .groove.json");
+    // 3. `.pasko.json` & backwards-compatible `.groove.json` Save & Load roundtrips preserve structure cleanly.
+    let tmp_pasko =
+        std::env::temp_dir().join(format!("paskovich-ui-test-{}.pasko.json", std::process::id()));
+    let tmp_legacy = std::env::temp_dir()
+        .join(format!("paskovich-legacy-test-{}.groove.json", std::process::id()));
+    params
+        .save_blueprint_json(&tmp_pasko)
+        .expect("save .pasko.json");
+    params
+        .save_blueprint_json(&tmp_legacy)
+        .expect("save .groove.json");
+
     let mut plugin2 = Plugin::create();
     plugin2.init();
     plugin2
         .params()
-        .load_blueprint_json(&tmp)
-        .expect("load .groove.json");
+        .load_blueprint_json(&tmp_pasko)
+        .expect("load .pasko.json");
     assert_eq!(
         plugin2.params().latest_arrangement().unwrap().tracks.len(),
         arr2.tracks.len()
     );
-    let _ = fs::remove_file(&tmp);
+
+    let mut plugin3 = Plugin::create();
+    plugin3.init();
+    plugin3
+        .params()
+        .load_blueprint_json(&tmp_legacy)
+        .expect("load .groove.json");
+    assert_eq!(
+        plugin3.params().latest_arrangement().unwrap().tracks.len(),
+        arr2.tracks.len()
+    );
+
+    let _ = fs::remove_file(&tmp_pasko);
+    let _ = fs::remove_file(&tmp_legacy);
+}
+
+#[test]
+fn paskovich_brand_stage_copy_and_error_mapping() {
+    assert_eq!(DEFAULT_VIRTUAL_PORT_NAME, "Paskovich Out");
+    assert_eq!(
+        maestro_stage_message("ingest", ""),
+        "Inspecting your questionable source material..."
+    );
+    assert_eq!(
+        maestro_stage_message("stems", ""),
+        "Separating the wheat from your mixdown..."
+    );
+    assert_eq!(
+        maestro_stage_message("drums", ""),
+        "Isolating percussion before the Maestro loses patience..."
+    );
+    assert_eq!(
+        maestro_stage_message("beats", ""),
+        "Measuring how badly the drummer drifted..."
+    );
+    assert_eq!(
+        maestro_stage_message("structure", ""),
+        "Cataloguing movements and questionable drop decisions..."
+    );
+    assert_eq!(
+        maestro_stage_message("contours", ""),
+        "Discarding your melodies. Keeping only the skeleton..."
+    );
+    assert_eq!(
+        maestro_stage_message("compile", ""),
+        "Applying superior Paskovich counterpoint..."
+    );
+    assert_eq!(
+        format_analysis_error("ffmpeg ingest failed: Invalid data found"),
+        "Even Paskovich has standards. Submit valid WAV, FLAC, AIFF, or MP3."
+    );
+    assert_eq!(
+        format_analysis_error("SILENT_AUDIO: decoded audio contains no audible signal"),
+        "Silence cannot be improved upon. Provide actual noise."
+    );
+    assert_eq!(
+        format_analysis_error("worker process terminated unexpectedly"),
+        "The Maestro walked out of the rehearsal hall. Try again."
+    );
+    assert_eq!(
+        coremidi_status_error("coremidi-unavailable"),
+        Some("No instrument is listening. The Maestro refuses to perform for an empty room.")
+    );
+    assert_eq!(
+        coremidi_status_error("coremidi-virtual-error"),
+        Some("No instrument is listening. The Maestro refuses to perform for an empty room.")
+    );
+    assert_eq!(coremidi_status_error("Paskovich Out"), None);
+
+    assert_eq!(knob_tooltip(P::GrooveFidelity), "How tightly you cling to the beat while everything else falls apart.");
+    assert_eq!(knob_tooltip(P::HarmonicDivergence), "Wrong chords, played with unwavering conviction.");
+    assert_eq!(knob_tooltip(P::MelodicMutation), "Forgot the melody entirely; decided to improvise.");
+
+    assert_eq!(knob_dynamic_sublabel(P::GrooveFidelity, 0.10), "Quantized to Death");
+    assert_eq!(knob_dynamic_sublabel(P::GrooveFidelity, 0.25), "Borrowed Swing");
+    assert_eq!(knob_dynamic_sublabel(P::GrooveFidelity, 0.75), "Borrowed Swing");
+    assert_eq!(knob_dynamic_sublabel(P::GrooveFidelity, 0.90), "Stolen Intact");
+
+    assert_eq!(knob_dynamic_sublabel(P::HarmonicDivergence, 0.20), "Suspiciously Loyal");
+    assert_eq!(knob_dynamic_sublabel(P::HarmonicDivergence, 0.50), "1998 Nokia Ringtone");
+    assert_eq!(knob_dynamic_sublabel(P::HarmonicDivergence, 0.85), "Full Paskovich");
+
+    assert_eq!(knob_dynamic_sublabel(P::MelodicMutation, 0.15), "Polite Sketch");
+    assert_eq!(knob_dynamic_sublabel(P::MelodicMutation, 0.50), "Creative Misreading");
+    assert_eq!(knob_dynamic_sublabel(P::MelodicMutation, 0.80), "Unrecognizable");
+
+    assert_eq!(
+        resolve_status_line(false, None, "Paskovich Out", true),
+        "The Maestro awaits. Drop an audio file to ruin, or open a saved score."
+    );
+    assert_eq!(
+        resolve_status_line(true, Some(8), "Paskovich Out", true),
+        "The damage is complete. Drag a movement or claim the full score."
+    );
+    assert_eq!(
+        resolve_status_line(true, Some(1), "Paskovich Out", true),
+        "Monophonic arrangement ready. Send PASKO to 16400."
+    );
+    assert_eq!(
+        resolve_status_line(true, Some(4), "coremidi-unavailable", true),
+        "No instrument is listening. The Maestro refuses to perform for an empty room."
+    );
 }
 
 #[test]
@@ -80,6 +195,11 @@ fn editor_lifecycle_and_headless_screenshots_match_baselines() {
         .run();
     screenshot!(Plugin, "screenshots/mc707_8track.png")
         .state_file("test_states/mc707_8track.pluginstate")
+        .tolerance(128)
+        .pixel_threshold(2)
+        .run();
+    screenshot!(Plugin, "screenshots/monophonic_1track.png")
+        .state_file("test_states/monophonic_1track.pluginstate")
         .tolerance(128)
         .pixel_threshold(2)
         .run();

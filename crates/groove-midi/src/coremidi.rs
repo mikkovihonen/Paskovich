@@ -22,7 +22,7 @@ pub const TICKS_PER_MIDI_CLOCK: u64 = 40;
 /// Preallocated capacity of the lock-free audio -> `CoreMIDI` ring buffer.
 pub const COREMIDI_QUEUE_CAPACITY: usize = 8192;
 /// Virtual `CoreMIDI` port name advertised to macOS / Audio MIDI Setup / hardware.
-pub const DEFAULT_VIRTUAL_PORT_NAME: &str = "GrooveBlueprint Out";
+pub const DEFAULT_VIRTUAL_PORT_NAME: &str = "Paskovich Out";
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
@@ -394,7 +394,7 @@ impl std::fmt::Debug for CoreMidiEngine {
 }
 
 impl CoreMidiEngine {
-    /// Start the dedicated OS dispatcher thread with virtual source `"GrooveBlueprint Out"`.
+    /// Start the dedicated OS dispatcher thread with virtual source `"Paskovich Out"`.
     #[must_use]
     pub fn start(virtual_port_name: &str) -> Self {
         Self::start_with_backend(virtual_port_name.to_string(), true)
@@ -437,7 +437,7 @@ impl CoreMidiEngine {
     /// Enumerate currently connected `CoreMIDI` destination ports (never call on audio thread).
     #[must_use]
     pub fn list_output_ports() -> Vec<CoreMidiPortInfo> {
-        let Ok(midi_out) = MidiOutput::new("GrooveBlueprint-Enum") else {
+        let Ok(midi_out) = MidiOutput::new("Paskovich-Enum") else {
             return Vec::new();
         };
         midi_out
@@ -555,7 +555,7 @@ fn open_connection(
     target: &CoreMidiPortTarget,
     virtual_name: &str,
 ) -> (Option<MidiOutputConnection>, String) {
-    let Ok(midi_out) = MidiOutput::new("GrooveBlueprint") else {
+    let Ok(midi_out) = MidiOutput::new("Paskovich") else {
         return (None, "coremidi-unavailable".to_string());
     };
 
@@ -570,7 +570,7 @@ fn open_connection(
             let resolved_name = midi_out
                 .port_name(&matched)
                 .unwrap_or_else(|_| needle.clone());
-            if let Ok(conn) = midi_out.connect(&matched, "GrooveBlueprint-Out") {
+            if let Ok(conn) = midi_out.connect(&matched, "Paskovich-Out") {
                 return (Some(conn), resolved_name);
             }
             return open_connection(&CoreMidiPortTarget::VirtualDefault, virtual_name);
