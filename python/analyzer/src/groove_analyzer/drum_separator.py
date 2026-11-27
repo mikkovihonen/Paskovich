@@ -49,7 +49,6 @@ class DrumSeparatorConfig:
     mask_estimator_depth: int = 1
     chunk_samples: int = 88200
     chunk_overlap_samples: int = 44100
-    conserve_energy: bool = True
     stems: tuple[str, ...] = DRUM_STEMS_6
 
     def to_json(self) -> str:
@@ -63,26 +62,6 @@ class DrumSeparatorConfig:
         data["stems"] = tuple(data.get("stems", DRUM_STEMS_6))
         valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         return cls(**valid)
-
-
-def conserve_mix_energy(est_wavs: Tensor, mix_wav: Tensor) -> Tensor:
-    """Enforce exact `sum_s est_wavs[:, s] == mix_wav` weighted by local active stem energy.
-
-    Weighting the residual across stems proportionally to short-window squared RMS
-    prevents inactive/silent stems (such as crash or toms between fills) from
-    absorbing residual transient bleed from kick or snare.
-    """
-    residual = mix_wav - est_wavs.sum(dim=1)  # (B, 2, N)
-    # 25 ms smoothed local power (~1105 samples -> pad 512 / avg_pool 1025)
-    b, s, ch, n = est_wavs.shape
-    sq = est_wavs.pow(2).reshape(b * s, ch, n)
-    if n >= 1025:
-        local_e = F.avg_pool1d(sq, kernel_size=1025, stride=1, padding=512)[..., :n]
-    else:
-        local_e = sq.mean(dim=-1, keepdim=True).expand_as(sq)
-    local_e = local_e.reshape(b, s, ch, n) + 1e-8
-    weights = local_e / local_e.sum(dim=1, keepdim=True)
-    return est_wavs + residual.unsqueeze(1) * weights
 
 
 class DrumRoformer6(nn.Module):
@@ -128,8 +107,6 @@ class DrumRoformer6(nn.Module):
             est = est[..., : stereo_mix.size(-1)]
             if est.size(-1) < stereo_mix.size(-1):
                 est = F.pad(est, (0, stereo_mix.size(-1) - est.size(-1)))
-        if self.config.conserve_energy and not self.training:
-            est = conserve_mix_energy(est, stereo_mix)
         return est
 
 
@@ -169,7 +146,7 @@ class DrumSeparator6:
 
     @torch.no_grad()
     def separate(self, waveform_stereo_44k: Tensor) -> Dict[str, Tensor]:
-        """Separate `(2, samples)` or `(samples,)` float32 audio into 6 conserved CPU stem tensors."""
+        """Separate `(2, samples)` or `(samples,)` float32 audio into 6 isolated CPU stem tensors."""
         x = waveform_stereo_44k.detach().to(dtype=torch.float32, device="cpu")
         if x.dim() == 1:
             x = x.unsqueeze(0).repeat(2, 1)
@@ -211,8 +188,6 @@ class DrumSeparator6:
                 w_sum[..., start:end] += win_t
 
             est = acc / w_sum.clamp_min(1e-7)
-            if self.config.conserve_energy:
-                est = conserve_mix_energy(est.unsqueeze(0), x.unsqueeze(0)).squeeze(0)
 
         return {stem: est[idx].detach().cpu() for idx, stem in enumerate(self.config.stems)}
 

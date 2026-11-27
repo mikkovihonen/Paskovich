@@ -122,12 +122,15 @@ fn weighted_median(items: &mut [(f64, f64)]) -> Option<f64> {
     items.last().map(|&(v, _)| v)
 }
 
-/// Compute song-level off-beat 8th swing ratio ($s_{\text{ref}} \in [0.50, 0.70]$) from rhythmic anchors.
+/// Compute song-level off-beat 8th swing ratio ($s_{\text{ref}} \in [0.50, 0.70]$) from rhythmic anchors,
+/// excluding beat windows that clearly contain triplet (`~0.33`) or straight-16th (`~0.25`/`~0.75`) subdivisions.
 #[must_use]
 pub fn infer_song_swing_ratio(blueprint: &SongBlueprint) -> f64 {
     let mut samples: Vec<(f64, f64)> = Vec::new();
     let mut secondary_samples: Vec<(f64, f64)> = Vec::new();
     let mut stem_prior_ratios: Vec<(f64, f64)> = Vec::new();
+    let mut triplet_head_weight = 0.0_f64;
+    let mut swung_candidate_weight = 0.0_f64;
 
     for stem in &blueprint.stems {
         let base_w = role_swing_weight(stem.role);
@@ -138,21 +141,57 @@ pub fn infer_song_swing_ratio(blueprint: &SongBlueprint) -> f64 {
         if base_w > 0.0 && (0.45..=0.72).contains(&stem.swing_ratio) {
             stem_prior_ratios.push((stem.swing_ratio, base_w));
         }
+
+        let mut beat_fracs: BTreeMap<(u32, i32), Vec<(f64, f64)>> = BTreeMap::new();
         for ev in &stem.events {
             let cont = continuous_beat_in_bar(ev);
             if cont < 0.0 {
                 continue;
             }
+            #[allow(clippy::cast_possible_truncation)]
+            let beat_idx = cont.floor() as i32;
             let frac = cont - cont.floor();
-            if (0.38..=0.72).contains(&frac) {
-                let weight_conf = ev.confidence.clamp(0.2, 1.0);
-                if base_w > 0.0 {
-                    samples.push((frac, base_w * weight_conf));
-                } else {
-                    secondary_samples.push((frac, tonal_w * weight_conf));
+            let weight_conf = ev.confidence.clamp(0.2, 1.0);
+            beat_fracs
+                .entry((ev.bar, beat_idx))
+                .or_default()
+                .push((frac, weight_conf));
+        }
+
+        for fracs in beat_fracs.values() {
+            let has_triplet_first = fracs.iter().any(|&(f, _)| (0.29..=0.38).contains(&f));
+            let has_straight_16 = fracs
+                .iter()
+                .any(|&(f, _)| (0.20..=0.29).contains(&f) || (0.71..=0.80).contains(&f));
+            if has_triplet_first {
+                for &(f, conf) in fracs {
+                    if (0.29..=0.38).contains(&f) {
+                        triplet_head_weight += conf * (if base_w > 0.0 { base_w } else { tonal_w });
+                    }
+                }
+            }
+            if has_triplet_first || has_straight_16 {
+                continue;
+            }
+            for &(frac, weight_conf) in fracs {
+                if (0.38..=0.72).contains(&frac) {
+                    if (0.54..=0.70).contains(&frac) {
+                        swung_candidate_weight +=
+                            weight_conf * (if base_w > 0.0 { base_w } else { tonal_w });
+                    }
+                    if base_w > 0.0 {
+                        samples.push((frac, base_w * weight_conf));
+                    } else {
+                        secondary_samples.push((frac, tonal_w * weight_conf));
+                    }
                 }
             }
         }
+    }
+
+    if triplet_head_weight > 0.0 && triplet_head_weight >= 0.45 * swung_candidate_weight.max(1e-6) {
+        // Song uses authentic triplets over straight feel — never promote triplets into extreme 8th swing
+        return 0.50;
     }
 
     if samples.len() >= 4
@@ -190,8 +229,13 @@ pub fn infer_song_swing_ratio(blueprint: &SongBlueprint) -> f64 {
 }
 
 /// Measure systematic signed onset latency bias (in beats) on strong quarter-beat hits of a stem.
+///
+/// For `StemRole::VocalMelody`, uses an asymmetric lookahead window `[-0.08, +0.20]` beats and widens
+/// upward compensation up to `+0.16` beats when `>= 75%` of vocal anchors show tight unidirectional lag.
 #[must_use]
 pub fn estimate_stem_downbeat_bias_beats(stem: &Stem) -> f64 {
+    let is_vocal = stem.role == StemRole::VocalMelody;
+    let hi_bound = if is_vocal { 0.20 } else { 0.09 };
     let mut offsets: Vec<(f64, f64)> = Vec::new();
     for ev in &stem.events {
         if ev.confidence < 0.50 {
@@ -200,7 +244,7 @@ pub fn estimate_stem_downbeat_bias_beats(stem: &Stem) -> f64 {
         let cont = continuous_beat_in_bar(ev);
         let nearest_beat = cont.round();
         let diff = cont - nearest_beat;
-        if diff.abs() <= 0.09 {
+        if (-0.09..=hi_bound).contains(&diff) {
             let w = ev.confidence * (0.4 + 0.6 * ev.accent_weight);
             offsets.push((diff, w));
         }
@@ -208,7 +252,17 @@ pub fn estimate_stem_downbeat_bias_beats(stem: &Stem) -> f64 {
     if offsets.len() < 4 {
         return 0.0;
     }
-    weighted_median(&mut offsets).unwrap_or(0.0).clamp(-0.08, 0.08)
+    let med = weighted_median(&mut offsets).unwrap_or(0.0);
+    if is_vocal && offsets.len() >= 4 {
+        offsets.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let q25 = offsets[offsets.len() / 4].0;
+        let q75 = offsets[(offsets.len() * 3) / 4].0;
+        let iqr = q75 - q25;
+        if med > 0.025 && q25 > 0.020 && iqr <= 0.10 {
+            return med.clamp(-0.08, 0.16);
+        }
+    }
+    med.clamp(-0.08, 0.08)
 }
 
 fn grid_points_for_subgrid(sub: SubGrid, swing_ratio: f64, is_straight_override: bool) -> Vec<f64> {
@@ -619,7 +673,8 @@ impl EnsembleGridContext {
             let b = estimate_stem_downbeat_bias_beats(stem);
             let rel = b - self.drum_bias_beats;
             if rel.abs() >= 0.025 {
-                b.clamp(-0.07, 0.07)
+                let hi_cap = if stem.role == StemRole::VocalMelody { 0.16 } else { 0.07 };
+                b.clamp(-0.08, hi_cap)
             } else {
                 self.drum_bias_beats
             }

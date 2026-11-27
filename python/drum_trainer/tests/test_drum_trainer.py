@@ -38,7 +38,7 @@ def _write_synthetic_hit(path: Path, freq_hz: float, dur_s: float = 0.25) -> Non
     sf.write(path, stereo, sr, subtype="PCM_16")
 
 
-def test_drum_roformer_energy_conservation_and_safetensors_roundtrip(tmp_path: Path) -> None:
+def test_drum_roformer_silent_stem_isolation_and_safetensors_roundtrip(tmp_path: Path) -> None:
     cfg = DrumSeparatorConfig(
         dim=32,
         depth=2,
@@ -64,9 +64,14 @@ def test_drum_roformer_energy_conservation_and_safetensors_roundtrip(tmp_path: P
         assert tensor.shape == (2, sr), f"unexpected shape for {stem}: {tensor.shape}"
         assert torch.isfinite(tensor).all()
 
-    recon = sum(out.values())
-    diff_rms = float((recon - wav).pow(2).mean().sqrt())
-    assert diff_rms < 1e-4, f"Stem sum reconstruction drifted: {diff_rms}"
+    out2 = DrumSeparator6(ckpt, device="cpu").separate(wav)
+    for stem in DRUM_STEMS_6:
+        assert torch.allclose(out[stem], out2[stem], atol=1e-6), f"non-deterministic reload on {stem}"
+
+    silent = torch.zeros((2, sr), dtype=torch.float32)
+    silent_out = sep.separate(silent)
+    for stem, tensor in silent_out.items():
+        assert float(tensor.abs().max()) == 0.0, f"silent stem {stem} leaked non-zero signal"
 
 
 def test_stemgmd_dataset_strict_kit_split_and_trainer_step(tmp_path: Path) -> None:
@@ -342,22 +347,43 @@ def test_neural_drum_postprocessing_chokes_subframe_and_ir_mapping(tmp_path: Pat
     # Clap at frame 120
     probs[r_idx["drum_clap"], 120] = 0.86
 
+    # Verify dynamic sustain_head durations extend held crashes past 0.35s while keeping dry hits short
+    probs[r_idx["drum_crash"], 100] = 0.89
+    sust[r_idx["drum_crash"], 100:245] = 0.85
+
     hits = pick_drum_hits_from_probs(probs, vels, sust, cfg)
     kicks = hits["drum_kick"]
     assert len(kicks) == 2 and kicks[0].time_sec == 0.0
     assert 40.0 * hop_s < kicks[1].time_sec < 40.5 * hop_s
     assert kicks[0].velocity == 102  # round(0.80 * 127)
+    assert kicks[0].duration_sec <= 0.085
     assert len(hits["drum_open_hh"]) == 1
     assert hits["drum_open_hh"][0].duration_sec < (80 - 20) * hop_s
     assert len(hits["drum_closed_hh"]) == 1 and hits["drum_closed_hh"][0].time_sec > hits["drum_open_hh"][0].time_sec
     assert len(hits["drum_clap"]) == 1
+    assert hits["drum_crash"][0].duration_sec > 0.38
 
-    # Verify extract_drum_stems_neural maps clap + kick + choked open_hh cleanly into IR
+    # Verify extract_drum_stems_neural maps active roles & suppresses borderline hits on silent sub-stems
     mix_wav = tmp_path / "drums.wav"
     sig = 0.25 * np.sin(2.0 * np.pi * 60.0 * np.arange(44100 * 2) / 44100.0).astype(np.float32)
     sf.write(mix_wav, np.stack([sig, sig], axis=1), 44100, subtype="FLOAT")
+    silent_sub = tmp_path / "ride_silent.wav"
+    sf.write(silent_sub, np.zeros((44100 * 2, 2), dtype=np.float32), 44100, subtype="FLOAT")
     beats = np.arange(0.0, 2.5, 0.5)
     grid = BeatGrid(beats=beats, downbeats=beats[::4], bar_starts=beats[::4], time_sig=(4, 4), median_bpm=120.0, tempo_stability=1.0, total_bars=1, beat_times_sec=beats)
-    raw_stems, _ = extract_drum_stems_neural(hits, mix_wav, {}, grid, [("s_1", 0.0, 2.0)])
+    from groove_analyzer.drum_transcriber import PredictedDrumHit
+    hits_with_ghost = dict(hits)
+    hits_with_ghost["drum_ride"] = [
+        PredictedDrumHit(role="drum_ride", time_sec=0.10, velocity=70, duration_sec=0.25, confidence=0.48, sustain_prob=0.5)
+    ]
+    raw_stems, _ = extract_drum_stems_neural(
+        hits_with_ghost, mix_wav, {"ride": silent_sub}, grid, [("s_1", 0.0, 2.0)]
+    )
     roles = {s["role"] for s in raw_stems}
-    assert roles == {StemRole.DRUM_KICK, StemRole.DRUM_OPEN_HH, StemRole.DRUM_CLOSED_HH, StemRole.DRUM_CLAP}
+    assert roles == {
+        StemRole.DRUM_KICK,
+        StemRole.DRUM_OPEN_HH,
+        StemRole.DRUM_CLOSED_HH,
+        StemRole.DRUM_CLAP,
+        StemRole.DRUM_CRASH,
+    }

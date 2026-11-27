@@ -305,7 +305,7 @@ def test_benchmark_gmd_drum_baseline_and_pitch_bend_audit(tmp_path: Path) -> Non
     assert len(notes_0c) >= 4
     assert all(pb == 0 for pb in extracted_pbs), f"expected exact A4=440Hz bends==0, got {extracted_pbs}"
 
-    # 1b. SwiftF0 monophonic cross-check on bass (G1 sub-range fallback + A1..D3 exact/+30c/-28c) & vocals
+    # 1b. torchfcpe + Goertzel monophonic cross-check on bass (G1 sub-range + A1..D3 exact/+30c/-28c) & vocals
     sr = SR
     mon_t = np.arange(int(2.5 * sr), dtype=np.float64) / sr
     bass_sig = np.zeros_like(mon_t)
@@ -335,7 +335,7 @@ def test_benchmark_gmd_drum_baseline_and_pitch_bend_audit(tmp_path: Path) -> Non
     b_evs = sorted(tonal_stems[0]["events"], key=lambda e: (e.bar, e.beat_pos))
     assert len(b_evs) >= 5
     pbs = [e.pitch_bend_cents for e in b_evs]
-    print(f"[bench] swift_f0 bass pitch_bends={pbs}")
+    print(f"[bench] torchfcpe+goertzel bass pitch_bends={pbs}")
     assert pbs[0] == 0 and pbs[1] == 0 and pbs[2] == 0
     assert 18 <= pbs[3] <= 40 and -40 <= pbs[4] <= -16
 

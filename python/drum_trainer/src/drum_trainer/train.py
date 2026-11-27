@@ -224,13 +224,11 @@ def train_model(
         dim_head=dim_head,
         chunk_samples=max(44100, int(round(segment_sec * 44100))),
         chunk_overlap_samples=max(22050, int(round(segment_sec * 44100)) // 2),
-        conserve_energy=False,
     )
     if init_ckpt is not None and init_ckpt.is_file():
         cfg_file = init_ckpt.with_suffix(".json")
         if cfg_file.is_file():
             cfg = DrumSeparatorConfig.from_json(cfg_file.read_text(encoding="utf-8"))
-        cfg = DrumSeparatorConfig(**{**cfg.__dict__, "conserve_energy": False})
         model = DrumRoformer6(cfg).to(device)
         model.load_state_dict(load_file(str(init_ckpt), device="cpu"))
         print(f"[trainer] Warm-started weights from {init_ckpt}", flush=True)

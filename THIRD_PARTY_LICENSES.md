@@ -16,7 +16,8 @@ Under MPL-2.0 Section 3.3 ("Distribution of a Larger Work"), Paskovich bundles o
 - **Beat This! (`final0.ckpt`):** `MIT License` — Copyright (c) 2024 Institute of Computational Perception, JKU Linz, Austria.
 - **All-In-One / allin1-mlx (`harmonix-fold0..7`):** `MIT License` — Copyright (c) 2023 Taejun Kim (`mir-aidj/all-in-one` & `allin1-mlx`).
 - **Basic Pitch (`nmp.onnx`):** `Apache License 2.0` — Copyright 2022 Spotify AB.
-- **SwiftF0 (`swift-f0`):** `MIT License` — fast monophonic neural pitch refinement (`bass` & `vocal_melody`).
+- **torchfcpe (`fcpe_c_v001.pt`):** `MIT License` — monophonic neural pitch contour estimation (`bass` & `vocal_melody`).
+- **MelBandRoformer Vocals (`melbandroformer_vocals_kj.safetensors`):** `MIT License` — Copyright (c) KimberleyJSN / `ai-toolkit/melbandroformer`.
 - **BS-RoFormer Architecture (`lucidrains/BS-RoFormer`):** `MIT License` — Copyright (c) Phil Wang (`lucidrains`).
 
 ---
@@ -126,12 +127,12 @@ Exact source version, SHA-256 checksum, and build configuration flags are pinned
 | `soundfile` | `0.14.0` | `BSD 3-Clause License` |
 | `soxr` | `1.1.0` | `LGPL-2.1-or-later` |
 | `sphn` | `0.2.1` | `UNKNOWN` |
-| `swift-f0` | `0.3.0` | `MIT` |
 | `sympy` | `1.14.0` | `BSD` |
 | `threadpoolctl` | `3.8.0` | `BSD-3-Clause` |
 | `torch` | `2.15.0` | `Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BS...` |
 | `torch-einops-utils` | `0.2.10` | `MIT License  Copyright (c) 2026 Phil Wang  Permission is hereby grant...` |
 | `torchaudio` | `2.11.1` | `License :: OSI Approved :: BSD License` |
+| `torchfcpe` | `0.0.4` | `MIT` |
 | `tqdm` | `4.70.1` | `MPL-2.0 AND MIT` |
 | `truststore` | `0.10.5` | `MIT` |
 | `typing-inspection` | `0.4.5` | `MIT` |

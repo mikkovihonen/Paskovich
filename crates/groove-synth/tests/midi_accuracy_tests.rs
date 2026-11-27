@@ -973,3 +973,147 @@ fn conservatory_mode_eliminates_jazz_drift_cross_track_clashes_and_glitches() {
         lead.pitch_bends
     );
 }
+
+#[test]
+fn compound_6_8_quarter_bpm_matches_wall_clock_and_preserves_negative_bar2_anticipation() {
+    let mut bp = build_jazz_drift_test_blueprint(DisciplineMode::TotalPaskovich);
+    bp.source_meta.median_bpm = 135.0;
+    bp.generation_recipe.target_bpm = 135.0;
+    bp.generation_recipe.tempo_mode = TempoMode::SourceTempoMap;
+    bp.generation_recipe.groove_fidelity = 1.0;
+    bp.tempo_map = vec![TempoPoint {
+        bar: 1,
+        beat: 1.0,
+        time_sec: 0.0,
+        bpm: 135.0,
+        time_sig: [6, 8],
+    }];
+    bp.sections[0].start_bar = 1;
+    bp.sections[0].end_bar = 3;
+    bp.harmonic_grid = vec![
+        ChordEvent {
+            bar: 1,
+            beat: 1.0,
+            duration_beats: 6.0,
+            degree: 1,
+            accidental: 0,
+            quality: ChordQuality::Maj,
+            bass_degree: None,
+            bass_accidental: 0,
+            confidence: 0.95,
+            tension: 0.15,
+        },
+        ChordEvent {
+            bar: 2,
+            beat: 1.0,
+            duration_beats: 6.0,
+            degree: 4,
+            accidental: 0,
+            quality: ChordQuality::Maj,
+            bass_degree: None,
+            bass_accidental: 0,
+            confidence: 0.95,
+            tension: 0.25,
+        },
+    ];
+    let mut ev1 = make_test_ev(1, 1.0, 1.0, 100, 0.95, None, Some(0.25), None);
+    ev1.pitch_register_norm = Some(0.25);
+    let mut ant_ev = make_test_ev(2, 1.0, 0.5, 100, 0.95, None, Some(0.25), None);
+    ant_ev.tick_in_bar = 0; // clamped in JSON, must still anticipate via negative microtiming_ratio
+    ant_ev.microtiming_ratio = -0.08;
+    bp.stems.retain(|s| s.id == "bass_1");
+    bp.stems[0].events = vec![ev1, ant_ev];
+    bp.sections[0].per_stem_energy.clear();
+    bp.sections[0].per_stem_energy.insert("bass_1".into(), 0.85);
+    bp.generation_recipe.target_track_count = 1;
+
+    let arr = compile_arrangement(&bp, &[]).expect("compile 6/8");
+    // In 6/8 at 135 quarter-note BPM (90 dotted-quarter BPM), 1 bar = 2880 ticks = 1.333333 s
+    assert!(
+        (arr.source_tick_at_sec(4.0 / 3.0) - 2880.0).abs() < 2.0,
+        "expected bar 2 at 1.3333s -> 2880 ticks, got {}",
+        arr.source_tick_at_sec(4.0 / 3.0)
+    );
+    let bass = arr.tracks.iter().find(|t| t.role_label == "Bass").expect("bass track");
+    assert_eq!(bass.notes.len(), 2);
+    assert_eq!(bass.notes[0].start_tick, 0);
+    // 2880 - 0.08 * 480 = 2842 ticks (strictly before bar 2 downbeat!)
+    assert!(
+        bass.notes[1].start_tick < 2880 && bass.notes[1].start_tick >= 2838,
+        "expected preserved negative bar-2 anticipation before 2880 ticks, got {}",
+        bass.notes[1].start_tick
+    );
+}
+
+#[test]
+fn triplet_fills_in_drums_do_not_corrupt_straight_swing_ratio() {
+    let mut bp = build_jazz_drift_test_blueprint(DisciplineMode::Conservatory);
+    bp.stems[0].events = vec![
+        make_test_ev(1, 1.0, 0.5, 110, 0.95, None, Some(0.0), None),
+        make_test_ev(1, 1.3333, 0.33, 92, 0.92, None, Some(0.0), None),
+        make_test_ev(1, 1.6667, 0.33, 95, 0.92, None, Some(0.0), None),
+        make_test_ev(1, 2.0, 0.5, 110, 0.95, None, Some(0.0), None),
+        make_test_ev(1, 2.3333, 0.33, 92, 0.92, None, Some(0.0), None),
+        make_test_ev(1, 2.6667, 0.33, 95, 0.92, None, Some(0.0), None),
+    ];
+    bp.stems[0].role = StemRole::DrumClosedHh;
+    bp.stems[0].domain = StemDomain::Percussive;
+    bp.stems[0].swing_ratio = 0.667;
+    let ratio = groove_synth::grid_snap::infer_song_swing_ratio(&bp);
+    assert!(
+        (ratio - 0.50).abs() < 1e-6,
+        "triplet fills must not masquerade as heavy eighth swing, got {ratio}"
+    );
+}
+
+#[test]
+fn conservatory_vocal_asymmetric_latency_bias_pulls_late_vocals_back_onto_beat() {
+    let mut bp = build_jazz_drift_test_blueprint(DisciplineMode::Conservatory);
+    bp.source_meta.median_bpm = 120.0;
+    bp.generation_recipe.target_bpm = 120.0;
+    bp.tempo_map = vec![TempoPoint {
+        bar: 1,
+        beat: 1.0,
+        time_sec: 0.0,
+        bpm: 120.0,
+        time_sig: [4, 4],
+    }];
+    // Simulate uniformly +75ms (+0.15 beats at 120 BPM) delayed lead vocal downbeat entries
+    let late_vocals: Vec<RhythmicEvent> = (1_u32..=4)
+        .map(|b| {
+            let mut ev = make_test_ev(1, f64::from(b) + 0.15, 0.75, 96, 0.90, None, Some(0.45), None);
+            ev.microtiming_ratio = 0.0;
+            ev.tick_in_bar = (b - 1) * 960 + 144;
+            ev
+        })
+        .collect();
+    bp.stems.retain(|s| s.id == "lead_1");
+    bp.stems[0].role = StemRole::VocalMelody;
+    bp.stems[0].events = late_vocals;
+    bp.sections[0].per_stem_energy.clear();
+    bp.sections[0].per_stem_energy.insert("lead_1".into(), 0.90);
+    bp.generation_recipe.target_track_count = 1;
+
+    let bias = groove_synth::grid_snap::estimate_stem_downbeat_bias_beats(&bp.stems[0]);
+    assert!(
+        (bias - 0.15).abs() <= 0.02,
+        "expected asymmetric vocal bias ~+0.15 beats, got {bias}"
+    );
+
+    let arr = compile_arrangement(&bp, &[]).expect("compile late vocals");
+    let voc_tr = arr
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Vocal_Melody" || t.role_label == "Lead_Melody")
+        .expect("vocal track");
+    assert_eq!(voc_tr.notes.len(), 4);
+    for (idx, n) in voc_tr.notes.iter().enumerate() {
+        let expected_beat_tick = (idx as u64) * 960;
+        let diff = n.start_tick.abs_diff(expected_beat_tick);
+        assert!(
+            diff <= 25,
+            "conservatory vocal note {idx} must pull onto beat tick {expected_beat_tick}, got {}",
+            n.start_tick
+        );
+    }
+}

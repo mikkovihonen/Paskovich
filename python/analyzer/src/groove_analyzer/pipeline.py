@@ -25,6 +25,7 @@ import torch
 
 from groove_analyzer.drum_separator import DrumSeparator6
 from groove_analyzer.drum_transcriber import DrumTranscriber, PredictedDrumHit
+from groove_analyzer.vocal_separator import separate_vocals_and_instrumental
 from groove_analyzer.features import (
     build_beat_grid,
     extract_drum_stems,
@@ -248,9 +249,9 @@ def _project_guitar_piano_residual(
         )
 
     s_ft = _stft_2ch(other_ft)
-    p_o = _stft_2ch(other_6s).abs().pow(2)
-    p_g = _stft_2ch(guitar_6s).abs().pow(2)
-    p_p = _stft_2ch(piano_6s).abs().pow(2)
+    p_o = _stft_2ch(other_6s).abs().pow(3)
+    p_g = _stft_2ch(guitar_6s).abs().pow(3)
+    p_p = _stft_2ch(piano_6s).abs().pow(3)
     denom = (p_g + p_p + p_o).clamp_min(1e-8)
 
     def _istft_2ch(spec: torch.Tensor) -> torch.Tensor:
@@ -270,23 +271,32 @@ def _project_guitar_piano_residual(
     return guitar_out, piano_out, other_out
 
 
-def _separate_6_stems_hybrid_ft(
+def _separate_6_stems_vocal_first(
     norm_wav_path: Path,
     stems_6_dir: Path,
     stems_4_dir: Path,
+    instrumental_wav_path: Path,
+    manifest: dict[str, dict[str, str]],
 ) -> dict[str, Path]:
-    """Run default MIT `htdemucs_ft` 4-stem separation + bounded `htdemucs_6s` guitar/piano projection."""
+    """Two-stage MIT pipeline: MelBandRoformer vocals -> instrumental htdemucs_ft + Wiener guitar/piano projection."""
     stems_6_dir.mkdir(parents=True, exist_ok=True)
     stems_4_dir.mkdir(parents=True, exist_ok=True)
 
-    names_ft, src_ft = _run_demucs_model(norm_wav_path, "htdemucs_ft")
+    vocals_ckpt = Path(manifest["vocals_roformer"]["ckpt"])
+    vocals_wav_p = stems_6_dir / "vocals.wav"
+    separate_vocals_and_instrumental(
+        norm_wav_path, vocals_wav_p, instrumental_wav_path, vocals_ckpt
+    )
+
+    names_ft, src_ft = _run_demucs_model(instrumental_wav_path, "htdemucs_ft")
     ft_map = {name: src_ft[idx] for idx, name in enumerate(names_ft) if idx < src_ft.shape[0]}
-    for req in ("drums", "bass", "vocals", "other"):
+    for req in ("drums", "bass", "other"):
         if req not in ft_map:
             raise RuntimeError(f"htdemucs_ft separation did not produce required '{req}' stem")
         sf.write(stems_4_dir / f"{req}.wav", ft_map[req].numpy().T, 44100, subtype="FLOAT")
+    shutil.copy2(vocals_wav_p, stems_4_dir / "vocals.wav")
 
-    names_6s, src_6s = _run_demucs_model(norm_wav_path, "htdemucs_6s")
+    names_6s, src_6s = _run_demucs_model(instrumental_wav_path, "htdemucs_6s")
     s6_map = {name: src_6s[idx] for idx, name in enumerate(names_6s) if idx < src_6s.shape[0]}
     guitar_t, piano_t, other_t = _project_guitar_piano_residual(
         ft_map["other"],
@@ -295,16 +305,14 @@ def _separate_6_stems_hybrid_ft(
         s6_map.get("piano", torch.zeros_like(ft_map["other"])),
     )
 
-    final_stems = {
-        "drums": ft_map["drums"],
-        "bass": ft_map["bass"],
-        "vocals": ft_map["vocals"],
-        "guitar": guitar_t,
-        "piano": piano_t,
-        "other": other_t,
-    }
-    stem_paths: dict[str, Path] = {}
-    for name, tensor in final_stems.items():
+    stem_paths: dict[str, Path] = {"vocals": vocals_wav_p}
+    for name, tensor in (
+        ("drums", ft_map["drums"]),
+        ("bass", ft_map["bass"]),
+        ("guitar", guitar_t),
+        ("piano", piano_t),
+        ("other", other_t),
+    ):
         dest = stems_6_dir / f"{name}.wav"
         sf.write(dest, tensor.numpy().T, 44100, subtype="FLOAT")
         stem_paths[name] = dest
@@ -398,37 +406,227 @@ def _transcribe_drums_neural(
         _mps_cleanup()
 
 
+def _predict_beat_this_overlap_add(
+    tracker: object,
+    signal: np.ndarray,
+    sr: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run border-padded 50% Hann overlap-add Beat This! inference across full song length."""
+    import torch.nn.functional as F
+
+    spect = tracker.signal2spect(signal, sr)  # (nf, n_mels)
+    nf = int(spect.shape[0])
+    if nf <= 1:
+        z = np.zeros(max(1, nf), dtype=np.float64)
+        return z, z.copy()
+
+    chunk_size = 1500
+    border = 6
+    eff_inner = chunk_size - 2 * border
+    pad_mode = "reflect" if nf > border else "replicate"
+    sp_pad = F.pad(
+        spect.transpose(0, 1).unsqueeze(0),
+        (border, border),
+        mode=pad_mode,
+    )[0].transpose(0, 1)
+
+    acc_b = np.zeros(nf, dtype=np.float64)
+    acc_db = np.zeros(nf, dtype=np.float64)
+    acc_w = np.zeros(nf, dtype=np.float64)
+    win_full = np.hanning(eff_inner + 2)[1:-1]
+
+    step = eff_inner // 2
+    starts = list(range(0, max(1, nf - eff_inner + 1), step))
+    if starts[-1] + eff_inner < nf and nf > eff_inner:
+        starts.append(nf - eff_inner)
+
+    for s in starts:
+        c_end = s + chunk_size
+        if c_end > sp_pad.shape[0]:
+            ch = F.pad(sp_pad[s:], (0, 0, 0, c_end - sp_pad.shape[0]))
+        else:
+            ch = sp_pad[s:c_end]
+        with torch.inference_mode():
+            pred = tracker.model(ch.unsqueeze(0).to(tracker.device))
+        take = min(eff_inner, nf - s)
+        if take <= 0:
+            continue
+        bl = pred["beat"][0, border : border + take].detach().cpu().numpy().astype(np.float64)
+        dbl = pred["downbeat"][0, border : border + take].detach().cpu().numpy().astype(np.float64)
+        # Single-chunk files use flat weights inside the reflected borders so ends are unweighted-biased cleanly
+        w = np.ones(take, dtype=np.float64) if nf <= eff_inner else win_full[:take]
+        acc_b[s : s + take] += bl * w
+        acc_db[s : s + take] += dbl * w
+        acc_w[s : s + take] += w
+
+    inv_w = np.maximum(acc_w, 1e-8)
+    return acc_b / inv_w, acc_db / inv_w
+
+
+def _extract_drum_transient_peaks(drums_wav_path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Compute 2.9ms-resolution percussive onset curve and local peaks from separated drums."""
+    import librosa
+
+    wav, sr = sf.read(drums_wav_path, dtype="float32")
+    mono = np.mean(wav, axis=1) if wav.ndim > 1 else wav
+    if sr != 44100:
+        mono = librosa.resample(mono, orig_sr=sr, target_sr=44100)
+        sr = 44100
+    hop = 128
+    oenv = librosa.onset.onset_strength(
+        y=mono.astype(np.float32),
+        sr=sr,
+        hop_length=hop,
+        fmin=40.0,
+        fmax=8000.0,
+    ).astype(np.float64)
+    if len(oenv) < 3 or float(np.max(oenv)) <= 1e-6:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    peaks_idx = librosa.onset.onset_detect(
+        onset_envelope=oenv,
+        sr=sr,
+        hop_length=hop,
+        backtrack=False,
+        units="frames",
+        delta=0.12 * float(np.percentile(oenv[oenv > 0], 85)) if np.any(oenv > 0) else 0.05,
+        wait=max(1, int(round(0.06 * sr / hop))),
+    )
+    peak_times: list[float] = []
+    peak_strengths: list[float] = []
+    for k in peaks_idx:
+        idx = int(k)
+        if 0 < idx < len(oenv) - 1:
+            y0, y1, y2 = float(oenv[idx - 1]), float(oenv[idx]), float(oenv[idx + 1])
+            denom = y0 - 2.0 * y1 + y2
+            delta = 0.5 * (y0 - y2) / denom if denom < -1e-9 else 0.0
+            delta = float(np.clip(delta, -0.5, 0.5))
+        else:
+            delta = 0.0
+        peak_times.append(((idx + delta) * hop) / float(sr))
+        peak_strengths.append(float(oenv[idx]))
+    return np.asarray(peak_times, dtype=np.float64), np.asarray(peak_strengths, dtype=np.float64)
+
+
+def _decode_beats_dbn(prob_b: np.ndarray, prob_db: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Decode `(T,)` beat and downbeat probabilities via MIT `DBNDownBeatTrackingProcessor`."""
+    from allin1_mlx.postprocessing.dbn_native import DBNDownBeatTrackingProcessor
+
+    nf = len(prob_b)
+    if nf < 10:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    # Check if downbeat periodicity strongly prefers compound duple [2] (e.g. 6/8 in 2 dotted quarters)
+    b_pks = np.where((prob_b[1:-1] >= prob_b[:-2]) & (prob_b[1:-1] >= prob_b[2:]) & (prob_b[1:-1] >= 0.35))[0] + 1
+    bpb_candidates: list[int] = [3, 4]
+    if len(b_pks) >= 6:
+        db_vals = prob_db[b_pks]
+        even_m = float(np.median(db_vals[::2])) if len(db_vals) >= 4 else 0.0
+        odd_m = float(np.median(db_vals[1::2])) if len(db_vals) >= 4 else 0.0
+        alt_even_odd = abs(even_m - odd_m)
+        if len(b_pks) >= 8:
+            mod4_0 = float(np.median(db_vals[0::4]))
+            mod4_2 = float(np.median(db_vals[2::4]))
+            # Only offer 2-beat DBN if beats alternate downbeat/upbeat cleanly with nearly equal mod4 peaks
+            if alt_even_odd > 0.25 and min(mod4_0, mod4_2) > 0.30 and abs(mod4_0 - mod4_2) < 0.15:
+                bpb_candidates = [2, 3, 4]
+
+    act = np.stack([np.maximum(0.0, prob_b - prob_db), prob_db], axis=1).astype(np.float32)
+    try:
+        dbn = DBNDownBeatTrackingProcessor(
+            beats_per_bar=bpb_candidates,
+            min_bpm=55.0,
+            max_bpm=215.0,
+            fps=50,
+            transition_lambda=100,
+        )
+        out = dbn(act)
+        if len(out) >= 2:
+            beats_raw = out[:, 0].astype(np.float64)
+            downbeats_raw = out[out[:, 1] == 1, 0].astype(np.float64)
+            return beats_raw, downbeats_raw
+    except Exception:
+        pass
+
+    # Fallback only for ultra-short clips where DBN returns < 2 beats
+    from beat_this.model.postprocessor import Postprocessor
+
+    pp = Postprocessor(type="minimal", fps=50)
+    b_t, db_t = pp(
+        torch.from_numpy(np.log(np.clip(prob_b, 1e-6, 1.0 - 1e-6) / (1.0 - np.clip(prob_b, 1e-6, 1.0 - 1e-6)))),
+        torch.from_numpy(np.log(np.clip(prob_db, 1e-6, 1.0 - 1e-6) / (1.0 - np.clip(prob_db, 1e-6, 1.0 - 1e-6)))),
+    )
+    return np.asarray(b_t, dtype=np.float64), np.asarray(db_t, dtype=np.float64)
+
+
 def _track_beats_beat_this(
     norm_wav_path: Path,
     manifest: dict[str, dict[str, str]],
+    *,
+    drums_wav_path: Path | None = None,
 ) -> tuple[list[float], list[float]]:
+    """Track beats & downbeats using overlap-add Beat This!, drum logit fusion, DBN, and sub-frame refinement."""
     from beat_this.inference import Audio2Frames
-    from beat_this.model.postprocessor import Postprocessor
     from beat_this.preprocessing import load_audio
 
     ckpt = manifest["beat_this"]["ckpt"]
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     tracker = None
+    drum_peak_times = np.empty(0, dtype=np.float64)
+    drum_peak_strengths = np.empty(0, dtype=np.float64)
     try:
         tracker = Audio2Frames(checkpoint_path=ckpt, device=device, float16=False)
         signal, sr = load_audio(str(norm_wav_path))
-        beat_logits, downbeat_logits = tracker(signal, sr)
-        pp = Postprocessor(type="minimal", fps=50)
-        beats_raw, downbeats_raw = pp(beat_logits, downbeat_logits)
+        mix_rms = float(np.sqrt(np.mean(np.square(signal)))) if signal.size > 0 else 0.0
+        beat_logits_np, db_logits_np = _predict_beat_this_overlap_add(tracker, signal, sr)
 
-        logits_np = beat_logits.detach().cpu().numpy().astype(np.float64)
+        if drums_wav_path is not None and drums_wav_path.is_file():
+            d_sig, d_sr = load_audio(str(drums_wav_path))
+            drum_rms = float(np.sqrt(np.mean(np.square(d_sig)))) if d_sig.size > 0 else 0.0
+            if drum_rms >= max(2.0e-3, 0.04 * mix_rms):
+                d_b_log, d_db_log = _predict_beat_this_overlap_add(tracker, d_sig, d_sr)
+                n_cmp = min(len(beat_logits_np), len(d_b_log))
+                beat_logits_np[:n_cmp] = 0.65 * beat_logits_np[:n_cmp] + 0.35 * d_b_log[:n_cmp]
+                db_logits_np[:n_cmp] = 0.65 * db_logits_np[:n_cmp] + 0.35 * d_db_log[:n_cmp]
+                drum_peak_times, drum_peak_strengths = _extract_drum_transient_peaks(drums_wav_path)
+
+        prob_b = 1.0 / (1.0 + np.exp(-np.clip(beat_logits_np, -30.0, 30.0)))
+        prob_db = 1.0 / (1.0 + np.exp(-np.clip(db_logits_np, -30.0, 30.0)))
+        beats_raw, downbeats_raw = _decode_beats_dbn(prob_b, prob_db)
+
         fps = 50.0
+        n_frames = len(prob_b)
+        min_drum_strength = (
+            float(np.percentile(drum_peak_strengths, 30)) if len(drum_peak_strengths) > 0 else 0.0
+        )
         beats_refined: list[float] = []
         for t in beats_raw:
-            k = int(round(float(t) * fps))
-            if 0 < k < len(logits_np) - 1:
-                a, b, c = logits_np[k - 1], logits_np[k], logits_np[k + 1]
+            k_raw = int(round(float(t) * fps))
+            if n_frames >= 3:
+                lo = max(1, k_raw - 1)
+                hi = min(n_frames - 2, k_raw + 1)
+                if lo <= hi:
+                    c_idx = lo + int(np.argmax(prob_b[lo : hi + 1]))
+                else:
+                    c_idx = max(1, min(n_frames - 2, k_raw))
+                a, b, c = float(prob_b[c_idx - 1]), float(prob_b[c_idx]), float(prob_b[c_idx + 1])
                 denom = a - 2.0 * b + c
-                delta = 0.5 * (a - c) / denom if abs(denom) > 1e-6 else 0.0
+                delta = 0.5 * (a - c) / denom if denom < -1e-9 else 0.0
                 delta = float(np.clip(delta, -0.5, 0.5))
-                beats_refined.append(max(0.0, (k + delta) / fps))
+                t_ref = max(0.0, (c_idx + delta) / fps)
             else:
-                beats_refined.append(max(0.0, float(t)))
+                t_ref = max(0.0, float(t))
+
+            # Optional transient alignment onto crisp separated drum hit within ±14 ms
+            if len(drum_peak_times) > 0:
+                idx_d = int(np.searchsorted(drum_peak_times, t_ref))
+                cand_idxs = [i for i in (idx_d - 1, idx_d) if 0 <= i < len(drum_peak_times)]
+                if cand_idxs:
+                    best_i = min(cand_idxs, key=lambda idx: abs(float(drum_peak_times[idx]) - t_ref))
+                    dt_d = float(drum_peak_times[best_i]) - t_ref
+                    if abs(dt_d) <= 0.014 and float(drum_peak_strengths[best_i]) >= min_drum_strength:
+                        t_ref = max(0.0, t_ref + 0.65 * dt_d)
+            beats_refined.append(t_ref)
 
         if beats_refined:
             beats_arr = np.asarray(beats_refined, dtype=np.float64)
@@ -436,7 +634,6 @@ def _track_beats_beat_this(
                 float(beats_arr[int(np.argmin(np.abs(beats_arr - float(d))))])
                 for d in downbeats_raw
             ]
-            # Deduplicate snapped downbeats while preserving chronological order
             dedup_downs: list[float] = []
             for d in sorted(downbeats_refined):
                 if not dedup_downs or (d - dedup_downs[-1]) > 0.15:
@@ -546,7 +743,13 @@ def run_analysis(
                 stem_6_paths = _separate_6_stems_bs_roformer(norm_wav, stems_6_dir, manifest)
                 allin1_stems_dir = stems_6_dir
             elif not fast_mode:
-                stem_6_paths = _separate_6_stems_hybrid_ft(norm_wav, stems_6_dir, stems_4_dir)
+                stem_6_paths = _separate_6_stems_vocal_first(
+                    norm_wav,
+                    stems_6_dir,
+                    stems_4_dir,
+                    job_root / "instrumental.wav",
+                    manifest,
+                )
                 allin1_stems_dir = stems_4_dir
             else:
                 stem_6_paths = _separate_6_stems_fast_demucs(norm_wav, stems_6_dir)
@@ -559,7 +762,11 @@ def run_analysis(
             neural_drum_hits = _transcribe_drums_neural(stem_6_paths["drums"], manifest)
 
             emit("beats", 0.60, "Measuring how badly the drummer drifted...")
-            beats_s, downbeats_s = _track_beats_beat_this(norm_wav, manifest)
+            beats_s, downbeats_s = _track_beats_beat_this(
+                norm_wav,
+                manifest,
+                drums_wav_path=stem_6_paths.get("drums"),
+            )
             grid, tempo_map = build_beat_grid(beats_s, downbeats_s, duration_sec)
 
             emit("structure", 0.74, "Cataloguing movements and questionable drop decisions...")
@@ -588,17 +795,18 @@ def run_analysis(
                     )
             snapped_sections = snap_sections_to_downbeats(raw_segments, grid, active_end_sec=active_end_sec)
 
-            # Map bar boundaries back to seconds for energy window calculations
+            # Map exact variable-length/pickup bar boundaries back to seconds for energy window calculations
             section_spans_sec: list[tuple[str, float, float]] = []
-            bpb = grid.time_sig[0]
-            beat_sec = 60.0 / max(grid.median_bpm, 20.0)
+            offs, _ = grid._bar_offsets()
+            beat_sec = grid.beat_duration_sec()
             for sec_id, _, s_bar, e_bar in snapped_sections:
+                s_idx = int(offs[s_bar - 1]) if (s_bar - 1) < len(offs) else int((s_bar - 1) * grid.time_sig[0])
                 t0 = (
-                    float(grid.beat_times_sec[(s_bar - 1) * bpb])
-                    if (s_bar - 1) * bpb < len(grid.beat_times_sec)
-                    else float((s_bar - 1) * bpb * beat_sec)
+                    float(grid.beat_times_sec[s_idx])
+                    if s_idx < len(grid.beat_times_sec)
+                    else float(s_idx * beat_sec)
                 )
-                e_idx = (e_bar - 1) * bpb
+                e_idx = int(offs[e_bar - 1]) if (e_bar - 1) < len(offs) else int((e_bar - 1) * grid.time_sig[0])
                 t1 = (
                     float(grid.beat_times_sec[e_idx])
                     if e_idx < len(grid.beat_times_sec)
@@ -623,7 +831,11 @@ def run_analysis(
 
             bp_model = BPModel(manifest["basic_pitch"]["onnx"])
             tonal_raw, tonal_energy = extract_tonal_stems(
-                tonal_paths, grid, section_spans_sec, bp_model
+                tonal_paths,
+                grid,
+                section_spans_sec,
+                bp_model,
+                fcpe_pt_path=Path(manifest["fcpe"]["pt"]),
             )
 
             detected_key, detected_scale, harmonic_grid = extract_harmonic_grid(tonal_paths, grid)

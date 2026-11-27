@@ -132,8 +132,10 @@ impl TimingMap {
         let sig = self.time_sig_at_bar(ev.bar);
         let tpb = ticks_per_beat(sig);
         let raw_beats = f64::from(ev.tick_in_bar) / f64::from(PPQN);
-        let expected_beats = (ev.beat_pos - 1.0 + ev.microtiming_ratio).max(0.0);
-        if (raw_beats - expected_beats).abs() <= 0.02 {
+        let signed_expected_beats = (ev.beat_pos - 1.0) + ev.microtiming_ratio;
+        // Negative beat anticipations (e.g. bar >= 2 at beat 1.0 with micro < 0) have clamped tick_in_bar = 0;
+        // resolve them through `event_start_tick` so negative microtiming subtracts from `bar_tick` cleanly.
+        if signed_expected_beats >= 0.0 && (raw_beats - signed_expected_beats).abs() <= 0.02 {
             #[allow(clippy::cast_precision_loss)]
             let bar_tick = self.bar_start_tick(ev.bar) as f64;
             let grid_in_bar = (ev.beat_pos - 1.0).max(0.0) * tpb;

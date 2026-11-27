@@ -510,7 +510,7 @@ def pick_drum_hits_from_probs(
         role_hits: list[PredictedDrumHit] = []
         eps = 1e-6
         log_probs = np.log(np.clip(probs, eps, 1.0 - eps))
-        for frame_i in kept:
+        for hit_idx, frame_i in enumerate(kept):
             delta = 0.0
             if 0 < frame_i < n_frames - 1:
                 y0 = float(log_probs[frame_i - 1])
@@ -532,7 +532,28 @@ def pick_drum_hits_from_probs(
             s_lo = min(n_frames - 1, frame_i + 8)
             s_hi = min(n_frames, max(s_lo + 1, frame_i + 30))  # 23..87 ms sustain decay window
             s_val = float(np.mean(sust[s_lo:s_hi]))
-            dur = 0.35 if role in ("drum_crash", "drum_open_hh", "drum_ride") else 0.12
+
+            is_ringing_role = role in ("drum_crash", "drum_open_hh", "drum_ride")
+            min_dur = 0.14 if is_ringing_role else 0.08
+            max_dur = 1.80 if is_ringing_role else 0.55
+            if hit_idx + 1 < len(kept):
+                gap_cap = max(0.05, (kept[hit_idx + 1] - frame_i) * hop_sec - 0.005)
+                max_dur = min(max_dur, gap_cap)
+                min_dur = min(min_dur, max_dur)
+            max_frames = min(n_frames, frame_i + max(1, int(round(max_dur / hop_sec))))
+            scan_start = min(n_frames, frame_i + 4)
+            last_active = scan_start
+            low_streak = 0
+            for sf_i in range(scan_start, max_frames):
+                if float(sust[sf_i]) >= 0.32:
+                    last_active = sf_i
+                    low_streak = 0
+                else:
+                    low_streak += 1
+                    if low_streak > 3:
+                        break
+            raw_dur = (last_active - frame_i + 1) * hop_sec if last_active > scan_start else min_dur
+            dur = round(float(np.clip(raw_dur, min_dur, max_dur)), 4)
 
             role_hits.append(
                 PredictedDrumHit(

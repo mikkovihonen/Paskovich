@@ -20,9 +20,9 @@ dependencies = [
     "safetensors>=0.4",
     "setuptools>=70,<81",
     "soundfile>=0.13",
-    "swift-f0>=0.3.0",
     "torch>=2.6",
     "torchaudio>=2.6",
+    "torchfcpe>=0.0.4",
 ]
 
 [dependency-groups]

@@ -1,13 +1,13 @@
 """Offline model downloader and SHA-256 verification manager for groove-analyzer.
 
 Bundles strictly license-clean open checkpoints (`MIT`, `Apache-2.0`, `MPL-2.0`):
-  - `htdemucs_ft` (`MIT`, 4-stem fine-tuned BagOfModels full-mix separator, default)
-  - `htdemucs_6s` (`MIT`, 6-stem full-mix separation / residual guitar & piano projection)
+  - `vocals_roformer` (`MIT`, `ai-toolkit/melbandroformer` `melbandroformer_vocals_kj.safetensors`)
+  - `htdemucs_ft` (`MIT`, 4-stem BagOfModels instrumental separator) + `htdemucs_6s` (`MIT`, 6-stem / residual guitar+piano)
   - `drum_separator_6s.safetensors` (`MelBandRoformer`, `MPL-2.0`, clean-room trained on StemGMD `CC-BY 4.0`)
   - `drum_transcriber_10s.safetensors` (`RoPE Conformer`, `MPL-2.0`, clean-room trained on StemGMD + Magenta GMD `CC-BY 4.0`)
   - `Beat This!` `final0.ckpt` (`MIT`)
-  - `allin1-mlx` Harmonix fold weights (`MIT` repository)
-  - `Basic Pitch` `nmp.onnx` (`Apache-2.0`) + `SwiftF0` (`MIT` monophonic pitch refinement)
+  - `allin1-mlx` Harmonix fold weights & `DBNDownBeatTrackingProcessor` (`MIT` repository)
+  - `Basic Pitch` `nmp.onnx` (`Apache-2.0`) + `torchfcpe` `fcpe_c_v001.pt` (`MIT` monophonic F0 & voicing refinement)
   - Optional user-supplied `lucidrains/BS-RoFormer` (`MIT` code) checkpoint if configured
 """
 
@@ -63,6 +63,10 @@ ALLIN1_MLX_FILES: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 BEAT_THIS_FINAL0_URL = "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt"
+VOCALS_ROFORMER_URL = (
+    "https://huggingface.co/ai-toolkit/melbandroformer/resolve/main/melbandroformer_vocals_kj.safetensors"
+)
+VOCALS_ROFORMER_SHA256 = "0a2827b81c119e4f545afb86e7fbb84d3472067f7ebca27119f90ef5ad890125"
 ProgressCallback = Optional[Callable[[str, float, str], None]]
 
 
@@ -229,7 +233,7 @@ def fetch_all_models(
     manifest["allin1_mlx"] = a1_manifest
 
     # 5. Basic Pitch ONNX model (Apache-2.0)
-    report("fetch_basic_pitch", 0.92, "Verifying Basic Pitch ONNX checkpoint")
+    report("fetch_basic_pitch", 0.85, "Verifying Basic Pitch ONNX checkpoint")
     from basic_pitch import ICASSP_2022_MODEL_PATH
 
     bp_dest = models_dir / "basic_pitch" / "nmp.onnx"
@@ -239,6 +243,34 @@ def fetch_all_models(
     manifest["basic_pitch"] = {
         "onnx": _to_manifest_path(bp_dest, models_dir),
         "onnx_sha256": sha256_file(bp_dest),
+    }
+
+    # 5b. MIT MelBandRoformer Vocal Separator (ai-toolkit/melbandroformer)
+    report("fetch_vocals_roformer", 0.90, "Fetching MIT MelBandRoformer vocal weights")
+    vr_dest = _download_file(
+        VOCALS_ROFORMER_URL,
+        models_dir / "vocals_roformer" / "melbandroformer_vocals_kj.safetensors",
+        expected_sha256=VOCALS_ROFORMER_SHA256,
+    )
+    manifest["vocals_roformer"] = {
+        "ckpt": _to_manifest_path(vr_dest, models_dir),
+        "ckpt_sha256": sha256_file(vr_dest),
+    }
+
+    # 5c. MIT torchfcpe Pitch & Voicing checkpoint
+    report("fetch_fcpe", 0.95, "Verifying MIT torchfcpe pitch checkpoint")
+    import torchfcpe
+
+    fcpe_src = Path(torchfcpe.__file__).parent / "assets" / "fcpe_c_v001.pt"
+    if not fcpe_src.is_file():
+        raise FileNotFoundError(f"Missing bundled torchfcpe asset: {fcpe_src}")
+    fcpe_dest = models_dir / "fcpe" / "fcpe_c_v001.pt"
+    fcpe_dest.parent.mkdir(parents=True, exist_ok=True)
+    if not fcpe_dest.is_file() or sha256_file(fcpe_dest) != sha256_file(fcpe_src):
+        shutil.copy2(fcpe_src, fcpe_dest)
+    manifest["fcpe"] = {
+        "pt": _to_manifest_path(fcpe_dest, models_dir),
+        "pt_sha256": sha256_file(fcpe_dest),
     }
 
     # 6. Optional user-supplied lucidrains/BS-RoFormer weights if explicitly placed
@@ -333,6 +365,30 @@ def verify_local_models(models_dir: Path) -> dict[str, dict[str, str]]:
     if not bp_p.is_file() or sha256_file(bp_p) != bp["onnx_sha256"]:
         raise RuntimeError(f"Corrupt or missing Basic Pitch ONNX model: {bp_p}")
     bp["onnx"] = str(bp_p)
+
+    # Required MIT MelBandRoformer vocal separator (fail hard cleanly if missing/corrupt)
+    vr = manifest.get("vocals_roformer", {})
+    if not isinstance(vr, dict) or "ckpt" not in vr:
+        raise RuntimeError(
+            "Missing required vocals_roformer entry in models_manifest.json. "
+            "Run `uv run groove-analyzer fetch-models` first."
+        )
+    vr_p = _resolve_manifest_path(vr["ckpt"], models_dir)
+    if not vr_p.is_file() or sha256_file(vr_p) != vr["ckpt_sha256"]:
+        raise RuntimeError(f"Corrupt or missing MelBandRoformer vocal checkpoint: {vr_p}")
+    vr["ckpt"] = str(vr_p)
+
+    # Required MIT torchfcpe checkpoint (fail hard cleanly if missing/corrupt)
+    fc = manifest.get("fcpe", {})
+    if not isinstance(fc, dict) or "pt" not in fc:
+        raise RuntimeError(
+            "Missing required fcpe entry in models_manifest.json. "
+            "Run `uv run groove-analyzer fetch-models` first."
+        )
+    fc_p = _resolve_manifest_path(fc["pt"], models_dir)
+    if not fc_p.is_file() or sha256_file(fc_p) != fc["pt_sha256"]:
+        raise RuntimeError(f"Corrupt or missing torchfcpe checkpoint: {fc_p}")
+    fc["pt"] = str(fc_p)
 
     # Optional BYO lucidrains BS-RoFormer checkpoint
     bs = manifest.get("bs_roformer")

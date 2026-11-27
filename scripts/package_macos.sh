@@ -215,7 +215,7 @@ if [[ ! -f "${MODELS_SRC}/models_manifest.json" ]]; then
     echo "ERROR: Missing verified models_manifest.json at ${MODELS_SRC}" >&2
     exit 1
 fi
-for entry in models_manifest.json drum_separator drum_transcriber hf_cache beat_this allin1_mlx basic_pitch; do
+for entry in models_manifest.json drum_separator drum_transcriber vocals_roformer fcpe hf_cache beat_this allin1_mlx basic_pitch; do
     if [[ ! -e "${MODELS_SRC}/${entry}" ]]; then
         echo "ERROR: Missing required clean-room model asset: ${MODELS_SRC}/${entry}" >&2
         exit 1
@@ -450,7 +450,7 @@ dist_xml = f"""<?xml version="1.0" encoding="utf-8"?>
     <choice id="runtime" title="Offline ML Runtime (Required)" enabled="false" selected="true" description="Self-contained Apple Silicon Python 3.14 runtime and LGPL FFmpeg ({lib_prefix}/Application Support/Paskovich/runtime)">
         <pkg-ref id="local.paskovich.pkg.runtime"{pkg_auth}/>
     </choice>
-    <choice id="models" title="Offline ML Models (~705 MB)" enabled="false" selected="true" description="Clean-room StemGMD MelBandRoformer 6-stem drum separator, RoPE Conformer 10-role neural drum transcriber, Demucs htdemucs_ft and htdemucs_6s, Beat This!, allin1-mlx, and Basic Pitch ({lib_prefix}/Application Support/Paskovich/models)">
+    <choice id="models" title="Offline ML Models (~1.6 GB)" enabled="false" selected="true" description="Clean-room StemGMD MelBandRoformer 6-stem drum separator, RoPE Conformer 10-role neural drum transcriber, MelBandRoformer lead vocal separator, torchfcpe F0 refiner, Demucs htdemucs_ft and htdemucs_6s, Beat This!, allin1-mlx, and Basic Pitch ({lib_prefix}/Application Support/Paskovich/models)">
         <pkg-ref id="local.paskovich.pkg.models"{pkg_auth}/>
     </choice>
 
@@ -548,10 +548,12 @@ PY_BP
     done
     lsbom -s "${EXPANDED}/Paskovich-Runtime.pkg/Bom" | grep -E "bin/(python3\.14|ffmpeg)$"
     MODELS_BOM="$(lsbom -s "${EXPANDED}/Paskovich-Models.pkg/Bom")"
-    printf '%s\n' "${MODELS_BOM}" | grep -E "models_manifest\.json|drum_separator_6s\.safetensors|drum_transcriber_10s\.safetensors"
+    printf '%s\n' "${MODELS_BOM}" | grep -E "models_manifest\.json|drum_separator_6s\.safetensors|drum_transcriber_10s\.safetensors|melbandroformer_vocals_kj\.safetensors|fcpe_c_v001\.pt"
     grep -qE "models_manifest\.json$" <<< "${MODELS_BOM}"
     grep -qE "drum_separator_6s\.safetensors$" <<< "${MODELS_BOM}"
     grep -qE "drum_transcriber_10s\.safetensors$" <<< "${MODELS_BOM}"
+    grep -qE "melbandroformer_vocals_kj\.safetensors$" <<< "${MODELS_BOM}"
+    grep -qE "fcpe_c_v001\.pt$" <<< "${MODELS_BOM}"
     rm -rf "${EXPANDED}"
     echo "ALL PACKAGING VERIFICATIONS PASSED"
 fi
