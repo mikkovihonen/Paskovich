@@ -37,6 +37,7 @@ pub struct DrumAnchorPoint {
     pub quantized_tick: u64,
     pub beat_idx_in_bar: u32,
     pub is_downbeat_slot: bool,
+    pub is_primary_pocket: bool,
     pub strength: f64,
 }
 
@@ -230,12 +231,10 @@ pub fn infer_song_swing_ratio(blueprint: &SongBlueprint) -> f64 {
 
 /// Measure systematic signed onset latency bias (in beats) on strong quarter-beat hits of a stem.
 ///
-/// For `StemRole::VocalMelody`, uses an asymmetric lookahead window `[-0.08, +0.20]` beats and widens
-/// upward compensation up to `+0.16` beats when `>= 75%` of vocal anchors show tight unidirectional lag.
+/// Uses an asymmetric lookahead window `[-0.09, +0.20]` beats across tonal stems and widens upward
+/// compensation up to `+0.16` beats when `>= 75%` of beat anchors show tight unidirectional lag.
 #[must_use]
 pub fn estimate_stem_downbeat_bias_beats(stem: &Stem) -> f64 {
-    let is_vocal = stem.role == StemRole::VocalMelody;
-    let hi_bound = if is_vocal { 0.20 } else { 0.09 };
     let mut offsets: Vec<(f64, f64)> = Vec::new();
     for ev in &stem.events {
         if ev.confidence < 0.50 {
@@ -244,7 +243,7 @@ pub fn estimate_stem_downbeat_bias_beats(stem: &Stem) -> f64 {
         let cont = continuous_beat_in_bar(ev);
         let nearest_beat = cont.round();
         let diff = cont - nearest_beat;
-        if (-0.09..=hi_bound).contains(&diff) {
+        if (-0.09..=0.20).contains(&diff) {
             let w = ev.confidence * (0.4 + 0.6 * ev.accent_weight);
             offsets.push((diff, w));
         }
@@ -253,14 +252,12 @@ pub fn estimate_stem_downbeat_bias_beats(stem: &Stem) -> f64 {
         return 0.0;
     }
     let med = weighted_median(&mut offsets).unwrap_or(0.0);
-    if is_vocal && offsets.len() >= 4 {
-        offsets.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let q25 = offsets[offsets.len() / 4].0;
-        let q75 = offsets[(offsets.len() * 3) / 4].0;
-        let iqr = q75 - q25;
-        if med > 0.025 && q25 > 0.020 && iqr <= 0.10 {
-            return med.clamp(-0.08, 0.16);
-        }
+    offsets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let q25 = offsets[offsets.len() / 4].0;
+    let q75 = offsets[(offsets.len() * 3) / 4].0;
+    let iqr = q75 - q25;
+    if med > 0.025 && q25 > 0.020 && iqr <= 0.10 {
+        return med.clamp(-0.08, 0.16);
     }
     med.clamp(-0.08, 0.08)
 }
@@ -516,6 +513,10 @@ fn is_strong_metric_slot(snapped_beat_in_bar: f64) -> bool {
     b == 0 || b == 2
 }
 
+fn is_beat_slot(snapped_beat_in_bar: f64) -> bool {
+    (snapped_beat_in_bar - snapped_beat_in_bar.round()).abs() <= 0.08
+}
+
 fn resolve_target_beat_in_bar(
     raw_beats: f64,
     abs_beat_off: u32,
@@ -543,6 +544,67 @@ pub struct SnappedEvent {
     pub snapped_beat_in_bar: f64,
     pub sub_grid: SubGrid,
     pub is_strong_beat: bool,
+}
+
+fn collect_drum_anchors_by_bar(
+    blueprint: &SongBlueprint,
+    timing: &TimingMap,
+    drum_beat_grids: &BTreeMap<u32, SubGrid>,
+    drum_bias_beats: f64,
+    swing_ratio: f64,
+    mode: DisciplineMode,
+) -> BTreeMap<u32, Vec<DrumAnchorPoint>> {
+    let mut drum_anchors_by_bar: BTreeMap<u32, Vec<DrumAnchorPoint>> = BTreeMap::new();
+    let g = blueprint.generation_recipe.groove_fidelity;
+    for stem in &blueprint.stems {
+        if !is_drum_anchor_role(stem.role) {
+            continue;
+        }
+        let role_w = match stem.role {
+            StemRole::DrumKick => 1.0,
+            StemRole::DrumSnare | StemRole::DrumClap => 0.90,
+            StemRole::DrumClosedHh => 0.30,
+            _ => 0.40,
+        };
+        let is_primary_pocket = matches!(
+            stem.role,
+            StemRole::DrumKick | StemRole::DrumSnare | StemRole::DrumClap
+        );
+        for ev in &stem.events {
+            if ev.accent_weight < 0.55 && ev.velocity < 68 {
+                continue;
+            }
+            let raw_adj = (continuous_beat_in_bar(ev) - drum_bias_beats).max(-0.10);
+            let sig_bpb = u32::from(timing.time_sig_at_bar(ev.bar)[0].max(1));
+            let abs_off = bar_beat_offset(timing, ev.bar);
+            let (beat_idx, target_in_bar, _) = resolve_target_beat_in_bar(
+                raw_adj,
+                abs_off,
+                sig_bpb,
+                drum_beat_grids,
+                swing_ratio,
+                false,
+            );
+            let diff = raw_adj - target_in_bar;
+            let beat_ms = effective_beat_ms(blueprint, timing, ev.bar);
+            let strong = is_strong_metric_slot(target_in_bar);
+            let residual = magnetic_residual_beats(diff, beat_ms, ev, strong, g, mode, false);
+            let snapped_beat = 1.0 + target_in_bar + residual;
+            let q_tick = timing.event_start_tick(ev.bar, snapped_beat, 0.0, 0.0);
+            drum_anchors_by_bar.entry(ev.bar).or_default().push(DrumAnchorPoint {
+                bar: ev.bar,
+                quantized_tick: q_tick,
+                beat_idx_in_bar: beat_idx,
+                is_downbeat_slot: strong,
+                is_primary_pocket,
+                strength: role_w * ev.confidence.clamp(0.2, 1.0),
+            });
+        }
+    }
+    for anchors in drum_anchors_by_bar.values_mut() {
+        anchors.sort_by_key(|a| a.quantized_tick);
+    }
+    drum_anchors_by_bar
 }
 
 impl EnsembleGridContext {
@@ -599,47 +661,14 @@ impl EnsembleGridContext {
             false,
         );
 
-        let mut drum_anchors_by_bar: BTreeMap<u32, Vec<DrumAnchorPoint>> = BTreeMap::new();
-        let g = blueprint.generation_recipe.groove_fidelity;
-        for stem in &blueprint.stems {
-            if !is_drum_anchor_role(stem.role) {
-                continue;
-            }
-            for ev in &stem.events {
-                if ev.accent_weight < 0.55 && ev.velocity < 68 {
-                    continue;
-                }
-                let raw_adj = (continuous_beat_in_bar(ev) - drum_bias_beats).max(-0.10);
-                let sig_bpb = u32::from(timing.time_sig_at_bar(ev.bar)[0].max(1));
-                let abs_off = bar_beat_offset(timing, ev.bar);
-                let (beat_idx, target_in_bar, _) = resolve_target_beat_in_bar(
-                    raw_adj,
-                    abs_off,
-                    sig_bpb,
-                    &drum_beat_grids,
-                    swing_ratio,
-                    false,
-                );
-                let diff = raw_adj - target_in_bar;
-                let beat_ms = effective_beat_ms(blueprint, timing, ev.bar);
-                let strong = is_strong_metric_slot(target_in_bar);
-                let residual =
-                    magnetic_residual_beats(diff, beat_ms, ev, strong, g, mode, false);
-                let snapped_beat = 1.0 + target_in_bar + residual;
-                let q_tick = timing.event_start_tick(ev.bar, snapped_beat, 0.0, 0.0);
-                let role_w = if stem.role == StemRole::DrumKick { 1.0 } else { 0.85 };
-                drum_anchors_by_bar.entry(ev.bar).or_default().push(DrumAnchorPoint {
-                    bar: ev.bar,
-                    quantized_tick: q_tick,
-                    beat_idx_in_bar: beat_idx,
-                    is_downbeat_slot: strong,
-                    strength: role_w * ev.confidence.clamp(0.2, 1.0),
-                });
-            }
-        }
-        for anchors in drum_anchors_by_bar.values_mut() {
-            anchors.sort_by_key(|a| a.quantized_tick);
-        }
+        let drum_anchors_by_bar = collect_drum_anchors_by_bar(
+            blueprint,
+            timing,
+            &drum_beat_grids,
+            drum_bias_beats,
+            swing_ratio,
+            mode,
+        );
 
         Self {
             mode,
@@ -670,14 +699,8 @@ impl EnsembleGridContext {
         let raw_bias = if is_drum {
             self.drum_bias_beats
         } else {
-            let b = estimate_stem_downbeat_bias_beats(stem);
-            let rel = b - self.drum_bias_beats;
-            if rel.abs() >= 0.025 {
-                let hi_cap = if stem.role == StemRole::VocalMelody { 0.16 } else { 0.07 };
-                b.clamp(-0.08, hi_cap)
-            } else {
-                self.drum_bias_beats
-            }
+            let b = estimate_stem_downbeat_bias_beats(stem).clamp(-0.08, 0.16);
+            if b.abs() < 0.004 { 0.0 } else { b }
         };
 
         let refs: Vec<&RhythmicEvent> = events.iter().collect();
@@ -695,16 +718,14 @@ impl EnsembleGridContext {
         };
 
         let mut poly_head_delta: BTreeMap<u32, (u32, u64, u64)> = BTreeMap::new();
+        let is_harmony_chordal = matches!(
+            stem.role,
+            StemRole::HarmonyKeys | StemRole::HarmonyGuitar | StemRole::HarmonyPad | StemRole::Other
+        );
         let mut ctx = StemSnapCtx {
             stem_role: stem.role,
             is_drum,
-            is_harmony_chordal: matches!(
-                stem.role,
-                StemRole::HarmonyKeys
-                    | StemRole::HarmonyGuitar
-                    | StemRole::HarmonyPad
-                    | StemRole::Other
-            ),
+            is_harmony_chordal,
             raw_bias,
             beat_grids: &beat_grids,
             blueprint,
@@ -712,6 +733,25 @@ impl EnsembleGridContext {
             dir_ctx,
             poly_head_delta: &mut poly_head_delta,
         };
+        if is_harmony_chordal {
+            let mut earliest_by_group: BTreeMap<u32, (u64, &RhythmicEvent)> = BTreeMap::new();
+            for ev in &events {
+                if let Some(pg) = ev.poly_group_id {
+                    let raw_t = timing.event_start_tick_precise(ev, g);
+                    earliest_by_group
+                        .entry(pg)
+                        .and_modify(|cur| {
+                            if raw_t < cur.0 {
+                                *cur = (raw_t, ev);
+                            }
+                        })
+                        .or_insert((raw_t, ev));
+                }
+            }
+            for head_ev in earliest_by_group.into_values().map(|(_, ev)| ev) {
+                let _ = self.snap_single_stem_event(head_ev.clone(), &mut ctx);
+            }
+        }
         let mut snapped = Vec::with_capacity(events.len());
         for ev in events {
             snapped.push(self.snap_single_stem_event(ev, &mut ctx));
@@ -734,14 +774,22 @@ impl EnsembleGridContext {
         let Some(anchors) = self.drum_anchors_by_bar.get(&bar) else {
             return target_tick;
         };
-        let mut best: Option<(u64, u64)> = None;
+        let mut best: Option<(bool, f64, u64)> = None;
         for a in anchors {
             let d = a.quantized_tick.abs_diff(target_tick);
-            if d <= max_win_ticks && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, a.quantized_tick));
+            if d <= max_win_ticks {
+                #[allow(clippy::cast_precision_loss)]
+                let cost = (d as f64) - a.strength.clamp(0.1, 1.0) * 6.0;
+                let better = best.is_none_or(|(b_prim, b_cost, _)| {
+                    (a.is_primary_pocket && !b_prim)
+                        || (a.is_primary_pocket == b_prim && cost < b_cost)
+                });
+                if better {
+                    best = Some((a.is_primary_pocket, cost, a.quantized_tick));
+                }
             }
         }
-        let Some((_, anchor_tick)) = best else {
+        let Some((_, _, anchor_tick)) = best else {
             return target_tick;
         };
         if is_bass {
@@ -1005,10 +1053,21 @@ impl EnsembleGridContext {
         } else {
             let target_tick =
                 ctx.timing.event_start_tick(ev.bar, 1.0 + target_in_bar + residual, 0.0, 0.0);
+            let is_rhythm_section = matches!(
+                ctx.stem_role,
+                StemRole::Bass
+                    | StemRole::HarmonyKeys
+                    | StemRole::HarmonyGuitar
+                    | StemRole::HarmonyPad
+                    | StemRole::Other
+            );
+            let anchor_slot_eligible = ctx.stem_role == StemRole::Bass
+                || strong
+                || (is_rhythm_section && is_beat_slot(target_in_bar));
             let locked = if self.mode == DisciplineMode::Conservatory
                 && !ctx.is_drum
                 && !is_straight_dir
-                && (ctx.stem_role == StemRole::Bass || strong)
+                && anchor_slot_eligible
             {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let win_ticks = ((32.0 / beat_ms.max(150.0)) * tpb).round().min(0.09 * tpb) as u64;

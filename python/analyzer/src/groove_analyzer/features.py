@@ -300,8 +300,11 @@ def _fit_huber_steady_line(times: np.ndarray) -> tuple[float, float, np.ndarray,
     return float(slope), float(intercept), inliers, inlier_frac, inlier_std
 
 
-def _smooth_rubato_beats(beats: np.ndarray) -> np.ndarray:
-    """Apply outlier-clamped 5-beat triangular smoothing while keeping total elapsed time synchronized."""
+def _smooth_rubato_beats(
+    beats: np.ndarray,
+    anchor_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Apply outlier-clamped 5-beat triangular smoothing with zero-DC median centering."""
     if len(beats) < 5:
         return beats.copy()
     dt = np.diff(beats)
@@ -326,15 +329,28 @@ def _smooth_rubato_beats(beats: np.ndarray) -> np.ndarray:
     kern = np.array([1.0, 2.0, 3.0, 2.0, 1.0], dtype=np.float64)
     padded = np.pad(dt_clean, (2, 2), mode="edge")
     dt_smooth = np.convolve(padded, kern / np.sum(kern), mode="valid")
-    # Blend toward raw while preserving exact overall span [beats[0]..beats[-1]] within +-25 ms/beat
-    cand = np.empty_like(beats)
-    cand[0] = beats[0]
+    # Integrate from 0.0 and center via weighted median residual (zero beat-0 clamping DC shift)
+    cand_0 = np.empty_like(beats)
+    cand_0[0] = 0.0
     span_raw = float(beats[-1] - beats[0])
     span_sm = float(np.sum(dt_smooth))
     scale = (span_raw / span_sm) if span_sm > 1e-6 else 1.0
-    cand[1:] = beats[0] + np.cumsum(dt_smooth * scale)
+    cand_0[1:] = np.cumsum(dt_smooth * scale)
+
+    resid = beats - cand_0
+    if anchor_mask is not None and len(anchor_mask) == len(beats) and np.any(anchor_mask):
+        w = np.where(anchor_mask, 2.0, 0.5)
+        order = np.argsort(resid)
+        sorted_r = resid[order]
+        sorted_w = np.cumsum(w[order])
+        dc_idx = int(np.searchsorted(sorted_w, 0.5 * sorted_w[-1]))
+        dc = float(sorted_r[min(dc_idx, len(sorted_r) - 1)])
+    else:
+        dc = float(np.median(resid))
+
+    cand = cand_0 + dc
     shifts = np.clip(cand - beats, -0.025, 0.025)
-    out = beats + shifts
+    out = np.maximum(0.0, beats + shifts)
     for i in range(1, len(out)):
         if out[i] <= out[i - 1] + 0.15:
             out[i] = out[i - 1] + 0.15
@@ -342,7 +358,11 @@ def _smooth_rubato_beats(beats: np.ndarray) -> np.ndarray:
 
 
 def build_beat_grid(
-    beats: Sequence[float], downbeats: Sequence[float], duration_sec: float
+    beats: Sequence[float],
+    downbeats: Sequence[float],
+    duration_sec: float,
+    *,
+    drum_anchor_times: Sequence[float] | None = None,
 ) -> tuple[BeatGrid, list[TempoPoint]]:
     """Construct a deterministic [`BeatGrid`] and quarter-note DAW `tempo_map` anchored cleanly to downbeats."""
     beats_arr = np.asarray(sorted(float(b) for b in beats if math.isfinite(b) and b >= 0.0), dtype=np.float64)
@@ -475,6 +495,27 @@ def build_beat_grid(
     bar_beat_offsets = np.asarray(bar_beat_offsets_list, dtype=np.int64)
     total_bars = max(2, len(bar_bpbs))
 
+    # Match repaired beats against verified kick/snare/clap times for phase lock and intro-drop projection
+    anchor_mask = np.zeros(len(repaired_beats), dtype=bool)
+    if drum_anchor_times is not None and len(drum_anchor_times) > 0:
+        anc_arr = np.sort(
+            np.asarray(
+                [float(a) for a in drum_anchor_times if math.isfinite(float(a)) and float(a) >= 0.0],
+                dtype=np.float64,
+            )
+        )
+        if len(anc_arr) > 0:
+            anc_idxs = np.searchsorted(anc_arr, repaired_beats)
+            anc_tol = min(0.022, 0.06 * est_beat_dt)
+            for bi, bt in enumerate(repaired_beats):
+                d_min = min(
+                    abs(float(anc_arr[j]) - float(bt))
+                    for j in (int(anc_idxs[bi]) - 1, int(anc_idxs[bi]))
+                    if 0 <= j < len(anc_arr)
+                )
+                if d_min <= anc_tol:
+                    anchor_mask[bi] = True
+
     # Step 2: Biased Click-Lock detector via Huber IRLS + local quarter-song slope consistency
     rep_diffs = np.diff(repaired_beats)
     rep_valid = rep_diffs[rep_diffs > 0.14]
@@ -483,28 +524,65 @@ def build_beat_grid(
     is_steady_tempo = False
     beat_unit_bpm = raw_beat_unit_bpm
     resid_std = 0.0
+    inliers = np.ones(len(repaired_beats), dtype=bool)
+
+    def _quarter_span_from_bpms(local_bpms: np.ndarray) -> float:
+        q_bpms: list[float] = []
+        n_ld = len(local_bpms)
+        if n_ld >= 8:
+            q_size = n_ld // 4
+            for qi in range(4):
+                seg = local_bpms[qi * q_size : (qi + 1) * q_size if qi < 3 else n_ld]
+                if len(seg) >= 2:
+                    q_bpms.append(float(np.median(seg)))
+        elif n_ld >= 4:
+            half = n_ld // 2
+            q_bpms = [float(np.median(local_bpms[:half])), float(np.median(local_bpms[half:]))]
+        return (max(q_bpms) - min(q_bpms)) if len(q_bpms) >= 2 else 0.0
 
     # Restrict steady click-lock test to consistent-meter tracks
     uniform_meter = len(set(bar_sigs[1:] if has_pickup_bar else bar_sigs)) <= 1
     if len(repaired_beats) >= 6 and uniform_meter:
         slope, intercept, inliers, inlier_frac, inlier_std = _fit_huber_steady_line(repaired_beats)
         resid_std = inlier_std
-        quarter_bpms: list[float] = []
-        n_ld = len(rep_local_bpms)
-        if n_ld >= 8:
-            q_size = n_ld // 4
-            for qi in range(4):
-                seg = rep_local_bpms[qi * q_size : (qi + 1) * q_size if qi < 3 else n_ld]
-                if len(seg) >= 2:
-                    quarter_bpms.append(float(np.median(seg)))
-        elif n_ld >= 4:
-            half = n_ld // 2
-            quarter_bpms = [float(np.median(rep_local_bpms[:half])), float(np.median(rep_local_bpms[half:]))]
-        q_span = (max(quarter_bpms) - min(quarter_bpms)) if len(quarter_bpms) >= 2 else 0.0
+        q_span = _quarter_span_from_bpms(rep_local_bpms)
 
-        if slope > 0.15 and inlier_frac >= 0.80 and inlier_std < 0.015 and q_span <= 0.75:
+        if slope > 0.15 and inlier_frac >= 0.80 and inlier_std < 0.0065 and q_span <= 0.75:
             is_steady_tempo = True
             beat_unit_bpm = float(np.clip(60.0 / slope, 20.0, 300.0))
+        elif int(np.sum(anchor_mask)) >= 8:
+            # Steady drop preceded by a long drumless intro that drifted >22 ms off drop pocket
+            d_idx = np.where(anchor_mask)[0].astype(np.float64)
+            d_times = repaired_beats[anchor_mask]
+            d_slope, d_int = np.polyfit(d_idx, d_times, 1)
+            if d_slope > 0.15:
+                for _ in range(12):
+                    dr = d_times - (d_int + d_slope * d_idx)
+                    abs_dr = np.abs(dr)
+                    w_d = np.where(abs_dr <= 0.015, 1.0, 0.015 / np.maximum(abs_dr, 1e-9))
+                    ws_d = float(np.sum(w_d))
+                    if ws_d <= 1e-9:
+                        break
+                    mx_d = float(np.sum(w_d * d_idx) / ws_d)
+                    mt_d = float(np.sum(w_d * d_times) / ws_d)
+                    dx_d = d_idx - mx_d
+                    den_d = float(np.sum(w_d * dx_d * dx_d))
+                    if den_d > 1e-12:
+                        d_slope = float(np.sum(w_d * dx_d * (d_times - mt_d)) / den_d)
+                        d_int = mt_d - d_slope * mx_d
+                d_resid = d_times - (d_int + d_slope * d_idx)
+                d_inliers = np.abs(d_resid) <= 0.020
+                d_frac = float(np.mean(d_inliers))
+                d_std = float(np.std(d_resid[d_inliers])) if np.sum(d_inliers) >= 4 else float(np.std(d_resid))
+                consec_mask = anchor_mask[:-1] & anchor_mask[1:] & (rep_diffs > 0.14)
+                d_local_bpms = np.clip(60.0 / rep_diffs[consec_mask], 20.0, 300.0) if np.any(consec_mask) else np.empty(0)
+                d_qspan = _quarter_span_from_bpms(d_local_bpms) if len(d_local_bpms) >= 4 else 99.0
+                if d_slope > 0.15 and d_frac >= 0.85 and d_std < 0.0065 and d_qspan <= 0.75:
+                    is_steady_tempo = True
+                    slope = float(d_slope)
+                    resid_std = d_std
+                    inliers = np.abs(repaired_beats - (d_int + d_slope * np.arange(len(repaired_beats), dtype=np.float64))) <= 0.022
+                    beat_unit_bpm = float(np.clip(60.0 / slope, 20.0, 300.0))
 
     # Snap near-integer electronic BPM (checking both beat-unit BPM and DAW quarter-note BPM)
     if is_steady_tempo:
@@ -516,13 +594,20 @@ def build_beat_grid(
             beat_unit_bpm = float(round(beat_unit_bpm))
         steady_dt = 60.0 / max(beat_unit_bpm, 20.0)
         idx_all = np.arange(len(repaired_beats), dtype=np.float64)
-        _, _, inlier_mask, _, _ = _fit_huber_steady_line(repaired_beats)
-        ref_mask = inlier_mask if np.any(inlier_mask) else np.ones(len(repaired_beats), dtype=bool)
+        drum_inliers = inliers & anchor_mask
+        if int(np.sum(drum_inliers)) >= 4:
+            ref_mask = drum_inliers
+        elif int(np.sum(anchor_mask)) >= 6:
+            ref_mask = anchor_mask
+        elif np.any(inliers):
+            ref_mask = inliers
+        else:
+            ref_mask = np.ones(len(repaired_beats), dtype=bool)
         t0_steady = max(0.0, float(np.median(repaired_beats[ref_mask] - steady_dt * idx_all[ref_mask])))
         beat_times = t0_steady + steady_dt * idx_all
         tempo_stability = float(np.clip(1.0 - resid_std * 10.0, 0.90, 1.0))
     else:
-        beat_times = _smooth_rubato_beats(repaired_beats)
+        beat_times = _smooth_rubato_beats(repaired_beats, anchor_mask=anchor_mask)
         sm_diffs = np.diff(beat_times)
         sm_valid = sm_diffs[sm_diffs > 0.14]
         sm_bpms = np.clip(60.0 / sm_valid, 20.0, 300.0) if len(sm_valid) > 0 else rep_local_bpms
@@ -548,12 +633,20 @@ def build_beat_grid(
     t_origin = float(beat_times[0]) if len(beat_times) > 0 else 0.0
 
     def _seg_quarter_bpm(b_start: int, b_end: int) -> float:
-        q_sum = sum(
-            float(bar_sigs[k][0]) * (4.0 / float(max(1, bar_sigs[k][1])))
-            for k in range(b_start, b_end)
-        )
         i0 = int(bar_beat_offsets[b_start])
-        i1 = min(len(beat_times) - 1, int(bar_beat_offsets[b_end]))
+        n_beats = len(beat_times)
+        if i0 >= n_beats - 1:
+            return float(np.clip(median_quarter_bpm, 20.0, 300.0))
+        q_sum = 0.0
+        for k in range(b_start, b_end):
+            k0 = int(bar_beat_offsets[k])
+            k1 = min(int(bar_beat_offsets[k + 1]), n_beats - 1)
+            if k1 <= k0:
+                break
+            q_sum += float(k1 - k0) * (4.0 / float(max(1, bar_sigs[k][1])))
+        i1 = min(n_beats - 1, int(bar_beat_offsets[b_end]))
+        if i1 <= i0 or q_sum <= 1e-6:
+            return float(np.clip(median_quarter_bpm, 20.0, 300.0))
         span_s = max(float(beat_times[i1] - beat_times[i0]), 1e-4)
         return float(np.clip((q_sum * 60.0) / span_s, 20.0, 300.0))
 
@@ -584,22 +677,24 @@ def build_beat_grid(
                 )
                 prev_sig = sig
     else:
-        # Select bar-boundary change points where smooth 4-beat tempo diverges >= 1.2 quarter-BPM or meter shifts
+        # Select bar-boundary change points where smooth bar tempo diverges >= 1.2 quarter-BPM or meter shifts
         anchor_bars: list[int] = [0]
         last_q_bpm: float | None = None
         last_sig: tuple[int, int] | None = None
+        n_beats = len(beat_times)
         for bar_idx in range(len(bar_bpbs)):
             b0 = int(bar_beat_offsets[bar_idx])
-            if b0 >= len(beat_times) - 1:
+            if b0 >= n_beats - 1:
                 break
+            b1_avail = min(n_beats - 1, int(bar_beat_offsets[bar_idx + 1]))
             sig = bar_sigs[bar_idx]
-            # 1-to-2-bar smoothed local quarter-BPM check avoids single-beat jitter points
-            end_b = min(len(bar_bpbs), bar_idx + 1)
-            q_bar_bpm = _seg_quarter_bpm(bar_idx, end_b)
+            q_bar_bpm = _seg_quarter_bpm(bar_idx, bar_idx + 1)
             if bar_idx == 0:
                 last_q_bpm = q_bar_bpm
                 last_sig = sig
-            elif last_sig != sig or (last_q_bpm is not None and abs(q_bar_bpm - last_q_bpm) >= 1.2):
+            elif (b1_avail - b0) >= max(2, bar_bpbs[bar_idx]) and (
+                last_sig != sig or (last_q_bpm is not None and abs(q_bar_bpm - last_q_bpm) >= 1.2)
+            ):
                 anchor_bars.append(bar_idx)
                 last_q_bpm = q_bar_bpm
                 last_sig = sig
@@ -1060,9 +1155,9 @@ def _rolling_window_rms(audio: np.ndarray, sr: int, win_sec: float) -> tuple[flo
 
 
 def _bandpass_rms(audio: np.ndarray, sr: int, lo_hz: float, hi_hz: float) -> np.ndarray:
-    """Compute filtered mono signal in `[lo_hz, hi_hz]` for sub-stem bleed dominance checks."""
+    """Compute zero-phase filtered mono signal in `[lo_hz, hi_hz]` (eliminates causal IIR lag)."""
     try:
-        from scipy.signal import butter, sosfilt
+        from scipy.signal import butter, sosfilt, sosfiltfilt
 
         nyq = 0.5 * sr
         lo = max(15.0, lo_hz) / nyq
@@ -1070,6 +1165,8 @@ def _bandpass_rms(audio: np.ndarray, sr: int, lo_hz: float, hi_hz: float) -> np.
         if hi <= lo:
             return audio
         sos = butter(2, [lo, hi], btype="bandpass", output="sos")
+        if len(audio) > 3 * (2 * len(sos) + 1):
+            return sosfiltfilt(sos, audio).astype(np.float32, copy=False)
         return sosfilt(sos, audio).astype(np.float32, copy=False)
     except Exception:
         return audio
@@ -1716,7 +1813,9 @@ def _deoctave_bass_notes(
     states_per_step: list[list[tuple[int, float, tuple[float, float, int, float, object]]]] = []
     for cl in clusters:
         rep = max(cl, key=lambda e: float(e[3]))
-        t0 = float(rep[0])
+        peak_amp = float(rep[3])
+        credible = [float(e[0]) for e in cl if float(e[3]) >= 0.45 * peak_amp]
+        t0 = float(min(credible)) if credible else float(rep[0])
         t1 = float(max(t0 + 0.05, rep[1]))
         cands: dict[int, float] = {}
         for ev in cl:
@@ -2217,6 +2316,273 @@ def _suppress_cross_stem_bleed(
     return kept
 
 
+def _transcribe_bp_exact(
+    wav_path: Path,
+    bp_model: object,
+    bp_cfg: dict[str, float],
+) -> list[tuple[float, float, int, float, object]]:
+    """Run Basic Pitch ONNX with sample-exact frame timestamps and 3-point parabolic onset peaks."""
+    from basic_pitch.constants import (
+        ANNOT_N_FRAMES,
+        AUDIO_N_SAMPLES,
+        AUDIO_SAMPLE_RATE,
+        FFT_HOP,
+    )
+    from basic_pitch.inference import no_tf_warnings, run_inference as bp_run_inference
+    from basic_pitch.note_creation import (
+        MIDI_OFFSET,
+        get_pitch_bends,
+        output_to_notes_polyphonic,
+    )
+
+    with no_tf_warnings():
+        model_output = bp_run_inference(str(wav_path), bp_model)
+
+    frames = model_output["note"]
+    onsets = model_output["onset"]
+    contours = model_output["contour"]
+    n_frames = int(onsets.shape[0])
+    if n_frames == 0:
+        return []
+
+    min_note_len = int(np.round(bp_cfg["min_ms"] / 1000.0 * (AUDIO_SAMPLE_RATE / FFT_HOP)))
+    est_notes = output_to_notes_polyphonic(
+        frames,
+        onsets,
+        onset_thresh=bp_cfg["onset"],
+        frame_thresh=bp_cfg["frame"],
+        infer_onsets=True,
+        min_note_len=min_note_len,
+        min_freq=bp_cfg["min_hz"],
+        max_freq=bp_cfg["max_hz"],
+        melodia_trick=True,
+    )
+    if not est_notes:
+        return []
+    est_notes_pb = get_pitch_bends(contours, est_notes)
+
+    # unwrap_output drops n_overlapping_frames=30 (15 front + 15 back), leaving 142 frames/chunk spaced at hop_size=36164 samples.
+    # Because get_audio_input prepends overlap_len//2 = 15*256 samples, the -15*256 prefix cancels chunk frame 15*256 identically.
+    n_olap_frames = 30
+    chunk_valid_frames = max(1, ANNOT_N_FRAMES - n_olap_frames)
+    chunk_hop_samples = AUDIO_N_SAMPLES - n_olap_frames * FFT_HOP
+    idx = np.arange(n_frames, dtype=np.float64)
+    times_s = (
+        (idx // chunk_valid_frames) * float(chunk_hop_samples)
+        + (idx % chunk_valid_frames) * float(FFT_HOP)
+    ) / float(AUDIO_SAMPLE_RATE)
+
+    calibrated_notes: list[tuple[float, float, int, float, object]] = []
+    min_onset_peak = 0.45 * float(bp_cfg["onset"])
+    for st_i, en_i, pitch_raw, amp_v, raw_pb in est_notes_pb:
+        st_clamped = max(0, min(n_frames - 1, int(st_i)))
+        en_clamped = max(st_clamped, min(n_frames - 1, int(en_i)))
+        t0 = float(times_s[st_clamped])
+        t1 = float(times_s[en_clamped])
+
+        f_idx = int(pitch_raw) - int(MIDI_OFFSET)
+        if 0 <= f_idx < onsets.shape[1] and 1 <= st_clamped <= n_frames - 2:
+            col = onsets[:, f_idx]
+            lo_k = max(1, st_clamped - 1)
+            hi_k = min(n_frames - 2, st_clamped + 1)
+            if lo_k <= hi_k:
+                k0 = lo_k + int(np.argmax(col[lo_k : hi_k + 1]))
+                y0, y1, y2 = float(col[k0 - 1]), float(col[k0]), float(col[k0 + 1])
+                denom = y0 - 2.0 * y1 + y2
+                if y1 >= min_onset_peak and y1 >= y0 and y1 >= y2 and denom < -1e-9:
+                    delta = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+                    dt_hop = 0.5 * float(times_s[min(n_frames - 1, k0 + 1)] - times_s[max(0, k0 - 1)])
+                    t0_par = max(0.0, float(times_s[k0]) + delta * dt_hop + 0.0033)
+                    t0 = t0_par
+
+        t1 = max(t0 + 0.04, t1)
+        calibrated_notes.append((max(0.0, t0), t1, int(pitch_raw), float(amp_v), raw_pb))
+    return calibrated_notes
+
+
+def _harmonic_demod_env(seg: np.ndarray, sr: int, f0_hz: float, hop: int = 64) -> np.ndarray:
+    """Compute zero-phase narrowband (f0 + 2*f0) envelope at 1.45 ms hop without cross-register bleed."""
+    if len(seg) < hop * 2 or f0_hz < 22.0 or f0_hz > sr * 0.44:
+        return np.empty(0, dtype=np.float64)
+    n = np.arange(len(seg), dtype=np.float64)
+    x = seg.astype(np.float64, copy=False)
+    win = max(96, int(round(max(0.008, 1.35 / max(f0_hz, 35.0)) * sr)))
+    # Odd symmetric boxcar via cumsum has exact zero phase delay across every frequency band
+    half_w = win // 2
+    full_w = 2 * half_w + 1
+
+    def _band_env(hz: float) -> np.ndarray:
+        if hz <= 20.0 or hz >= sr * 0.45:
+            return np.zeros(max(1, len(seg) // hop), dtype=np.float64)
+        w = 2.0 * np.pi * hz / sr
+        re = np.pad(x * np.cos(w * n), (half_w, half_w), mode="edge")
+        im = np.pad(x * np.sin(w * n), (half_w, half_w), mode="edge")
+        cs_r = np.concatenate([[0.0], np.cumsum(re)])
+        cs_i = np.concatenate([[0.0], np.cumsum(im)])
+        centres = np.arange(0, len(seg), hop, dtype=np.int64)
+        sr_m = (cs_r[centres + full_w] - cs_r[centres]) / float(full_w)
+        si_m = (cs_i[centres + full_w] - cs_i[centres]) / float(full_w)
+        return 2.0 * np.hypot(sr_m, si_m)
+
+    env1 = _band_env(f0_hz)
+    env2 = 0.70 * _band_env(2.0 * f0_hz)
+    return env1 + env2
+
+
+def _backtrack_tonal_onsets(
+    note_events: Sequence[tuple[float, float, int, float, object]],
+    stem_mono: np.ndarray,
+    sr: int,
+    role: StemRole,
+    *,
+    tonal_composite_mono: np.ndarray | None = None,
+) -> list[tuple[float, float, int, float, object]]:
+    """Recover late non-vocal tonal onsets via zero-phase narrowband f0+2*f0 perceptual rise (28% threshold, <=85ms)."""
+    if not note_events or len(stem_mono) < 512:
+        return list(note_events)
+
+    hop = 64  # 1.45 ms precision
+    fps = float(sr) / float(hop)
+    max_lookback_s = 0.085
+    rise_frac = 0.28
+    is_monophonic = role == StemRole.BASS
+    use_composite = (
+        tonal_composite_mono is not None
+        and len(tonal_composite_mono) >= len(stem_mono) // 2
+        and role in (StemRole.HARMONY_GUITAR, StemRole.HARMONY_KEYS, StemRole.OTHER)
+    )
+
+    out: list[tuple[float, float, int, float, object]] = []
+    prev_end_mono = 0.0
+    prev_end_by_pitch: dict[int, float] = {}
+    for ev in sorted(note_events, key=lambda n: (float(n[0]), int(n[2]))):
+        t0, t1, midi_p, amp_v, pb_v = float(ev[0]), float(ev[1]), int(ev[2]), float(ev[3]), ev[4]
+        prev_end = prev_end_mono if is_monophonic else prev_end_by_pitch.get(midi_p, 0.0)
+        earliest_s = max(prev_end + 0.006 if prev_end > 0.0 else 0.0, t0 - max_lookback_s)
+        if earliest_s >= t0 - 0.003:
+            out.append((t0, t1, midi_p, amp_v, pb_v))
+            prev_end_mono = max(prev_end_mono, t1)
+            prev_end_by_pitch[midi_p] = max(prev_end_by_pitch.get(midi_p, 0.0), t1)
+            continue
+
+        s0 = max(0, int(round((earliest_s - 0.015) * sr)))
+        s1 = min(len(stem_mono), int(round(min(t1, t0 + 0.075) * sr)))
+        if s1 - s0 < hop * 4:
+            out.append((t0, t1, midi_p, amp_v, pb_v))
+            prev_end_mono = max(prev_end_mono, t1)
+            prev_end_by_pitch[midi_p] = max(prev_end_by_pitch.get(midi_p, 0.0), t1)
+            continue
+
+        f0 = _midi_to_hz(float(midi_p))
+        env_s = _harmonic_demod_env(stem_mono[s0:s1], sr, f0, hop=hop)
+        k0 = max(0, min(len(env_s) - 1, int(round(((t0 * sr) - s0) / hop))))
+        k_lo = max(0, int(round(((earliest_s * sr) - s0) / hop)))
+        env_ref = env_s
+
+        if use_composite and tonal_composite_mono is not None and s1 <= len(tonal_composite_mono):
+            env_c = _harmonic_demod_env(tonal_composite_mono[s0:s1], sr, f0, hop=hop)
+            if len(env_c) == len(env_s) and k0 > k_lo + 1:
+                body_c = float(np.percentile(env_c[k0:], 85)) if k0 < len(env_c) else float(env_c[k0])
+                pre_c = float(np.min(env_c[k_lo : k0 + 1]))
+                body_s = float(np.percentile(env_s[k0:], 85)) if k0 < len(env_s) else float(env_s[k0])
+                early_s_peak = float(np.max(env_s[k_lo:k0])) if k0 > k_lo else 0.0
+                # Switch to pre-Wiener f0+2*f0 envelope when isolated stem attack was eroded relative to sustain
+                if body_c > 1e-4 and pre_c < 0.35 * body_c and (early_s_peak < 0.55 * max(body_s, 1e-6)):
+                    env_ref = env_c
+
+        if len(env_ref) < 3 or k0 <= k_lo:
+            out.append((t0, t1, midi_p, amp_v, pb_v))
+            prev_end_mono = max(prev_end_mono, t1)
+            prev_end_by_pitch[midi_p] = max(prev_end_by_pitch.get(midi_p, 0.0), t1)
+            continue
+
+        pk_r = float(np.percentile(env_ref[k0:], 85)) if k0 < len(env_ref) else float(env_ref[k0])
+        if pk_r <= 1e-6:
+            out.append((t0, t1, midi_p, amp_v, pb_v))
+            prev_end_mono = max(prev_end_mono, t1)
+            prev_end_by_pitch[midi_p] = max(prev_end_by_pitch.get(midi_p, 0.0), t1)
+            continue
+
+        pre_floor = float(np.min(env_ref[k_lo : k0 + 1]))
+        # Guard against sustained earlier resonance: only backtrack cleanly if trough dropped well below peak
+        if pre_floor > 0.55 * pk_r:
+            out.append((t0, t1, midi_p, amp_v, pb_v))
+            prev_end_mono = max(prev_end_mono, t1)
+            prev_end_by_pitch[midi_p] = max(prev_end_by_pitch.get(midi_p, 0.0), t1)
+            continue
+
+        thr = pre_floor + rise_frac * (pk_r - pre_floor)
+        best_k = k0
+        local_min = float(env_ref[k0])
+        for ki in range(k0, k_lo - 1, -1):
+            val = float(env_ref[ki])
+            if val < local_min:
+                local_min = val
+            elif val > local_min * 1.45 and local_min < 0.45 * pk_r:
+                break
+            if val < thr:
+                break
+            best_k = ki
+
+        bt_t0 = max(earliest_s, (s0 + best_k * hop) / float(sr))
+        bt_t0 = min(t0, max(0.0, bt_t0))
+        out.append((bt_t0, max(bt_t0 + 0.04, t1), midi_p, amp_v, pb_v))
+        prev_end_mono = max(prev_end_mono, t1)
+        prev_end_by_pitch[midi_p] = max(prev_end_by_pitch.get(midi_p, 0.0), t1)
+    return out
+
+
+def _reseat_early_bleed_pretriggers(
+    prepared: dict[str, tuple[np.ndarray, list[tuple[float, float, int, float, object]], bool]],
+    sr: int,
+) -> dict[str, tuple[np.ndarray, list[tuple[float, float, int, float, object]], bool]]:
+    """Re-seat early -20..-60 ms polyphonic attack triggers dominated by another stem onto sustained body."""
+    items = sorted(prepared.items())
+    out: dict[str, tuple[np.ndarray, list[tuple[float, float, int, float, object]], bool]] = {}
+    for stem_a, (mono_a, notes_a, had_raw_a) in items:
+        if stem_a in ("bass", "vocals") or not notes_a:
+            out[stem_a] = (mono_a, list(notes_a), had_raw_a)
+            continue
+        adjusted: list[tuple[float, float, int, float, object]] = []
+        for ev_a in notes_a:
+            t0, t1, pitch_a, amp_a_raw, pb_a = float(ev_a[0]), float(ev_a[1]), int(ev_a[2]), float(ev_a[3]), ev_a[4]
+            # Short <=70 ms muted staccato plucks stay completely untouched
+            if (t1 - t0) < 0.075:
+                adjusted.append(ev_a)
+                continue
+            atk_w1 = min(t1, t0 + 0.025)
+            amp_a_atk = _goertzel_tone_pair_amp(mono_a, sr, t0, atk_w1, pitch_a)
+            dom_other: tuple[np.ndarray, float] | None = None
+            for stem_b, (mono_b, notes_b, _) in items:
+                if stem_b == stem_a:
+                    continue
+                if not any(abs(int(eb[2]) - pitch_a) <= 1 and float(eb[0]) <= atk_w1 + 0.02 and float(eb[1]) >= t0 - 0.02 for eb in notes_b):
+                    continue
+                amp_b_atk = _goertzel_tone_pair_amp(mono_b, sr, t0, atk_w1, pitch_a)
+                if amp_b_atk >= _BLEED_DOMINANCE_AMP_RATIO * max(amp_a_atk, 1e-6):
+                    if dom_other is None or amp_b_atk > dom_other[1]:
+                        dom_other = (mono_b, amp_b_atk)
+
+            if dom_other is not None:
+                mono_b_dom = dom_other[0]
+                new_t0 = t0
+                for step_ms in range(15, 70, 10):
+                    cand_t = t0 + step_ms / 1000.0
+                    if t1 - cand_t < 0.045:
+                        break
+                    w_late_end = min(t1, cand_t + 0.055)
+                    a_late = _goertzel_tone_pair_amp(mono_a, sr, cand_t, w_late_end, pitch_a)
+                    b_late = _goertzel_tone_pair_amp(mono_b_dom, sr, cand_t, w_late_end, pitch_a)
+                    if b_late < _BLEED_DOMINANCE_AMP_RATIO * max(a_late, 1e-6):
+                        new_t0 = cand_t
+                        break
+                adjusted.append((new_t0, t1, pitch_a, amp_a_raw, pb_a))
+            else:
+                adjusted.append(ev_a)
+        out[stem_a] = (mono_a, adjusted, had_raw_a)
+    return out
+
+
 def extract_tonal_stems(
     tonal_wavs: dict[str, Path],
     grid: BeatGrid,
@@ -2224,9 +2590,9 @@ def extract_tonal_stems(
     bp_model: object,
     *,
     fcpe_pt_path: Path | None = None,
+    tonal_composite_path: Path | None = None,
 ) -> tuple[list[dict], dict[str, dict[str, tuple[float, float, float]]]]:
     """Run role-tuned Basic Pitch ONNX transcription into polyphonic/monophonic contour IR."""
-    from basic_pitch.inference import predict as bp_predict
 
     role_map = {
         "bass": ("bass_1", StemRole.BASS, (28, 52), {"onset": 0.50, "frame": 0.35, "min_ms": 70.0, "min_hz": 28.0, "max_hz": 330.0}),
@@ -2237,6 +2603,14 @@ def extract_tonal_stems(
     }
 
     sr = 44100
+    tonal_composite_mono: np.ndarray | None = None
+    if tonal_composite_path is not None and tonal_composite_path.is_file():
+        cdata, c_sr = sf.read(tonal_composite_path, dtype="float32")
+        c_mono = np.mean(cdata, axis=1) if cdata.ndim > 1 else cdata
+        if c_sr != sr:
+            c_mono = librosa.resample(c_mono, orig_sr=c_sr, target_sr=sr)
+        tonal_composite_mono = c_mono
+
     loaded_tonal: dict[str, tuple[Path, np.ndarray, float, float]] = {}
     for stem_key, wav_path in sorted(tonal_wavs.items()):
         if stem_key not in role_map or not wav_path.is_file():
@@ -2265,16 +2639,7 @@ def extract_tonal_stems(
             continue
 
         _, role, _, bp_cfg = role_map[stem_key]
-        _, _, raw_notes = bp_predict(
-            str(wav_path),
-            model_or_model_path=bp_model,
-            onset_threshold=bp_cfg["onset"],
-            frame_threshold=bp_cfg["frame"],
-            minimum_note_length=bp_cfg["min_ms"],
-            minimum_frequency=bp_cfg["min_hz"],
-            maximum_frequency=bp_cfg["max_hz"],
-            midi_tempo=grid.median_bpm,
-        )
+        raw_notes = _transcribe_bp_exact(wav_path, bp_model, bp_cfg)
         note_events = [
             ev
             for ev in raw_notes
@@ -2295,6 +2660,14 @@ def extract_tonal_stems(
                 note_events = _backtrack_vocal_onsets(
                     note_events, v_bp_rms, v_hf_rms, v_fps, fcpe_ts, fcpe_hz, fcpe_voiced
                 )
+        if role != StemRole.VOCAL_MELODY and note_events:
+            note_events = _backtrack_tonal_onsets(
+                note_events,
+                mono,
+                sr,
+                role,
+                tonal_composite_mono=tonal_composite_mono,
+            )
 
         sorted_notes = sorted(note_events, key=lambda n: (float(n[0]), int(n[2])))
         # Coalesce micro-split same-pitch vibrato/sustain fragments (< 25 ms gap on same pitch)
@@ -2312,6 +2685,7 @@ def extract_tonal_stems(
             merged_notes.append((t0, t1, p_raw, amp_v, pb_v))
         prepared_stems[stem_key] = (mono, merged_notes, len(raw_notes) > 0)
 
+    prepared_stems = _reseat_early_bleed_pretriggers(prepared_stems, sr)
     filtered_notes_map = _suppress_cross_stem_bleed(prepared_stems, sr)
 
     raw_stems: list[dict] = []

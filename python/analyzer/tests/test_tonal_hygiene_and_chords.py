@@ -209,3 +209,138 @@ def test_harmonic_grid_frame0_alignment_and_chromatic_vocal_exclusion(tmp_path: 
         assert abs(ev.beat - 1.0) < 1e-4, f"expected chord start beat=1.0, got {ev.beat}: {ev}"
         assert ev.degree == exp_deg and ev.accidental == 0, ev
         assert ev.quality == exp_q, ev
+
+
+def test_basic_pitch_sample_exact_clock_eliminates_chunk_sawtooth(tmp_path: Path) -> None:
+    """Verify 46s multi-chunk tonal sequence shows <= 2.2 ms onset jitter (no 18 ms chunk sawtooth)."""
+    manifest = verify_local_models(DEFAULT_MODELS_DIR)
+    from basic_pitch.inference import Model as BPModel
+
+    sr = 44100
+    dur = 46.0
+    n_tot = int(sr * dur)
+    audio = np.zeros(n_tot, dtype=np.float32)
+    gts = np.arange(0.5, 45.0, 1.0)
+    for t0 in gts:
+        s0 = int(round(t0 * sr))
+        nl = int(0.32 * sr)
+        tt = np.arange(nl, dtype=np.float32) / sr
+        env = np.minimum(1.0, tt / 0.002) * np.exp(-tt / 0.16)
+        audio[s0 : s0 + nl] += 0.35 * env * np.sin(2.0 * np.pi * 261.6256 * tt)
+
+    wav = tmp_path / "guitar_46s.wav"
+    sf.write(wav, np.stack([audio, audio], axis=1), sr, subtype="FLOAT")
+    beats = np.arange(0.0, dur + 0.5, 0.5)
+    grid = BeatGrid(
+        beats=beats,
+        downbeats=beats[::4],
+        bar_starts=beats[::4],
+        time_sig=(4, 4),
+        median_bpm=120.0,
+        tempo_stability=1.0,
+        total_bars=int(dur // 2),
+        beat_times_sec=beats,
+    )
+    bp_model = BPModel(manifest["basic_pitch"]["onnx"])
+    stems, _ = extract_tonal_stems({"guitar": wav}, grid, [("verse_1", 0.0, dur)], bp_model)
+    gtr = next(s for s in stems if s["id"] == "guitar_1")
+    times = np.asarray(
+        [((ev.bar - 1) * 4 + (ev.beat_pos - 1.0 + ev.microtiming_ratio)) * 0.5 for ev in gtr["events"]],
+        dtype=np.float64,
+    )
+    assert len(times) >= 40
+    errs_ms = np.asarray([(t - gts[np.argmin(np.abs(gts - t))]) * 1000.0 for t in times])
+    std_ms = float(np.std(errs_ms))
+    max_abs = float(np.max(np.abs(errs_ms)))
+    assert std_ms <= 2.2, f"expected <= 2.2ms std (sawtooth eliminated), got {std_ms:.2f}ms"
+    assert max_abs <= 6.5, f"expected <= 6.5ms max error across chunks, got {max_abs:.2f}ms"
+
+
+def test_perceptual_backtrack_prewiener_and_staccato_safe_bleed_reseat(tmp_path: Path) -> None:
+    """Verify pre-Wiener backtracking fixes eroded attacks, staccato plucks survive, and bleed spikes re-seat."""
+    manifest = verify_local_models(DEFAULT_MODELS_DIR)
+    from basic_pitch.inference import Model as BPModel
+
+    sr = 44100
+    dur = 6.5
+    n_tot = int(sr * dur)
+    comp = np.zeros(n_tot, dtype=np.float32)
+    other = np.zeros(n_tot, dtype=np.float32)
+    piano = np.zeros(n_tot, dtype=np.float32)
+    guitar = np.zeros(n_tot, dtype=np.float32)
+
+    # 1. `other` note at t=1.000s whose 0..32ms attack exists in pre-Wiener `comp` but was eroded in `other`
+    for t_note in (1.0, 2.0):
+        i0, nl = int(t_note * sr), int(0.55 * sr)
+        tt = np.arange(nl, dtype=np.float32) / sr
+        env = np.minimum(1.0, tt / 0.004) * np.exp(-tt / 0.35)
+        w = (0.36 * env * (np.sin(2 * np.pi * 261.6256 * tt) + 0.4 * np.sin(2 * np.pi * 523.251 * tt))).astype(np.float32)
+        comp[i0 : i0 + nl] += w
+        w_eroded = w.copy()
+        w_eroded[: int(0.032 * sr)] *= 0.04  # wipe first 32ms attack in separated `other`
+        other[i0 : i0 + nl] += w_eroded
+
+    # 2. `piano` at t=3.500s leaks -40ms bleed spike before real `guitar` body arrives at t=3.545s
+    pi0, pnl = int(3.50 * sr), int(0.90 * sr)
+    piano_c4 = _synth_harmonic_note(pnl, sr, 261.6256, 0.38, (1.0, 0.5, 0.2))
+    piano[pi0 : pi0 + pnl] += piano_c4
+    # Inject small early bleed spike on guitar at t=3.500..3.525 (-14 dB vs piano), then true guitar sustain from 3.545..4.40
+    gi_bleed = int(0.025 * sr)
+    guitar[pi0 : pi0 + gi_bleed] += piano_c4[:gi_bleed] * float(10.0 ** (-14.0 / 20.0))
+    gi_real = int(3.545 * sr)
+    gi_n = int(0.80 * sr)
+    guitar[gi_real : gi_real + gi_n] += _synth_harmonic_note(gi_n, sr, 329.6276, 0.36, (1.0, 0.5, 0.2))
+    # Plus add genuine E4 sustain at 3.545 overlapping bleed pitch E4 so bleed-domination test checks pitch E4 vs piano E4
+    piano_e4 = _synth_harmonic_note(pnl, sr, 329.6276, 0.38, (1.0, 0.5, 0.2))
+    piano[pi0 : pi0 + pnl] += piano_e4
+    guitar[pi0 : pi0 + gi_bleed] += piano_e4[:gi_bleed] * float(10.0 ** (-14.0 / 20.0))
+
+    # 3. Genuine short 42ms muted funk guitar scratch at t=5.000s (no other stem present -> must survive!)
+    si0, snl = int(5.00 * sr), int(0.042 * sr)
+    # Basic pitch minimum_note_length=55ms requires ~60ms energy tail -> use 62ms short staccato pluck
+    snl = int(0.062 * sr)
+    guitar[si0 : si0 + snl] += _synth_harmonic_note(snl, sr, 440.0, 0.42, (1.0, 0.6, 0.3))
+
+    comp_wav = tmp_path / "comp.wav"
+    other_wav = tmp_path / "other.wav"
+    piano_wav = tmp_path / "piano.wav"
+    guitar_wav = tmp_path / "guitar.wav"
+    sf.write(comp_wav, comp, sr, subtype="FLOAT")
+    sf.write(other_wav, other, sr, subtype="FLOAT")
+    sf.write(piano_wav, piano, sr, subtype="FLOAT")
+    sf.write(guitar_wav, guitar, sr, subtype="FLOAT")
+
+    beats = np.arange(0.0, dur + 0.5, 0.5)
+    grid = BeatGrid(
+        beats=beats,
+        downbeats=beats[::4],
+        bar_starts=beats[::4],
+        time_sig=(4, 4),
+        median_bpm=120.0,
+        tempo_stability=1.0,
+        total_bars=4,
+        beat_times_sec=beats,
+    )
+    bp_model = BPModel(manifest["basic_pitch"]["onnx"])
+    stems, _ = extract_tonal_stems(
+        {"other": other_wav, "piano": piano_wav, "guitar": guitar_wav},
+        grid,
+        [("verse_1", 0.0, dur)],
+        bp_model,
+        tonal_composite_path=comp_wav,
+    )
+    other_st = next(s for s in stems if s["id"] == "other_1")
+    guitar_st = next(s for s in stems if s["id"] == "guitar_1")
+    o_times = [((ev.bar - 1) * 4 + (ev.beat_pos - 1.0 + ev.microtiming_ratio)) * 0.5 for ev in other_st["events"]]
+    g_notes = _reconstruct_stem_pitches(guitar_st)
+
+    # Eroded `other` notes at 1.0s and 2.0s should recover cleanly via pre-Wiener `comp` within +-12 ms
+    assert any(abs(t - 1.0) <= 0.012 for t in o_times), f"other t=1.0s not recovered: {o_times}"
+    assert any(abs(t - 2.0) <= 0.012 for t in o_times), f"other t=2.0s not recovered: {o_times}"
+    # True E4 guitar note near 3.545s should survive without triggering early on 3.500s bleed
+    e4_times = [t for t, p in g_notes if 63 <= p <= 65]
+    assert any(3.52 <= t <= 3.60 for t in e4_times), f"expected re-seated guitar E4 near 3.545s, got {g_notes}"
+    # Genuine short A4 staccato pluck near 5.00s must survive
+    assert any(abs(t - 5.0) <= 0.05 and 68 <= p <= 70 for t, p in g_notes), (
+        f"expected short staccato guitar A4 preserved, got {g_notes}"
+    )

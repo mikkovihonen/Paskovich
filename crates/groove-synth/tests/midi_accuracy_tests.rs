@@ -1117,3 +1117,184 @@ fn conservatory_vocal_asymmetric_latency_bias_pulls_late_vocals_back_onto_beat()
         );
     }
 }
+
+#[test]
+fn grid_snap_eliminates_deadband_inversion_and_widens_non_vocal_bias() {
+    let mut bp = build_jazz_drift_test_blueprint(DisciplineMode::Conservatory);
+    bp.source_meta.median_bpm = 120.0;
+    bp.generation_recipe.target_bpm = 120.0;
+    bp.tempo_map = vec![TempoPoint {
+        bar: 1,
+        beat: 1.0,
+        time_sec: 0.0,
+        bpm: 120.0,
+        time_sig: [4, 4],
+    }];
+    bp.generation_recipe.groove_fidelity = 0.90;
+    bp.generation_recipe.target_track_count = 4;
+
+    // 1. Sub-deadband opposite-sign drift: drums @ -0.015 beats, guitar @ +0.009 beats (|rel| = 0.024 < 0.025)
+    let kick_evs: Vec<RhythmicEvent> = [1.0_f64, 2.0, 3.0, 4.0]
+        .iter()
+        .map(|&b| {
+            let mut ev = make_test_ev(1, b, 0.5, 112, 0.95, None, Some(0.0), None);
+            ev.microtiming_ratio = -0.015;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                ev.tick_in_bar = ((b - 1.0 - 0.015).max(0.0) * 960.0).round() as u32;
+            }
+            ev
+        })
+        .collect();
+    let gtr_evs: Vec<RhythmicEvent> = [1_u32, 2, 3, 4]
+        .iter()
+        .map(|&b| make_test_ev(1, f64::from(b) + 0.009, 0.5, 96, 0.90, Some(0), Some(0.45), Some(b)))
+        .collect();
+    bp.stems = vec![
+        Stem {
+            id: "kick_1".into(),
+            role: StemRole::DrumKick,
+            domain: StemDomain::Percussive,
+            overall_energy: 0.9,
+            energy_tier: EnergyTier::High,
+            peak_section_id: "verse_1".into(),
+            register_midi_low: 36,
+            register_midi_high: 36,
+            robust_register_low: 36,
+            robust_register_high: 36,
+            swing_ratio: 0.5,
+            events: kick_evs,
+        },
+        Stem {
+            id: "guitar_1".into(),
+            role: StemRole::HarmonyGuitar,
+            domain: StemDomain::Tonal,
+            overall_energy: 0.85,
+            energy_tier: EnergyTier::High,
+            peak_section_id: "verse_1".into(),
+            register_midi_low: 48,
+            register_midi_high: 72,
+            robust_register_low: 48,
+            robust_register_high: 72,
+            swing_ratio: 0.5,
+            events: gtr_evs,
+        },
+    ];
+    bp.sections[0].per_stem_energy.clear();
+    bp.sections[0].per_stem_energy.insert("kick_1".into(), 0.9);
+    bp.sections[0].per_stem_energy.insert("guitar_1".into(), 0.85);
+
+    let arr = compile_arrangement(&bp, &[]).expect("deadband removal compile");
+    let drums = arr.tracks.iter().find(|t| t.is_drum).unwrap();
+    let gtr = arr.tracks.iter().find(|t| t.role_label == "Harmony_Guitar").unwrap();
+    assert_eq!(drums.notes.len(), 4);
+    assert_eq!(gtr.notes.len(), 4);
+    for (dn, gn) in drums.notes.iter().zip(gtr.notes.iter()) {
+        assert!(
+            dn.start_tick.abs_diff(gn.start_tick) <= 6,
+            "drums ({}) and guitar ({}) must converge on grid rather than diverging",
+            dn.start_tick,
+            gn.start_tick
+        );
+    }
+
+    // 2. Non-vocal tonal lag +0.13 beats must pull cleanly inside [0.11..0.16] just like vocals
+    let late_keys: Vec<RhythmicEvent> = [1.0, 2.0, 3.0, 4.0]
+        .iter()
+        .map(|&b| make_test_ev(1, b + 0.13, 0.5, 96, 0.90, Some(0), Some(0.5), None))
+        .collect();
+    let mut keys_stem = bp.stems[1].clone();
+    keys_stem.id = "keys_1".into();
+    keys_stem.role = StemRole::HarmonyKeys;
+    keys_stem.events = late_keys;
+    let bias_k = groove_synth::grid_snap::estimate_stem_downbeat_bias_beats(&keys_stem);
+    assert!((bias_k - 0.13).abs() <= 0.015, "expected non-vocal bias ~+0.13, got {bias_k}");
+}
+
+fn pocket_stem(id: &str, role: StemRole, domain: StemDomain, lo: u8, hi: u8, events: Vec<RhythmicEvent>) -> Stem {
+    Stem {
+        id: id.into(),
+        role,
+        domain,
+        overall_energy: 0.85,
+        energy_tier: EnergyTier::High,
+        peak_section_id: "verse_1".into(),
+        register_midi_low: lo,
+        register_midi_high: hi,
+        robust_register_low: lo,
+        robust_register_high: hi,
+        swing_ratio: 0.5,
+        events,
+    }
+}
+
+#[test]
+fn rhythm_section_locks_2_and_4_backbeats_with_kick_snare_priority_and_min_tick_chord_head() {
+    let mut bp = build_jazz_drift_test_blueprint(DisciplineMode::Conservatory);
+    bp.source_meta.median_bpm = 120.0;
+    bp.generation_recipe.target_bpm = 120.0;
+    bp.tempo_map = vec![TempoPoint { bar: 1, beat: 1.0, time_sec: 0.0, bpm: 120.0, time_sig: [4, 4] }];
+    bp.generation_recipe.groove_fidelity = 0.95;
+    bp.generation_recipe.target_track_count = 8;
+
+    let kick_evs = [1.0, 3.0].into_iter().flat_map(|b| [1_u32, 2].map(move |bar| (bar, b)))
+        .map(|(bar, b)| make_test_ev(bar, b, 0.5, 118, 0.96, None, None, None))
+        .collect();
+    let snare_evs = vec![
+        make_test_ev(1, 2.045, 0.5, 116, 0.95, None, None, None),
+        make_test_ev(1, 4.045, 0.5, 116, 0.95, None, None, None),
+    ];
+    let hh_evs = vec![
+        make_test_ev(1, 1.0, 0.25, 85, 0.90, None, None, None),
+        make_test_ev(1, 2.0, 0.25, 85, 0.90, None, None, None),
+    ];
+    let gtr_evs = vec![
+        make_test_ev(1, 1.025, 0.75, 92, 0.90, None, Some(0.25), Some(55)),
+        make_test_ev(1, 1.0, 0.75, 96, 0.92, None, Some(0.75), Some(55)),
+        make_test_ev(1, 2.0, 0.75, 96, 0.92, None, Some(0.50), None),
+    ];
+    let voc_evs = (1..=4)
+        .map(|b| make_test_ev(1, f64::from(b), 0.75, 96, 0.90, None, Some(0.5), None))
+        .collect();
+
+    bp.stems = vec![
+        pocket_stem("kick_1", StemRole::DrumKick, StemDomain::Percussive, 36, 36, kick_evs),
+        pocket_stem("snare_1", StemRole::DrumSnare, StemDomain::Percussive, 38, 38, snare_evs),
+        pocket_stem("hh_1", StemRole::DrumClosedHh, StemDomain::Percussive, 42, 42, hh_evs),
+        pocket_stem("guitar_1", StemRole::HarmonyGuitar, StemDomain::Tonal, 48, 72, gtr_evs),
+        pocket_stem("vocals_1", StemRole::VocalMelody, StemDomain::Tonal, 60, 79, voc_evs),
+    ];
+    bp.sections[0].per_stem_energy = bp.stems.iter().map(|s| (s.id.clone(), s.overall_energy)).collect();
+
+    let arr = compile_arrangement(&bp, &[]).expect("2&4 pocket + min-tick chord compile");
+    let drums = arr.tracks.iter().find(|t| t.is_drum).unwrap();
+    let gtr = arr.tracks.iter().find(|t| t.role_label == "Harmony_Guitar").unwrap();
+    let voc = arr
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Vocal_Melody" || t.role_label == "Lead_Melody")
+        .unwrap();
+
+    let snare_b2 = drums.notes.iter().find(|n| n.pitch == 38 && n.start_tick > 480 && n.start_tick < 1500).unwrap().start_tick;
+    assert!(snare_b2 >= 980, "expected snare beat 2 residual visibly > 980, got {snare_b2}");
+
+    let gtr_b2 = gtr.notes.iter().find(|n| n.start_tick > 480).unwrap().start_tick;
+    assert!(
+        gtr_b2.abs_diff(snare_b2) < gtr_b2.abs_diff(960),
+        "expected rhythm-section guitar b2 ({gtr_b2}) pulled toward snare_b2 ({snare_b2}) over hi-hat (960)"
+    );
+
+    let voc_b2 = voc.notes.iter().find(|n| n.start_tick > 480 && n.start_tick < 1500).unwrap().start_tick;
+    assert!(
+        voc_b2.abs_diff(960) <= 6,
+        "expected VocalMelody beat 2 ({voc_b2}) free of hard 2&4 snare pull ({snare_b2})"
+    );
+
+    let mut b1_starts: Vec<u64> = gtr.notes.iter().filter(|n| n.start_tick < 200).map(|n| n.start_tick).collect();
+    b1_starts.sort_unstable();
+    assert_eq!(b1_starts.len(), 2);
+    assert!(
+        b1_starts[1] > b1_starts[0],
+        "expected earliest top-note chord head preserved before delayed bottom voice: {b1_starts:?}"
+    );
+}

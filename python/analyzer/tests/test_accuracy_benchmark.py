@@ -497,3 +497,165 @@ def test_benchmark_gmd_drum_baseline_and_pitch_bend_audit(tmp_path: Path) -> Non
         tr.append(mido.Message("note_off", note=36, velocity=0, time=240))
         mid.save(mid_p)
         assert len(parse_gmd_midi_events(mid_p)) == 1
+
+
+def _blueprint_event_sec(bp: object, ev: object) -> float:
+    """Convert SongBlueprint event `(bar, beat_pos, micro)` into seconds on Bar-1-Beat-1 clock."""
+    tmap = sorted(bp.tempo_map, key=lambda tp: (tp.bar, tp.beat))
+    idx = 0
+    for i, tp in enumerate(tmap):
+        if tp.bar <= ev.bar:
+            idx = i
+        else:
+            break
+    tp = tmap[idx]
+    sig_num, sig_den = tp.time_sig
+    beat_sec = (60.0 / float(tp.bpm)) * (4.0 / float(max(1, sig_den)))
+    return float(tp.time_sec) + ((ev.bar - tp.bar) * sig_num + (ev.beat_pos - tp.beat + ev.microtiming_ratio)) * beat_sec
+
+
+def test_ensemble_drum_tonal_sync_and_stemgmd_timing_benchmark(tmp_path: Path) -> None:
+    """Phase D gate: measure end-to-end drum vs tonal synchronization on 20ms-attack mix and StemGMD."""
+    import torch
+
+    from groove_analyzer.pipeline import _project_guitar_piano_residual, _track_beats_beat_this
+
+    # 1. Verify _project_guitar_piano_residual preserves 0..15ms attack energy under 6s spike interference
+    n_s = int(1.0 * SR)
+    t_ax = np.arange(n_s, dtype=np.float32) / SR
+    burst = np.zeros(n_s, dtype=np.float32)
+    s0 = int(0.25 * SR)
+    bn = int(0.35 * SR)
+    tt = np.arange(bn, dtype=np.float32) / SR
+    env = np.minimum(1.0, tt / 0.002) * np.exp(-tt / 0.25)
+    burst[s0 : s0 + bn] = 0.45 * env * np.sin(2.0 * np.pi * 261.6256 * tt)
+    # Simulate htdemucs_6s splitting first 14ms of attack into guitar_6s while body lives in other_6s
+    atk_n = int(0.014 * SR)
+    other_6s = burst.copy()
+    guitar_6s = np.zeros_like(burst)
+    guitar_6s[s0 : s0 + atk_n] = burst[s0 : s0 + atk_n]
+    other_6s[s0 : s0 + atk_n] *= 0.08
+    piano_6s = np.zeros_like(burst)
+    st2 = lambda a: torch.from_numpy(np.stack([a, a], axis=0))
+    _, _, o_out = _project_guitar_piano_residual(st2(burst), st2(other_6s), st2(guitar_6s), st2(piano_6s))
+    o_mono = o_out.mean(dim=0).numpy()
+    atk_rms = float(np.sqrt(np.mean(np.square(o_mono[s0 : s0 + atk_n]))))
+    body_rms = float(np.sqrt(np.mean(np.square(o_mono[s0 + atk_n : s0 + int(0.07 * SR)]))))
+    assert atk_rms / max(body_rms, 1e-6) >= 0.45, f"Wiener hollowed attack ratio={atk_rms / max(body_rms, 1e-6):.3f}"
+
+    # 2. Full-band 124 BPM 20ms-attack sync mix (drums + bass + piano + guitar + pad)
+    rng = np.random.default_rng(2026)
+    dur = 16.0
+    n_tot = int(dur * SR)
+    mix = np.zeros(n_tot, dtype=np.float32)
+    beat_dt = 60.0 / 124.0
+    kick_w = _synth_kick()
+    snare_w = _synth_snare(rng)
+    hh_w = _synth_closed_hh(rng)
+
+    gt_drums: list[float] = []
+    gt_bass: list[float] = []
+    gt_harm: list[float] = []
+    bi = 0
+    while bi * beat_dt < dur - 0.15:
+        t0 = bi * beat_dt
+        if bi % 2 == 0:
+            _place(mix, kick_w, t0)
+            gt_drums.append(t0)
+        else:
+            _place(mix, snare_w, t0)
+            gt_drums.append(t0)
+        _place(mix, hh_w, t0)
+        _place(mix, hh_w, t0 + 0.5 * beat_dt)
+        bass_m = 36 if (bi // 4) % 2 == 0 else 41
+        _place(mix, _synth_harmonic_note(bass_m, 0.36, amp=0.36), t0)
+        gt_bass.append(t0)
+        if bi % 2 == 0:
+            for p_m in (60, 64, 67):
+                _place(mix, _synth_harmonic_note(p_m, 0.65, amp=0.14), t0)
+            gt_harm.append(t0)
+        bi += 1
+
+    mix_p = tmp_path / "sync_124_mix.wav"
+    sf.write(mix_p, np.stack([mix, mix], axis=1), SR, subtype="FLOAT")
+    bp = run_analysis(mix_p, tmp_path / "sync_124.json", fast_mode=False)
+
+    drum_t = [_blueprint_event_sec(bp, ev) for st in bp.stems if st.role.value in ("drum_kick", "drum_snare") for ev in st.events]
+    bass_t = [_blueprint_event_sec(bp, ev) for st in bp.stems if st.role.value == "bass" for ev in st.events]
+    harm_t = [_blueprint_event_sec(bp, ev) for st in bp.stems if st.role.value in ("harmony_keys", "harmony_guitar", "other") for ev in st.events]
+    assert len(drum_t) >= 12 and len(bass_t) >= 8 and len(harm_t) >= 6
+
+    d_err = [abs(t - min(gt_drums, key=lambda g: abs(g - t))) * 1000.0 for t in drum_t]
+    b_err = [abs(t - min(gt_bass, key=lambda g: abs(g - t))) * 1000.0 for t in bass_t]
+    h_err = [abs(t - min(gt_harm, key=lambda g: abs(g - t))) * 1000.0 for t in harm_t]
+    print(f"[bench] 124bpm sync mix med errs (ms): drums={np.median(d_err):.2f} bass={np.median(b_err):.2f} harm={np.median(h_err):.2f}")
+    assert float(np.median(d_err)) <= 5.0
+    assert float(np.median(b_err)) <= 10.0
+    assert float(np.median(h_err)) <= 12.0
+
+    # 3. External StemGMD full-band rubato + drum/tonal sync verification (when backup SSD is mounted)
+    stemgmd_root = Path("/Volumes/Backup/paskovich/StemGMD")
+    if (stemgmd_root / "groove" / "info.csv").is_file() and (stemgmd_root / "StemGMD" / "audio").is_dir():
+        import sys
+
+        sys.path.insert(0, str(REPO_ROOT / "python" / "drum_trainer" / "src"))
+        from drum_trainer.gmd_labels import index_stemgmd_midi_pairs, parse_gmd_midi_events
+        from groove_analyzer.drum_transcriber import DrumTranscriber
+
+        manifest = verify_local_models(DEFAULT_MODELS_DIR)
+        dt_model = DrumTranscriber(Path(manifest["drum_transcriber"]["ckpt"]), Path(manifest["drum_transcriber"]["config"]))
+        sess = next(p for p in index_stemgmd_midi_pairs(stemgmd_root, split="val") if p.kit == "roots")
+        dur_cap = 16.0
+        n_samp = int(dur_cap * SR)
+        stem_bufs = {}
+        for piece, ppath in sess.stems.items():
+            arr, _ = sf.read(ppath, dtype="float32")
+            stem_bufs[piece] = arr[:n_samp, :2].T if arr.ndim > 1 else np.stack([arr[:n_samp], arr[:n_samp]])
+        min_l = min(v.shape[1] for v in stem_bufs.values())
+        d_mix = np.sum([v[:, :min_l] for v in stem_bufs.values()], axis=0)
+        d_mix = d_mix * (0.65 / max(float(np.max(np.abs(d_mix))), 1e-6))
+
+        gt_evs = parse_gmd_midi_events(sess.midi_path, max_duration_sec=min_l / float(SR))
+        gt_ks = np.asarray([e.time_sec for e in gt_evs if e.role in ("drum_kick", "drum_snare")], dtype=np.float64)
+
+        nhits = dt_model.transcribe(torch.from_numpy(d_mix))
+        d_wav = tmp_path / f"{sess.take_name}_drums.wav"
+        sf.write(d_wav, d_mix.T, SR, subtype="FLOAT")
+
+        # Lock bass + piano comping directly onto the human drummer's own tracked pocket beats
+        # so tonal sync error measures true ML pipeline lag rather than click-vs-human expression.
+        anc_pre: list[float] = []
+        b_pre, _ = _track_beats_beat_this(d_wav, manifest, drums_wav_path=d_wav, neural_drum_hits=nhits, anchor_times_out=anc_pre)
+        pre_errs = [abs(float(bt) - float(gt_ks[int(np.argmin(np.abs(gt_ks - bt)))])) * 1000.0 for bt in b_pre if len(gt_ks) > 0]
+        assert float(np.median(pre_errs)) <= 5.0, f"StemGMD beat tracker median error {np.median(pre_errs):.2f}ms > 5ms"
+
+        mix_full = d_mix.mean(axis=0).copy()
+        gt_tonal = [float(bt) for bt in b_pre if bt < (min_l / float(SR)) - 0.35]
+        for k_i, tc in enumerate(gt_tonal):
+            _place(mix_full, _synth_harmonic_note(36 if k_i % 4 < 2 else 41, 0.30, amp=0.28), tc)
+            if k_i % 2 == 0:
+                for cm in (60, 64, 67):
+                    _place(mix_full, _synth_harmonic_note(cm, 0.45, amp=0.11), tc)
+        mix_full = mix_full * (0.85 / max(float(np.max(np.abs(mix_full))), 1e-6))
+        full_wav = tmp_path / f"{sess.take_name}_full.wav"
+        sf.write(full_wav, np.stack([mix_full, mix_full], axis=1), SR, subtype="FLOAT")
+
+        anc_out: list[float] = []
+        b_s, db_s = _track_beats_beat_this(full_wav, manifest, drums_wav_path=d_wav, neural_drum_hits=nhits, anchor_times_out=anc_out)
+        raw_errs = [abs(float(bt) - float(gt_ks[int(np.argmin(np.abs(gt_ks - bt)))])) * 1000.0 for bt in b_s if len(gt_ks) > 0]
+        gmd_grid, gmd_tmap = build_beat_grid(b_s, db_s, min_l / float(SR), drum_anchor_times=anc_out)
+        med_raw = float(np.median(raw_errs))
+        max_bpm = max(tp.bpm for tp in gmd_tmap)
+        print(f"[bench] StemGMD {sess.take_name} (bpm={sess.bpm}) raw_beat med_err={med_raw:.2f}ms tempo_pts={len(gmd_tmap)} max_tmap_bpm={max_bpm:.2f}")
+        assert med_raw <= 5.0, f"StemGMD neural-locked beat tracker error {med_raw:.2f}ms > 5.0ms"
+        assert max_bpm <= 1.15 * sess.bpm, f"partial tail bar spiked BPM to {max_bpm:.2f}"
+
+        bp_gmd = run_analysis(full_wav, tmp_path / f"{sess.take_name}.json", fast_mode=False)
+        origin = float(gmd_grid.beat_times_sec[0]) if len(gmd_grid.beat_times_sec) > 0 else 0.0
+        g_bass = [origin + _blueprint_event_sec(bp_gmd, ev) for st in bp_gmd.stems if st.role.value == "bass" for ev in st.events]
+        g_harm = [origin + _blueprint_event_sec(bp_gmd, ev) for st in bp_gmd.stems if st.role.value in ("harmony_keys", "harmony_guitar", "other") for ev in st.events]
+        gb_err = [abs(t - min(gt_tonal, key=lambda g: abs(g - t))) * 1000.0 for t in g_bass]
+        gh_err = [abs(t - min(gt_tonal, key=lambda g: abs(g - t))) * 1000.0 for t in g_harm]
+        print(f"[bench] StemGMD full-mix bass med_err={np.median(gb_err):.2f}ms harm med_err={np.median(gh_err):.2f}ms")
+        assert float(np.median(gb_err)) <= 10.0
+        assert float(np.median(gh_err)) <= 12.0

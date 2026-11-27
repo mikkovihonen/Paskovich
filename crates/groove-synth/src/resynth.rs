@@ -1213,7 +1213,11 @@ fn synth_single_harmony_group(
             .then_with(|| b.event.velocity.cmp(&a.event.velocity))
     });
 
-    let start_tick = group[0].start_tick;
+    let start_tick = group
+        .iter()
+        .map(|item| item.start_tick)
+        .min()
+        .unwrap_or(group[0].start_tick);
     let dir = env.dir_ctx.resolve(start_tick);
     let chord = chord_at_tick(env.chords, start_tick);
     let sec_e = section_energy_for_tick(env.sections, env.blueprint, &stem.id, start_tick);
