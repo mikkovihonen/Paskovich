@@ -49,6 +49,7 @@ pub struct EnsembleGridContext {
     pub drum_bias_beats: f64,
     pub drum_beat_grids: BTreeMap<u32, SubGrid>,
     pub drum_anchors_by_bar: BTreeMap<u32, Vec<DrumAnchorPoint>>,
+    pub bar_beat_offsets: Vec<u32>,
 }
 
 /// Effective continuous position inside 1-based bar (`0.0 = beat 1.0`) preserving 960-PPQN precision
@@ -74,6 +75,36 @@ pub fn effective_beat_ms(blueprint: &SongBlueprint, timing: &TimingMap, bar: u32
     let quarter_bpm = timing.effective_bpm_at_bar(blueprint, bar).clamp(20.0, 300.0);
     let quarter_ms = 60_000.0 / quarter_bpm;
     quarter_ms * (4.0 / f64::from(sig[1].max(1)))
+}
+
+fn precompute_bar_beat_offsets(timing: &TimingMap, max_bar: u32) -> Vec<u32> {
+    let n = max_bar.max(1);
+    let mut offsets = Vec::with_capacity(usize::try_from(n).unwrap_or(256));
+    let mut total = 0u32;
+    for b in 1..=n {
+        offsets.push(total);
+        total = total.saturating_add(u32::from(timing.time_sig_at_bar(b)[0].max(1)));
+    }
+    offsets
+}
+
+fn lookup_bar_beat_offset(offsets: &[u32], timing: &TimingMap, bar: u32) -> u32 {
+    if bar <= 1 {
+        return 0;
+    }
+    let idx = usize::try_from(bar - 1).unwrap_or(0);
+    if let Some(&off) = offsets.get(idx) {
+        return off;
+    }
+    let Some(&last_off) = offsets.last() else {
+        return bar_beat_offset(timing, bar);
+    };
+    let mut total = last_off;
+    let start_b = u32::try_from(offsets.len()).unwrap_or(1);
+    for b in start_b..bar {
+        total = total.saturating_add(u32::from(timing.time_sig_at_bar(b)[0].max(1)));
+    }
+    total
 }
 
 fn bar_beat_offset(timing: &TimingMap, bar: u32) -> u32 {
@@ -274,10 +305,10 @@ fn grid_points_for_subgrid(sub: SubGrid, swing_ratio: f64, is_straight_override:
         0.75
     };
     match sub {
-        SubGrid::Eighth => vec![0.0, off8],
-        SubGrid::Sixteenth => vec![0.0, 0.25, off8, s4],
-        SubGrid::Triplet => vec![0.0, 1.0 / 3.0, 2.0 / 3.0],
-        SubGrid::ThirtySecond => vec![0.0, 0.125, 0.25, 0.375, off8, 0.625, s4, 0.875],
+        SubGrid::Eighth => vec![0.0, off8, 1.0],
+        SubGrid::Sixteenth => vec![0.0, 0.25, off8, s4, 1.0],
+        SubGrid::Triplet => vec![0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0],
+        SubGrid::ThirtySecond => vec![0.0, 0.125, 0.25, 0.375, off8, 0.625, s4, 0.875, 1.0],
     }
 }
 
@@ -321,6 +352,7 @@ fn subgrid_transition_penalty(cur_m: usize, prev_m: usize, contiguous: bool) -> 
 fn solve_beat_subdivisions(
     events: &[&RhythmicEvent],
     timing: &TimingMap,
+    bar_beat_offsets: &[u32],
     bias_beats: f64,
     swing_ratio: f64,
     drum_beat_hints: Option<&BTreeMap<u32, SubGrid>>,
@@ -338,7 +370,7 @@ fn solve_beat_subdivisions(
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let beat_in_bar = (raw_adj + 0.11).floor().clamp(0.0, f64::from(sig_bpb)) as u32;
         let x = raw_adj - f64::from(beat_in_bar);
-        let bar_off = bar_beat_offset(timing, ev.bar);
+        let bar_off = lookup_bar_beat_offset(bar_beat_offsets, timing, ev.bar);
         let abs_beat = bar_off.saturating_add(beat_in_bar);
         let w = ev.confidence.clamp(0.15, 1.0) * (0.5 + 0.5 * ev.accent_weight);
         by_abs_beat.entry(abs_beat).or_default().push((x, w));
@@ -390,6 +422,9 @@ fn solve_beat_subdivisions(
         {
             // Prevent a lonely tonal off-beat slop from claiming triplet over straight drums
             drum_mismatch_pen = 0.0045 * total_w;
+        } else if sub == SubGrid::Sixteenth && pts.len() == 1 && pts[0].0 >= 0.85 {
+            // Prevent a single pushed downbeat / bias-shifted beat in [0.85, 0.89) from inventing 16ths
+            drum_mismatch_pen = 0.008 * total_w;
         }
         mse_sum + sub.complexity_penalty() * total_w + drum_mismatch_pen
     };
@@ -503,14 +538,21 @@ fn is_drum_anchor_role(role: StemRole) -> bool {
     )
 }
 
-fn is_strong_metric_slot(snapped_beat_in_bar: f64) -> bool {
+fn is_strong_metric_slot(snapped_beat_in_bar: f64, time_sig: [u8; 2]) -> bool {
     let near = snapped_beat_in_bar.round();
     if (snapped_beat_in_bar - near).abs() > 0.08 {
         return false;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let b = near.max(0.0) as u32;
-    b == 0 || b == 2
+    let num = time_sig[0].max(1);
+    if num == 4 {
+        b == 0 || b == 2
+    } else if num >= 6 && num.is_multiple_of(3) {
+        b.is_multiple_of(3)
+    } else {
+        b == 0
+    }
 }
 
 fn is_beat_slot(snapped_beat_in_bar: f64) -> bool {
@@ -526,12 +568,16 @@ fn resolve_target_beat_in_bar(
     is_straight_override: bool,
 ) -> (u32, f64, SubGrid) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let beat_in_bar = (raw_beats + 0.11).floor().clamp(0.0, f64::from(sig_bpb)) as u32;
+    let mut beat_in_bar = (raw_beats + 0.11).floor().clamp(0.0, f64::from(sig_bpb)) as u32;
     let abs_b = abs_beat_off.saturating_add(beat_in_bar);
     let sub = beat_grids.get(&abs_b).copied().unwrap_or(SubGrid::Sixteenth);
     let grid_pts = grid_points_for_subgrid(sub, swing_ratio, is_straight_override);
     let x = raw_beats - f64::from(beat_in_bar);
-    let (snapped_x, _) = nearest_point_in_grid(x, &grid_pts);
+    let (mut snapped_x, _) = nearest_point_in_grid(x, &grid_pts);
+    if (snapped_x - 1.0).abs() <= 1e-6 {
+        beat_in_bar = beat_in_bar.saturating_add(1);
+        snapped_x = 0.0;
+    }
     (beat_in_bar, f64::from(beat_in_bar) + snapped_x, sub)
 }
 
@@ -549,6 +595,7 @@ pub struct SnappedEvent {
 fn collect_drum_anchors_by_bar(
     blueprint: &SongBlueprint,
     timing: &TimingMap,
+    bar_beat_offsets: &[u32],
     drum_beat_grids: &BTreeMap<u32, SubGrid>,
     drum_bias_beats: f64,
     swing_ratio: f64,
@@ -575,9 +622,11 @@ fn collect_drum_anchors_by_bar(
                 continue;
             }
             let raw_adj = (continuous_beat_in_bar(ev) - drum_bias_beats).max(-0.10);
-            let sig_bpb = u32::from(timing.time_sig_at_bar(ev.bar)[0].max(1));
-            let abs_off = bar_beat_offset(timing, ev.bar);
-            let (beat_idx, target_in_bar, _) = resolve_target_beat_in_bar(
+            let mut bar = ev.bar;
+            let mut sig = timing.time_sig_at_bar(bar);
+            let mut sig_bpb = u32::from(sig[0].max(1));
+            let abs_off = lookup_bar_beat_offset(bar_beat_offsets, timing, bar);
+            let (mut beat_idx, mut target_in_bar, _) = resolve_target_beat_in_bar(
                 raw_adj,
                 abs_off,
                 sig_bpb,
@@ -586,13 +635,23 @@ fn collect_drum_anchors_by_bar(
                 false,
             );
             let diff = raw_adj - target_in_bar;
-            let beat_ms = effective_beat_ms(blueprint, timing, ev.bar);
-            let strong = is_strong_metric_slot(target_in_bar);
+            while target_in_bar >= f64::from(sig_bpb) {
+                target_in_bar -= f64::from(sig_bpb);
+                bar = bar.saturating_add(1);
+                sig = timing.time_sig_at_bar(bar);
+                sig_bpb = u32::from(sig[0].max(1));
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    beat_idx = target_in_bar.floor().max(0.0) as u32;
+                }
+            }
+            let beat_ms = effective_beat_ms(blueprint, timing, bar);
+            let strong = is_strong_metric_slot(target_in_bar, sig);
             let residual = magnetic_residual_beats(diff, beat_ms, ev, strong, g, mode, false);
             let snapped_beat = 1.0 + target_in_bar + residual;
-            let q_tick = timing.event_start_tick(ev.bar, snapped_beat, 0.0, 0.0);
-            drum_anchors_by_bar.entry(ev.bar).or_default().push(DrumAnchorPoint {
-                bar: ev.bar,
+            let q_tick = timing.event_start_tick(bar, snapped_beat, 0.0, 0.0);
+            drum_anchors_by_bar.entry(bar).or_default().push(DrumAnchorPoint {
+                bar,
                 quantized_tick: q_tick,
                 beat_idx_in_bar: beat_idx,
                 is_downbeat_slot: strong,
@@ -613,6 +672,14 @@ impl EnsembleGridContext {
     pub fn build(blueprint: &SongBlueprint, timing: &TimingMap) -> Self {
         let mode = blueprint.generation_recipe.discipline_mode;
         let swing_ratio = infer_song_swing_ratio(blueprint);
+        let max_bar = blueprint
+            .sections
+            .iter()
+            .map(|s| s.end_bar)
+            .chain(blueprint.stems.iter().flat_map(|st| st.events.iter()).map(|e| e.bar + 1))
+            .max()
+            .unwrap_or(2);
+        let bar_beat_offsets = precompute_bar_beat_offsets(timing, max_bar);
         if mode == DisciplineMode::TotalPaskovich {
             return Self {
                 mode,
@@ -620,6 +687,7 @@ impl EnsembleGridContext {
                 drum_bias_beats: 0.0,
                 drum_beat_grids: BTreeMap::new(),
                 drum_anchors_by_bar: BTreeMap::new(),
+                bar_beat_offsets,
             };
         }
 
@@ -655,6 +723,7 @@ impl EnsembleGridContext {
         let drum_beat_grids = solve_beat_subdivisions(
             &drum_events,
             timing,
+            &bar_beat_offsets,
             drum_bias_beats,
             swing_ratio,
             None,
@@ -664,6 +733,7 @@ impl EnsembleGridContext {
         let drum_anchors_by_bar = collect_drum_anchors_by_bar(
             blueprint,
             timing,
+            &bar_beat_offsets,
             &drum_beat_grids,
             drum_bias_beats,
             swing_ratio,
@@ -676,6 +746,7 @@ impl EnsembleGridContext {
             drum_bias_beats,
             drum_beat_grids,
             drum_anchors_by_bar,
+            bar_beat_offsets,
         }
     }
 
@@ -710,6 +781,7 @@ impl EnsembleGridContext {
             solve_beat_subdivisions(
                 &refs,
                 timing,
+                &self.bar_beat_offsets,
                 raw_bias,
                 self.swing_ratio,
                 Some(&self.drum_beat_grids),
@@ -847,7 +919,8 @@ fn deduplicate_flams(
         let should_merge = out.last().is_some_and(|prev| {
             cur.start_tick.saturating_sub(prev.start_tick) <= flam_ticks
                 && (is_drum
-                    || (prev.event.poly_group_id != cur.event.poly_group_id
+                    || (!(prev.event.poly_group_id.is_some()
+                        && prev.event.poly_group_id == cur.event.poly_group_id)
                         && prev.event.contour_step.unwrap_or(0) == 0
                         && cur.event.contour_step.unwrap_or(0) == 0))
         });
@@ -999,12 +1072,13 @@ fn snap_raw_events(
                 }
             };
             let dur_ticks = timing.duration_ticks(ev.bar, ev.duration_beats);
-            let strong = is_strong_metric_slot(ev.beat_pos - 1.0);
+            let snapped_beat_in_bar = (ev.beat_pos - 1.0).max(0.0);
+            let strong = is_strong_metric_slot(snapped_beat_in_bar, timing.time_sig_at_bar(ev.bar));
             SnappedEvent {
                 event: ev,
                 start_tick,
                 dur_ticks,
-                snapped_beat_in_bar: 0.0,
+                snapped_beat_in_bar,
                 sub_grid: SubGrid::Sixteenth,
                 is_strong_beat: strong,
             }
@@ -1013,15 +1087,16 @@ fn snap_raw_events(
 }
 
 impl EnsembleGridContext {
-    fn snap_single_stem_event(&self, ev: RhythmicEvent, ctx: &mut StemSnapCtx<'_>) -> SnappedEvent {
+    fn snap_single_stem_event(&self, mut ev: RhythmicEvent, ctx: &mut StemSnapCtx<'_>) -> SnappedEvent {
         let g = ctx.blueprint.generation_recipe.groove_fidelity;
         let approx_raw_tick = ctx.timing.event_start_tick_precise(&ev, g);
         let dir = ctx.dir_ctx.resolve(approx_raw_tick);
         let is_straight_dir = dir.timing_feel == Some(TimingFeel::Straight);
         let cont_raw = (continuous_beat_in_bar(&ev) - ctx.raw_bias).max(-0.10);
-        let sig_bpb = u32::from(ctx.timing.time_sig_at_bar(ev.bar)[0].max(1));
-        let abs_off = bar_beat_offset(ctx.timing, ev.bar);
-        let (_, target_in_bar, sub_grid) = resolve_target_beat_in_bar(
+        let mut sig = ctx.timing.time_sig_at_bar(ev.bar);
+        let mut sig_bpb = u32::from(sig[0].max(1));
+        let abs_off = lookup_bar_beat_offset(&self.bar_beat_offsets, ctx.timing, ev.bar);
+        let (_, mut target_in_bar, sub_grid) = resolve_target_beat_in_bar(
             cont_raw,
             abs_off,
             sig_bpb,
@@ -1029,9 +1104,15 @@ impl EnsembleGridContext {
             self.swing_ratio,
             is_straight_dir,
         );
-        let beat_ms = effective_beat_ms(ctx.blueprint, ctx.timing, ev.bar);
-        let strong = is_strong_metric_slot(target_in_bar);
         let diff_beats = cont_raw - target_in_bar;
+        while target_in_bar >= f64::from(sig_bpb) {
+            target_in_bar -= f64::from(sig_bpb);
+            ev.bar = ev.bar.saturating_add(1);
+            sig = ctx.timing.time_sig_at_bar(ev.bar);
+            sig_bpb = u32::from(sig[0].max(1));
+        }
+        let beat_ms = effective_beat_ms(ctx.blueprint, ctx.timing, ev.bar);
+        let strong = is_strong_metric_slot(target_in_bar, sig);
         let residual =
             magnetic_residual_beats(diff_beats, beat_ms, &ev, strong, g, self.mode, is_straight_dir);
 

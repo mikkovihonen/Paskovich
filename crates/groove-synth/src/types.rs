@@ -245,47 +245,67 @@ impl CompiledArrangement {
         buf.extend_from_slice(&self.ppqn.to_le_bytes());
         buf.extend_from_slice(&self.total_ticks.to_le_bytes());
         buf.push(self.energy_cc);
+        buf.push(match self.tempo_mode {
+            TempoMode::HostSync => 0,
+            TempoMode::SourceTempoMap => 1,
+        });
+        buf.extend_from_slice(&(self.tempo_events.len() as u64).to_le_bytes());
         for tp in &self.tempo_events {
             buf.extend_from_slice(&tp.tick.to_le_bytes());
             buf.extend_from_slice(&tp.bpm.to_bits().to_le_bytes());
             buf.extend_from_slice(&tp.time_sig);
         }
+        buf.extend_from_slice(&(self.section_markers.len() as u64).to_le_bytes());
         for sec in &self.section_markers {
             buf.extend_from_slice(&sec.start_tick.to_le_bytes());
             buf.extend_from_slice(&sec.end_tick.to_le_bytes());
+            buf.extend_from_slice(&(sec.marker_text.len() as u64).to_le_bytes());
             buf.extend_from_slice(sec.marker_text.as_bytes());
+            buf.extend_from_slice(&(sec.cue_tokens.len() as u64).to_le_bytes());
             for tok in &sec.cue_tokens {
+                buf.extend_from_slice(&(tok.len() as u64).to_le_bytes());
                 buf.extend_from_slice(tok.as_bytes());
-                buf.push(0);
             }
         }
+        buf.extend_from_slice(&(self.tracks.len() as u64).to_le_bytes());
         for tr in &self.tracks {
             buf.push(tr.track_index);
             buf.push(tr.midi_channel);
             buf.push(u8::from(tr.muted));
+            buf.extend_from_slice(&(tr.midi_track_name.len() as u64).to_le_bytes());
             buf.extend_from_slice(tr.midi_track_name.as_bytes());
+            buf.extend_from_slice(&(tr.notes.len() as u64).to_le_bytes());
             for n in &tr.notes {
                 buf.extend_from_slice(&n.start_tick.to_le_bytes());
                 buf.extend_from_slice(&n.end_tick.to_le_bytes());
                 buf.push(n.pitch);
                 buf.push(n.velocity);
             }
+            buf.extend_from_slice(&(tr.control_changes.len() as u64).to_le_bytes());
             for cc in &tr.control_changes {
                 buf.extend_from_slice(&cc.tick.to_le_bytes());
                 buf.push(cc.cc);
                 buf.push(cc.value);
             }
+            buf.extend_from_slice(&(tr.pitch_bends.len() as u64).to_le_bytes());
             for pb in &tr.pitch_bends {
                 buf.extend_from_slice(&pb.tick.to_le_bytes());
                 buf.extend_from_slice(&pb.value.to_le_bytes());
             }
+            buf.extend_from_slice(&(tr.clip_cues.len() as u64).to_le_bytes());
             for cue in &tr.clip_cues {
                 if let Some(ref txt) = cue.midi_cue_text {
+                    buf.push(1);
+                    buf.extend_from_slice(&(cue.section_id.len() as u64).to_le_bytes());
                     buf.extend_from_slice(cue.section_id.as_bytes());
+                    buf.extend_from_slice(&(txt.len() as u64).to_le_bytes());
                     buf.extend_from_slice(txt.as_bytes());
+                } else {
+                    buf.push(0);
                 }
             }
         }
+        buf.extend_from_slice(&(self.timeline_events.len() as u64).to_le_bytes());
         for ev in &self.timeline_events {
             buf.extend_from_slice(&ev.tick.to_le_bytes());
             buf.push(ev.track_index);

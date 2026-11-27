@@ -272,7 +272,10 @@ fn direct_python_command_uses_sanitized_env_and_bundled_ffmpeg() {
     assert_eq!(cmd.program, py);
     assert_eq!(&cmd.args[0..3], &["-m", "groove_analyzer.cli", "analyze"]);
     assert_eq!(cmd.env.get("PYTHONNOUSERSITE").map(String::as_str), Some("1"));
-    assert_eq!(cmd.env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+    assert_eq!(
+        cmd.env.get("PATH").map(String::as_str),
+        Some(format!("{}:/usr/bin:/bin", bin_dir.display()).as_str())
+    );
     assert_eq!(cmd.env.get("HF_HUB_OFFLINE").map(String::as_str), Some("1"));
     assert_eq!(
         cmd.env.get("PASKOVICH_FFMPEG").map(String::as_str),
@@ -307,7 +310,15 @@ fn resolve_for_plugin_prefers_workspace_venv_with_resolved_ffmpeg() {
         Path::new("/tmp/out.json"),
         Path::new("/tmp/work"),
     );
-    assert_eq!(cmd.env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+    let expected_path = cfg
+        .ffmpeg_executable
+        .as_ref()
+        .and_then(|ff| ff.parent())
+        .map_or_else(
+            || "/usr/bin:/bin".to_string(),
+            |dir| format!("{}:/usr/bin:/bin", dir.display()),
+        );
+    assert_eq!(cmd.env.get("PATH").map(String::as_str), Some(expected_path.as_str()));
     if cfg.ffmpeg_executable.is_some() {
         assert!(cmd.env.contains_key("PASKOVICH_FFMPEG"));
     }

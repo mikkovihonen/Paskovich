@@ -95,7 +95,9 @@ impl TimingMap {
             .iter()
             .map(|s| s.end_bar)
             .max()
-            .unwrap_or(2);
+            .unwrap_or(2)
+            .max(max_chord_bar)
+            .max(max_event_bar);
         let mut map = Self {
             bar_start_ticks,
             bar_time_sigs,
@@ -109,10 +111,19 @@ impl TimingMap {
     #[must_use]
     pub fn bar_start_tick(&self, bar: u32) -> u64 {
         let idx = usize::try_from(bar.saturating_sub(1)).unwrap_or(0);
-        self.bar_start_ticks
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| *self.bar_start_ticks.last().unwrap_or(&0))
+        if let Some(&tick) = self.bar_start_ticks.get(idx) {
+            return tick;
+        }
+        let Some(&last_tick) = self.bar_start_ticks.last() else {
+            return 0;
+        };
+        let last_sig = self.bar_time_sigs.last().copied().unwrap_or([4, 4]);
+        let extra_bars = idx.saturating_sub(self.bar_start_ticks.len() - 1);
+        last_tick.saturating_add(
+            u64::try_from(extra_bars)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(bar_duration_ticks(last_sig)),
+        )
     }
 
     /// Active `[num, den]` time signature for 1-based `bar`.

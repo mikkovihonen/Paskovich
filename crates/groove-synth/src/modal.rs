@@ -237,7 +237,6 @@ impl ModalProfile {
         bass_pc: u8,
     ) -> Vec<u8> {
         let mut out = Vec::new();
-        let root_pc = triad_pcs.first().copied().unwrap_or(scale_pcs[0]);
         for &deg in self.color_degrees {
             let idx = usize::from(deg.saturating_sub(1)) % 7;
             let pc = scale_pcs[idx];
@@ -258,11 +257,8 @@ impl ModalProfile {
                 .iter()
                 .skip(1)
                 .any(|&tp| ((pc + 12) - (tp % 12)) % 12 == 1);
-            if is_primary_char || !clashes_non_root || degree == deg {
-                let _ = root_pc;
-                if !out.contains(&pc) {
-                    out.push(pc);
-                }
+            if (is_primary_char || !clashes_non_root || degree == deg) && !out.contains(&pc) {
+                out.push(pc);
             }
         }
         out

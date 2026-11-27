@@ -96,7 +96,8 @@ fn is_low_confidence_bleed(ev: &RhythmicEvent, role: StemRole, mode: DisciplineM
     }
     match mode {
         DisciplineMode::Conservatory => {
-            (ev.confidence < 0.38 && ev.duration_beats < 0.30)
+            let short_thresh = if role == StemRole::Bass { 0.22 } else { 0.38 };
+            (ev.confidence < short_thresh && ev.duration_beats < 0.30)
                 || (role == StemRole::Other && ev.confidence < 0.45 && ev.accent_weight < 0.55)
         }
         DisciplineMode::SlightlyPaskovich => {
@@ -173,13 +174,9 @@ fn apply_metric_feel_transform(
             voice_index: cur.voice_index,
             pitch_bend_cents: cur.pitch_bend_cents,
             confidence: cur.confidence,
-            contour_step: if role.is_drum() {
-                None
-            } else {
-                Some(if role == StemRole::Bass { 7 } else { 2 })
-            },
+            contour_step: if role.is_drum() { None } else { Some(0) },
             pitch_register_norm: cur.pitch_register_norm,
-            poly_group_id: cur.poly_group_id,
+            poly_group_id: cur.poly_group_id.map(|pg| pg ^ 0x8000_0000),
         };
         out.push(cur.clone());
         out.push(second);
@@ -368,7 +365,7 @@ fn apply_polyphony_cap(
 
         let mut k = 0;
         while k < active.len() {
-            if active[k].end_tick < tick {
+            if active[k].end_tick <= tick {
                 finalized.push(active.swap_remove(k));
             } else {
                 k += 1;
@@ -741,10 +738,10 @@ fn collect_pitch_bends_for_notes(
         }
     }
     if active_val != 8192
-        && let Some(last) = final_notes.last()
+        && let Some(max_end_tick) = final_notes.iter().map(|n| n.end_tick).max()
     {
         out.push(CompiledPitchBend {
-            tick: last.end_tick.saturating_add(1),
+            tick: max_end_tick.saturating_add(1),
             value: 8192,
         });
     }
@@ -779,7 +776,7 @@ pub(crate) fn finalize_track_hygiene(
     }
     let mut bends = collect_pitch_bends_for_notes(&bend_source, &final_notes);
     if !is_drum && max_polyphony > 1 {
-        bends = suppress_polyphonic_pitch_bend_clashes(bends, &final_notes);
+        bends = suppress_polyphonic_pitch_bend_clashes(bends, &final_notes, dir_ctx);
     }
     (final_notes, bends)
 }
@@ -816,6 +813,7 @@ fn apply_hihat_chokes(
 fn suppress_polyphonic_pitch_bend_clashes(
     bends: Vec<CompiledPitchBend>,
     notes: &[CompiledNote],
+    dir_ctx: &TrackDirectionContext,
 ) -> Vec<CompiledPitchBend> {
     if bends.is_empty() {
         return bends;
@@ -838,7 +836,9 @@ fn suppress_polyphonic_pitch_bend_clashes(
     let mut cleaned: Vec<CompiledPitchBend> = Vec::with_capacity(bends.len());
     let mut active_val = 8192u16;
     for pb in bends {
-        if pb.value != 8192
+        let is_portamento = dir_ctx.resolve(pb.tick).articulation == Some(ArticulationMark::Portamento);
+        if !is_portamento
+            && pb.value != 8192
             && poly_windows
                 .iter()
                 .any(|&(s, e)| pb.tick >= s && pb.tick < e)
@@ -862,6 +862,7 @@ fn enforce_non_overlapping_pitches(mut finalized: Vec<CompiledNote>) -> Vec<Comp
 
     let mut last_end_for_pitch: [Option<usize>; 128] = [None; 128];
     let mut clean: Vec<CompiledNote> = Vec::with_capacity(finalized.len());
+    let mut shifted_any = false;
     for note in finalized {
         let p_idx = usize::from(note.pitch);
         if let Some(prev_idx) = last_end_for_pitch[p_idx] {
@@ -881,6 +882,7 @@ fn enforce_non_overlapping_pitches(mut finalized: Vec<CompiledNote>) -> Vec<Comp
                     let new_idx = clean.len();
                     clean.push(shifted);
                     last_end_for_pitch[p_idx] = Some(new_idx);
+                    shifted_any = true;
                     continue;
                 }
             }
@@ -888,6 +890,14 @@ fn enforce_non_overlapping_pitches(mut finalized: Vec<CompiledNote>) -> Vec<Comp
         let new_idx = clean.len();
         clean.push(note);
         last_end_for_pitch[p_idx] = Some(new_idx);
+    }
+
+    if shifted_any {
+        clean.sort_by(|a, b| {
+            a.start_tick
+                .cmp(&b.start_tick)
+                .then_with(|| a.pitch.cmp(&b.pitch))
+        });
     }
 
     clean

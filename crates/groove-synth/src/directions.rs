@@ -417,7 +417,7 @@ impl TrackDirectionContext {
                     t = t.saturating_add(step_ticks);
                 }
                 ccs.push(CompiledCc {
-                    tick: c_end.saturating_sub(1).max(c_start + 1),
+                    tick: c_end,
                     cc: 11,
                     value: 127,
                 });
@@ -455,6 +455,9 @@ impl TrackDirectionContext {
                 if entry.start_tick >= sec.start_tick && entry.start_tick < sec.end_tick {
                     sample_points.insert(entry.start_tick);
                 }
+                if entry.end_tick > sec.start_tick && entry.end_tick < sec.end_tick {
+                    sample_points.insert(entry.end_tick);
+                }
                 let is_track = matches!(entry.rule.target, DirectionTarget::Track { .. });
                 let is_scoped = !matches!(entry.rule.scope, DirectionScope::WholeSong);
                 if is_track && is_scoped {
@@ -465,13 +468,15 @@ impl TrackDirectionContext {
                 details.push(format_rule_line(&entry.rule));
             }
 
-            let mut any_tacet = false;
+            let mut all_tacet = !sample_points.is_empty();
             for pt in sample_points {
                 let d = self.resolve(pt);
                 if d.presence == Some(PresenceRole::Tacet) {
-                    any_tacet = true;
+                    tokens.insert("Tacet".to_string());
+                } else {
+                    all_tacet = false;
+                    collect_resolved_tokens(&d, &mut tokens);
                 }
-                collect_resolved_tokens(&d, &mut tokens);
             }
 
             let badge_tokens: Vec<String> = tokens.into_iter().collect();
@@ -481,7 +486,7 @@ impl TrackDirectionContext {
             out.push(CompiledClipCues {
                 section_id: sec.section_id.clone(),
                 track_index: self.track_index,
-                is_tacet: any_tacet && badge_tokens.len() <= 1,
+                is_tacet: all_tacet,
                 has_explicit_override,
                 has_inherited_rule,
                 badge_tokens,

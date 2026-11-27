@@ -664,13 +664,12 @@ def _evaluate_sessions_batched(
             if pk < 1e-6:
                 continue
             mix_t = torch.from_numpy((mix * (0.85 / pk)).astype(np.float32))
-            onset_p, vel_p, sust_p, gain_comp = predict_frame_maps_for_model(model, mix_t, device)
+            onset_p, vel_p, sust_p, _gain_comp = predict_frame_maps_for_model(model, mix_t, device)
             hits = pick_drum_hits_from_probs(
                 onset_p,
                 vel_p,
                 sust_p,
                 cfg,
-                gain_comp=gain_comp,
             )
             for ev in gt_evs:
                 all_gt.append(
@@ -722,8 +721,8 @@ def _evaluate_synthetic_val_kits_10role(
             mix_rms = max(1e-4, float(np.sqrt(np.mean(wav_arr * wav_arr))))
             b_rms = max(1e-4, float(np.sqrt(np.mean(bleed * bleed))))
             wav_arr = wav_arr + bleed * ((mix_rms / (10.0 ** (16.0 / 20.0))) / b_rms)
-        op, vp, sp, gc = predict_frame_maps_for_model(model, torch.from_numpy(wav_arr), device)
-        hits = pick_drum_hits_from_probs(op, vp, sp, cfg, gain_comp=gc)
+        op, vp, sp, _gc = predict_frame_maps_for_model(model, torch.from_numpy(wav_arr), device)
+        hits = pick_drum_hits_from_probs(op, vp, sp, cfg)
         for role, t_rel, vel, _ in raw_labels:
             all_gt.append(GmdDrumEvent(t_rel + t_off, role, int(round(vel * 127)), 0.1, 36))
         for role, r_hits in hits.items():
@@ -818,8 +817,8 @@ def _calibrate_thresholds_on_dev(
                 **{**model.config.__dict__, "thresholds": {**best, role: th}}
             )
             preds: dict[str, list[tuple[float, int]]] = {}
-            for t_off, op, vp, sp, gc in pred_maps:
-                hits = pick_drum_hits_from_probs(op, vp, sp, cand_cfg, gain_comp=gc)
+            for t_off, op, vp, sp, _gc in pred_maps:
+                hits = pick_drum_hits_from_probs(op, vp, sp, cand_cfg)
                 for h in hits.get(role, []):
                     preds.setdefault(role, []).append((h.time_sec + t_off, h.velocity))
             rep = evaluate_drum_transcription_against_gmd(

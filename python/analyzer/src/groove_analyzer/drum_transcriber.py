@@ -144,13 +144,10 @@ def build_mel_filterbank(
         up = (fft_freqs - f_lo) / max(f_ctr - f_lo, 1e-6)
         down = (f_hi - fft_freqs) / max(f_hi - f_ctr, 1e-6)
         weights = np.maximum(0.0, np.minimum(up, down))
-        area = max(1e-6, 0.5 * (f_hi - f_lo))
-        weights *= (2.0 / max(f_hi - f_lo, 1e-6)) * (sr / n_fft)
         if np.max(weights) <= 0.0:
             nearest = int(np.argmin(np.abs(fft_freqs - f_ctr)))
             weights[nearest] = 1.0
         else:
-            _ = area
             weights /= max(float(np.sum(weights)), 1e-8)
         fb[m] = weights.astype(np.float32)
     return fb
@@ -413,7 +410,7 @@ class DrumTranscriberNet(nn.Module):
         return torch.stack([ch_l, ch_r, ch_m, ch_s, flux_fast, flux_long], dim=1)
 
     def forward_features(self, feat: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Run 2D-ResNet + Dilated-1D + BiGRU + heads on precomputed `(B, 6, 96, T)` features."""
+        """Run 2D-ResNet + Conformer + heads on precomputed `(B, 6, 96, T)` features."""
         h = self.stem(feat)
         h = self.stage1(h)
         h = self.stage2(h)
@@ -457,8 +454,6 @@ def pick_drum_hits_from_probs(
     vel_preds: np.ndarray,
     sustain_probs: np.ndarray,
     config: DrumTranscriberConfig,
-    *,
-    gain_comp: float = 1.0,
 ) -> dict[str, list[PredictedDrumHit]]:
     """Parabolic sub-frame peak picking, hi-hat open/closed arbitration, and choke duration assignment."""
     n_roles, n_frames = onset_probs.shape
@@ -526,7 +521,6 @@ def pick_drum_hits_from_probs(
             v_lo = max(0, frame_i - 1)
             v_hi = min(n_frames, frame_i + 2)
             v_norm = float(np.clip(np.max(vels[v_lo:v_hi]), 0.01, 1.0))
-            _ = gain_comp
             midi_vel = int(np.clip(round(v_norm * 127.0), 1, 127))
 
             s_lo = min(n_frames - 1, frame_i + 8)
@@ -575,7 +569,11 @@ def pick_drum_hits_from_probs(
         drop_closed: set[int] = set()
         drop_open: set[int] = set()
         for oi, oh in enumerate(open_list):
+            if oi in drop_open:
+                continue
             for ci, ch in enumerate(closed_list):
+                if ci in drop_closed or oi in drop_open:
+                    continue
                 if abs(oh.time_sec - ch.time_sec) <= 0.022:
                     open_score = oh.confidence + 0.25 * oh.sustain_prob
                     closed_score = ch.confidence + 0.25 * (1.0 - max(oh.sustain_prob, ch.sustain_prob))
@@ -603,7 +601,11 @@ def pick_drum_hits_from_probs(
         drop_s: set[int] = set()
         drop_c: set[int] = set()
         for si, sh in enumerate(snares):
+            if si in drop_s:
+                continue
             for ci, ch in enumerate(claps):
+                if ci in drop_c or si in drop_s:
+                    continue
                 if abs(sh.time_sec - ch.time_sec) <= 0.020:
                     if sh.confidence < 0.72 and ch.confidence >= sh.confidence + 0.12:
                         drop_s.add(si)
@@ -689,6 +691,8 @@ def predict_frame_maps_for_model(
     if peak < 1e-6 or x.size(1) < config.hop_length:
         zeros = np.zeros((n_roles, 1), dtype=np.float32)
         return zeros, zeros.copy(), zeros.copy(), 1.0
+    if x.size(1) < model.config.n_fft_long:
+        x = F.pad(x, (0, model.config.n_fft_long - x.size(1)))
 
     # Active-window RMS normalization matching training dynamic headroom (~0.14 RMS on hits)
     n_samples = x.size(1)
@@ -805,11 +809,10 @@ class DrumTranscriber:
 
     def transcribe(self, waveform_stereo_44k: Tensor) -> dict[str, list[PredictedDrumHit]]:
         """Transcribe stereo 44.1 kHz drum audio into role-keyed `PredictedDrumHit` lists."""
-        onset_probs, vel_preds, sustain_probs, gain_comp = self.predict_frame_maps(waveform_stereo_44k)
+        onset_probs, vel_preds, sustain_probs, _gain_comp = self.predict_frame_maps(waveform_stereo_44k)
         return pick_drum_hits_from_probs(
             onset_probs,
             vel_preds,
             sustain_probs,
             self.config,
-            gain_comp=gain_comp,
         )

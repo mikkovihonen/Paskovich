@@ -490,6 +490,60 @@ fn reduce_buckets_to_target(
     }
 }
 
+fn resolve_bucket_max_polyphony(
+    bucket: &TrackBucket<'_>,
+    track_index: u8,
+    profile: &HardwareProfile,
+) -> u8 {
+    let profile_poly = profile
+        .default_channels
+        .iter()
+        .find(|c| {
+            let hint = c.role_hint.as_str();
+            match bucket.kind {
+                BucketKind::DrumsKit
+                | BucketKind::DrumKick
+                | BucketKind::DrumSnare
+                | BucketKind::DrumHiHat
+                | BucketKind::DrumToms
+                | BucketKind::DrumCymbals
+                | BucketKind::DrumPerc => hint.starts_with("drum"),
+                BucketKind::Bass => hint == "bass",
+                BucketKind::Lead => {
+                    bucket.stems.iter().any(|s| {
+                        (s.role == StemRole::VocalMelody && hint == "vocal_melody")
+                            || (s.role == StemRole::LeadMelody && hint == "lead_melody")
+                    }) || hint == "lead_melody"
+                }
+                BucketKind::Harmony => bucket.stems.iter().any(|s| {
+                    (s.role == StemRole::HarmonyKeys && hint == "harmony_keys")
+                        || (s.role == StemRole::HarmonyPad && hint == "harmony_pad")
+                        || (s.role == StemRole::HarmonyGuitar && hint == "harmony_guitar")
+                        || (s.role == StemRole::Other && hint == "other")
+                }),
+            }
+        })
+        .or_else(|| {
+            profile
+                .default_channels
+                .iter()
+                .find(|c| c.track_index == track_index)
+        })
+        .map(|c| c.max_polyphony);
+
+    match bucket.kind {
+        BucketKind::DrumsKit
+        | BucketKind::DrumKick
+        | BucketKind::DrumSnare
+        | BucketKind::DrumHiHat
+        | BucketKind::DrumToms
+        | BucketKind::DrumCymbals
+        | BucketKind::DrumPerc => profile_poly.unwrap_or(12).max(4),
+        BucketKind::Bass | BucketKind::Lead => profile_poly.unwrap_or(1).max(1),
+        BucketKind::Harmony => profile_poly.unwrap_or(4).max(1),
+    }
+}
+
 /// Deterministically reduce source stems into `1..=16` output track plans obeying:
 /// - Domain separation (never merge percussive and tonal stems)
 /// - `SplitKit` fixed drum collapse order before touching tonal tracks
@@ -511,7 +565,11 @@ pub fn reduce_tracks<'a>(
     let mut used_channels = [false; 17];
 
     for ov in &blueprint.generation_recipe.track_overrides {
-        if usize::from(ov.track_index) < combined.len() && (1..=16).contains(&ov.midi_channel) {
+        let overridden_by_rt = track_routing.iter().any(|r| r.track_index == ov.track_index);
+        if !overridden_by_rt
+            && usize::from(ov.track_index) < combined.len()
+            && (1..=16).contains(&ov.midi_channel)
+        {
             used_channels[usize::from(ov.midi_channel)] = true;
         }
     }
@@ -567,20 +625,7 @@ pub fn reduce_tracks<'a>(
                 "{track_num:02}_{role_label} [E:{energy_tier} | Peak@{peak_section_label}]"
             );
 
-            let max_polyphony = match bucket.kind {
-                BucketKind::DrumsKit
-                | BucketKind::DrumKick
-                | BucketKind::DrumSnare
-                | BucketKind::DrumHiHat
-                | BucketKind::DrumToms
-                | BucketKind::DrumCymbals
-                | BucketKind::DrumPerc => profile
-                    .default_channels
-                    .first()
-                    .map_or(12, |c| c.max_polyphony.max(4)),
-                BucketKind::Bass | BucketKind::Lead => 1,
-                BucketKind::Harmony => 4,
-            };
+            let max_polyphony = resolve_bucket_max_polyphony(&bucket, track_index, profile);
 
             ReducedTrackPlan {
                 track_index,

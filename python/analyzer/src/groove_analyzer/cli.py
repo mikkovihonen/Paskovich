@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -13,6 +15,17 @@ from groove_analyzer.model_manager import DEFAULT_MODELS_DIR
 
 def _make_ndjson_emitter(enabled: bool):
     stdout_stream = sys.stdout
+    redirected_fd1 = False
+    if enabled:
+        try:
+            fd = sys.stdout.fileno()
+            if fd == 1:
+                dup_fd = os.dup(1)
+                stdout_stream = os.fdopen(dup_fd, "w", encoding="utf-8", buffering=1)
+                os.dup2(2, 1)
+                redirected_fd1 = True
+        except (OSError, ValueError, AttributeError):
+            stdout_stream = sys.stdout
 
     def emit(stage: str, progress: float, message: str) -> None:
         if not enabled:
@@ -25,6 +38,7 @@ def _make_ndjson_emitter(enabled: bool):
         stdout_stream.write(json.dumps(payload) + "\n")
         stdout_stream.flush()
 
+    emit._redirected_fd1 = redirected_fd1  # type: ignore[attr-defined]
     return emit
 
 
@@ -96,7 +110,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "fetch-models":
-        import contextlib
         from groove_analyzer.model_manager import fetch_all_models
 
         emitter = _make_ndjson_emitter(args.progress_ndjson)
@@ -108,15 +121,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         from groove_analyzer.pipeline import run_analysis
 
         emitter = _make_ndjson_emitter(args.progress_ndjson)
-        run_analysis(
-            args.input_audio,
-            args.out,
-            work_dir=args.work_dir,
-            models_dir=args.models_dir,
-            fast_mode=args.fast,
-            seed=args.seed,
-            progress_cb=emitter,
-        )
+        with contextlib.redirect_stdout(sys.stderr):
+            run_analysis(
+                args.input_audio,
+                args.out,
+                work_dir=args.work_dir,
+                models_dir=args.models_dir,
+                fast_mode=args.fast,
+                seed=args.seed,
+                progress_cb=emitter,
+            )
         return 0
 
     parser.print_help()

@@ -8,9 +8,7 @@ Separates 44.1 kHz stereo drum bus mixtures cleanly into:
   - ride
   - crash
 
-Built atop `bs_roformer.MelBandRoformer` (`MIT`) with optional energy-proportional
-waveform conservation (`sum_s est_s == mix` weighted cleanly by localized stem RMS
-so silent stems never receive residual bleed) and `safetensors` persistence.
+Built atop `bs_roformer.MelBandRoformer` (`MIT`) with `safetensors` persistence.
 """
 
 from __future__ import annotations
@@ -157,37 +155,50 @@ class DrumSeparator6:
 
         n_samples = x.size(1)
         peak = float(x.abs().max())
-        if peak < 1e-8 or n_samples < 512:
+        if peak < 1e-8 or n_samples < 2048:
             zeros = torch.zeros_like(x)
             return {stem: zeros.clone() for stem in self.config.stems}
 
         chunk = max(self.config.stft_n_fft * 2, self.config.chunk_samples)
         overlap = min(self.config.chunk_overlap_samples, max(0, chunk // 2))
-        step = max(1, chunk - overlap)
+        step = max(1, min(chunk - overlap, chunk // 2))
         n_stems = len(self.config.stems)
 
-        if n_samples <= chunk:
-            est = self.model(x.unsqueeze(0).to(self.device)).squeeze(0).cpu()
-        else:
-            acc = torch.zeros((n_stems, 2, n_samples), dtype=torch.float32)
-            w_sum = torch.zeros((1, 1, n_samples), dtype=torch.float32)
+        try:
+            if n_samples <= chunk:
+                est = self.model(x.unsqueeze(0).to(self.device)).squeeze(0).cpu()
+            else:
+                acc = torch.zeros((n_stems, 2, n_samples), dtype=torch.float32)
+                w_sum = torch.zeros((1, 1, n_samples), dtype=torch.float32)
 
-            starts = list(range(0, max(1, n_samples - chunk + 1), step))
-            if starts[-1] + chunk < n_samples:
-                starts.append(n_samples - chunk)
+                starts = list(range(0, max(1, n_samples - chunk + 1), step))
+                if starts[-1] + chunk < n_samples:
+                    starts.append(n_samples - chunk)
 
-            for start in starts:
-                end = min(n_samples, start + chunk)
-                sub = x[:, start:end]
-                sub_len = end - start
-                if sub_len < chunk:
-                    sub = F.pad(sub, (0, chunk - sub_len))
-                out_sub = self.model(sub.unsqueeze(0).to(self.device)).squeeze(0).cpu()[..., :sub_len]
-                win_t = torch.hann_window(sub_len + 2, periodic=False)[1:-1].view(1, 1, sub_len)
-                acc[..., start:end] += out_sub * win_t
-                w_sum[..., start:end] += win_t
+                for idx, start in enumerate(starts):
+                    end = min(n_samples, start + chunk)
+                    sub = x[:, start:end]
+                    sub_len = end - start
+                    if sub_len < chunk:
+                        sub = F.pad(sub, (0, chunk - sub_len))
+                    out_sub = self.model(sub.unsqueeze(0).to(self.device)).squeeze(0).cpu()[..., :sub_len]
+                    win = torch.hann_window(sub_len + 2, periodic=False)[1:-1]
+                    half = sub_len // 2
+                    if idx == 0 and half > 0:
+                        win[:half] = 1.0
+                    if idx == len(starts) - 1 and half > 0:
+                        win[sub_len - half :] = 1.0
+                    win_t = win.view(1, 1, sub_len)
+                    acc[..., start:end] += out_sub * win_t
+                    w_sum[..., start:end] += win_t
 
-            est = acc / w_sum.clamp_min(1e-7)
+                est = acc / w_sum.clamp_min(1e-7)
+        finally:
+            if self.device.type == "mps":
+                try:
+                    torch.mps.empty_cache()
+                except Exception:
+                    pass
 
         return {stem: est[idx].detach().cpu() for idx, stem in enumerate(self.config.stems)}
 

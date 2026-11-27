@@ -63,6 +63,7 @@ ALLIN1_MLX_FILES: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 BEAT_THIS_FINAL0_URL = "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt"
+BEAT_THIS_FINAL0_SHA256 = "8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331"
 VOCALS_ROFORMER_URL = (
     "https://huggingface.co/ai-toolkit/melbandroformer/resolve/main/melbandroformer_vocals_kj.safetensors"
 )
@@ -105,17 +106,20 @@ def _download_file(url: str, dest: Path, expected_sha256: Optional[str] = None) 
 
     tmp = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "groove-analyzer/0.1"})
-    with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
-        shutil.copyfileobj(resp, out)
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+            shutil.copyfileobj(resp, out)
 
-    if expected_sha256 is not None:
-        actual = sha256_file(tmp)
-        if actual != expected_sha256:
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"SHA-256 mismatch for {dest.name}: expected {expected_sha256}, got {actual}"
-            )
-    tmp.replace(dest)
+        if expected_sha256 is not None:
+            actual = sha256_file(tmp)
+            if actual != expected_sha256:
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {dest.name}: expected {expected_sha256}, got {actual}"
+                )
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -148,13 +152,24 @@ def fetch_all_models(
 
     demucs_get_model("htdemucs_ft")
     demucs_get_model("htdemucs_6s")
+    demucs_weights = {
+        p.relative_to(hf_cache).as_posix(): sha256_file(p)
+        for p in sorted(hf_cache.rglob("*"))
+        if p.is_file()
+        and not p.name.endswith((".lock", ".refs"))
+        and p.stat().st_size > 1024
+        and (p.suffix in {".th", ".yaml", ".pt", ".pth", ".safetensors"} or "blobs" in p.parts)
+    }
+    demucs_weights_json = json.dumps(demucs_weights, sort_keys=True)
     manifest["demucs_ft"] = {
         "hf_cache": _to_manifest_path(hf_cache, models_dir),
         "model": "htdemucs_ft",
+        "weights_sha256": demucs_weights_json,
     }
     manifest["demucs_fast"] = {
         "hf_cache": _to_manifest_path(hf_cache, models_dir),
         "model": "htdemucs_6s",
+        "weights_sha256": demucs_weights_json,
     }
 
     # 2. Clean-room 6-stem drum separator (trained on StemGMD CC-BY 4.0)
@@ -212,7 +227,11 @@ def fetch_all_models(
 
     # 3. Beat This! (MIT, final0.ckpt)
     report("fetch_beat_this", 0.55, "Fetching Beat This! final0 checkpoint")
-    bt_ckpt = _download_file(BEAT_THIS_FINAL0_URL, models_dir / "beat_this" / "final0.ckpt")
+    bt_ckpt = _download_file(
+        BEAT_THIS_FINAL0_URL,
+        models_dir / "beat_this" / "final0.ckpt",
+        expected_sha256=BEAT_THIS_FINAL0_SHA256,
+    )
     manifest["beat_this"] = {
         "ckpt": _to_manifest_path(bt_ckpt, models_dir),
         "ckpt_sha256": sha256_file(bt_ckpt),
@@ -287,7 +306,13 @@ def fetch_all_models(
             }
 
     manifest_path = models_dir / "models_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    tmp_manifest = manifest_path.with_suffix(".json.tmp")
+    try:
+        tmp_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+        tmp_manifest.replace(manifest_path)
+    except Exception:
+        tmp_manifest.unlink(missing_ok=True)
+        raise
     report("complete", 1.0, f"All offline models verified under {models_dir}")
     return manifest
 
@@ -305,12 +330,25 @@ def verify_local_models(models_dir: Path) -> dict[str, dict[str, str]]:
 
     # Demucs htdemucs_ft + htdemucs_6s cache (MIT)
     for key_name in ("demucs_ft", "demucs_fast"):
-        dm = manifest.get(key_name, {})
-        if not dm.get("hf_cache"):
+        dm = manifest.get(key_name)
+        if not isinstance(dm, dict) or not dm.get("hf_cache"):
             raise RuntimeError(f"Missing {key_name} cache path in models_manifest.json")
         hf_cache_p = _resolve_manifest_path(dm["hf_cache"], models_dir)
         if not hf_cache_p.is_dir():
             raise RuntimeError(f"Missing demucs cache directory for {key_name}: {hf_cache_p}")
+        if dm.get("weights_sha256"):
+            expected_weights = json.loads(dm["weights_sha256"])
+            if not expected_weights:
+                raise RuntimeError(f"Empty demucs checkpoint digest map for {key_name}")
+            for rel_path, exp_sha in expected_weights.items():
+                wp = hf_cache_p / rel_path
+                if not wp.is_file() or sha256_file(wp) != exp_sha:
+                    raise RuntimeError(f"Corrupt or missing demucs checkpoint for {key_name}: {wp}")
+        elif not any(
+            p.is_file() and p.stat().st_size > 1024 and not p.name.endswith((".lock", ".refs"))
+            for p in hf_cache_p.rglob("*")
+        ):
+            raise RuntimeError(f"Missing demucs checkpoint files in {hf_cache_p} for {key_name}")
         dm["hf_cache"] = str(hf_cache_p)
         _populate_torch_hub_demucs_cache(hf_cache_p)
 
@@ -343,14 +381,18 @@ def verify_local_models(models_dir: Path) -> dict[str, dict[str, str]]:
         dt["config"] = str(dt_cfg)
 
     # Beat This!
-    bt = manifest.get("beat_this", {})
+    bt = manifest.get("beat_this")
+    if not isinstance(bt, dict) or not bt.get("ckpt") or not bt.get("ckpt_sha256"):
+        raise RuntimeError("Missing beat_this entry in models_manifest.json")
     bt_p = _resolve_manifest_path(bt["ckpt"], models_dir)
     if not bt_p.is_file() or sha256_file(bt_p) != bt["ckpt_sha256"]:
         raise RuntimeError(f"Corrupt or missing Beat This! checkpoint: {bt_p}")
     bt["ckpt"] = str(bt_p)
 
     # allin1-mlx
-    a1 = manifest.get("allin1_mlx", {})
+    a1 = manifest.get("allin1_mlx")
+    if not isinstance(a1, dict) or not a1.get("dir"):
+        raise RuntimeError("Missing allin1_mlx entry in models_manifest.json")
     a1_dir = _resolve_manifest_path(a1["dir"], models_dir)
     for pairs in ALLIN1_MLX_FILES.values():
         for fname, expected_sha in pairs:
@@ -360,7 +402,9 @@ def verify_local_models(models_dir: Path) -> dict[str, dict[str, str]]:
     a1["dir"] = str(a1_dir)
 
     # Basic Pitch ONNX
-    bp = manifest.get("basic_pitch", {})
+    bp = manifest.get("basic_pitch")
+    if not isinstance(bp, dict) or not bp.get("onnx") or not bp.get("onnx_sha256"):
+        raise RuntimeError("Missing basic_pitch entry in models_manifest.json")
     bp_p = _resolve_manifest_path(bp["onnx"], models_dir)
     if not bp_p.is_file() or sha256_file(bp_p) != bp["onnx_sha256"]:
         raise RuntimeError(f"Corrupt or missing Basic Pitch ONNX model: {bp_p}")

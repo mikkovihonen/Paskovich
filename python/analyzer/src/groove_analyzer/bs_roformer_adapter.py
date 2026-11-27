@@ -96,7 +96,12 @@ def load_bs_roformer_model(
     else:
         raw = torch.load(str(ckpt), map_location="cpu", weights_only=True)
         state = raw.get("state_dict", raw.get("model_state_dict", raw))
-    model.load_state_dict(state, strict=False)
+    incompat = model.load_state_dict(state, strict=False)
+    if incompat.missing_keys or incompat.unexpected_keys:
+        raise RuntimeError(
+            f"BS-RoFormer checkpoint mismatch (missing={len(incompat.missing_keys)}, "
+            f"unexpected={len(incompat.unexpected_keys)})"
+        )
 
     if device is None:
         dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
@@ -141,7 +146,7 @@ def separate_stems_bs_roformer(
     weight_sum = torch.zeros((1, 1, total_len), dtype=torch.float32)
 
     chunk_size = max(44100, min(chunk_size, total_len))
-    step = max(1, min(hop_size, chunk_size))
+    step = max(1, min(hop_size, max(1, chunk_size // 2)))
     starts = list(range(0, max(1, total_len - chunk_size + 1), step))
     if starts[-1] + chunk_size < total_len:
         starts.append(total_len - chunk_size)
@@ -149,7 +154,7 @@ def separate_stems_bs_roformer(
     hop_align = max(1, int(getattr(model, "stft_kwargs", {}).get("hop_length", 512)))
     try:
         with torch.no_grad():
-            for start in starts:
+            for idx, start in enumerate(starts):
                 end = min(total_len, start + chunk_size)
                 seg = wav[:, start:end]
                 seg_len = seg.shape[-1]
@@ -162,13 +167,27 @@ def separate_stems_bs_roformer(
                     pred_cpu = pred.squeeze(0).detach().cpu()
                 else:
                     raise RuntimeError(f"Unexpected BSRoformer output shape: {tuple(pred.shape)}")
+                if pred_cpu.shape[:2] != (n_stems, 2):
+                    raise RuntimeError(
+                        f"BSRoformer stem/channel mismatch: expected ({n_stems}, 2, T), got {tuple(pred_cpu.shape)}"
+                    )
                 if pred_cpu.shape[-1] < seg_len:
                     pred_cpu = torch.nn.functional.pad(pred_cpu, (0, seg_len - pred_cpu.shape[-1]))
                 else:
                     pred_cpu = pred_cpu[..., :seg_len]
-                win = torch.hann_window(seg_len + 2, periodic=False)[1:-1].view(1, 1, seg_len)
-                accum[..., start:end] += pred_cpu * win
-                weight_sum[..., start:end] += win
+                if len(starts) == 1:
+                    accum[..., start:end] += pred_cpu
+                    weight_sum[..., start:end] += 1.0
+                else:
+                    win = torch.hann_window(seg_len + 2, periodic=False)[1:-1]
+                    half = seg_len // 2
+                    if idx == 0 and half > 0:
+                        win[:half] = 1.0
+                    if idx == len(starts) - 1 and half > 0:
+                        win[seg_len - half :] = 1.0
+                    win_v = win.view(1, 1, seg_len)
+                    accum[..., start:end] += pred_cpu * win_v
+                    weight_sum[..., start:end] += win_v
     finally:
         del model
         if device.type == "mps":

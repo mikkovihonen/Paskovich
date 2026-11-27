@@ -335,7 +335,7 @@ fn draw_param_dropdown(
         return;
     };
 
-    ui.label(egui::RichText::new(label).size(11.5).color(TEXT_MUTED));
+    ui.label(egui::RichText::new(label).size(11.0).color(TEXT_MUTED));
     ui.add_space(2.0);
 
     let count = info.range.step_count_usize() + 1;
@@ -345,6 +345,7 @@ fn draw_param_dropdown(
     egui::ComboBox::from_id_salt(("paskovich_dropdown", salt, id))
         .selected_text(current_text)
         .width(width)
+        .truncate()
         .show_ui(ui, |ui| {
             for i in 0..count {
                 let norm = discrete_norm(i, count);
@@ -396,8 +397,10 @@ fn draw_maestro_knob(
         ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
         let resp = param_knob(ui, state, param_id, title);
         resp.on_hover_text(tooltip);
-        ui.label(egui::RichText::new(sublabel).size(9.0).color(TEXT_MUTED))
-            .on_hover_text(tooltip);
+        ui.add(
+            egui::Label::new(egui::RichText::new(sublabel).size(8.5).color(TEXT_MUTED)).wrap(),
+        )
+        .on_hover_text(tooltip);
     });
 }
 
@@ -428,14 +431,35 @@ fn draw_discipline_selector(ui: &mut egui::Ui, state: &PluginContext<GrooveParam
         ),
     ];
 
-    ui.label(egui::RichText::new("Maestro Restraint").size(11.5).color(TEXT_MUTED))
+    ui.label(egui::RichText::new("Maestro Restraint").size(11.0).color(TEXT_MUTED))
         .on_hover_text(tooltip);
-    ui.add_space(3.0);
+    ui.add_space(2.0);
 
-    let avail = ui.available_width().max(240.0);
-    let seg_w = ((avail - 8.0) / 3.0).max(74.0);
+    let avail = ui.available_width().max(216.0);
+    let compact = avail < 260.0;
+    let font_size = if compact { 9.0 } else { 9.6 };
+    let pad_x = if compact { 4.0 } else { 5.0 };
+    let gap_x = 3.0;
+    let mut min_widths = [0.0_f32; 3];
+    for (idx, (label, _)) in segments.iter().enumerate() {
+        let galley = ui.painter().layout_no_wrap(
+            (*label).to_string(),
+            FontId::proportional(font_size),
+            TEXT_PRIMARY,
+        );
+        min_widths[idx] = galley.size().x + pad_x * 2.0 + 2.0;
+    }
+    let min_sum: f32 = min_widths.iter().sum();
+    let extra = (avail - min_sum - gap_x * 2.0).max(0.0);
+    let seg_widths = [
+        min_widths[0] + extra / 3.0,
+        min_widths[1] + extra / 3.0,
+        min_widths[2] + extra / 3.0,
+    ];
+
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = gap_x;
+        ui.spacing_mut().button_padding = Vec2::new(pad_x, 2.0);
         for (idx, (label, seg_tip)) in segments.iter().enumerate() {
             let selected = idx == active_idx;
             let fill = if selected { BRASS_ACCENT } else { WIDGET_FILL };
@@ -446,23 +470,91 @@ fn draw_discipline_selector(ui: &mut egui::Ui, state: &PluginContext<GrooveParam
                 Stroke::new(1.0_f32, BORDER_SUBTLE)
             };
             let rich = if selected {
-                egui::RichText::new(*label).size(9.8).strong().color(text_col)
+                egui::RichText::new(*label)
+                    .size(font_size)
+                    .strong()
+                    .color(text_col)
             } else {
-                egui::RichText::new(*label).size(9.8).color(text_col)
+                egui::RichText::new(*label).size(font_size).color(text_col)
             };
             let btn = egui::Button::new(rich)
                 .fill(fill)
                 .stroke(stroke)
                 .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(seg_w, 24.0));
+                .min_size(Vec2::new(seg_widths[idx], 23.0));
             if ui.add(btn).on_hover_text(*seg_tip).clicked() {
                 state.automate(param_id, discrete_norm(idx, 3));
             }
         }
     });
     ui.add_space(2.0);
-    ui.label(egui::RichText::new(sublabel).size(9.5).color(TEXT_MUTED))
-        .on_hover_text(tooltip);
+    ui.add(
+        egui::Label::new(egui::RichText::new(sublabel).size(9.0).color(TEXT_MUTED)).truncate(),
+    )
+    .on_hover_text(tooltip);
+}
+
+fn draw_vertical_divider(ui: &mut egui::Ui, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, height), Sense::hover());
+    ui.painter().line_segment(
+        [rect.center_top(), rect.center_bottom()],
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+    );
+}
+
+fn draw_bottom_knobs_zone(
+    ui: &mut egui::Ui,
+    state: &PluginContext<GrooveParams>,
+    zone_w: f32,
+    body_h: f32,
+) {
+    let col_gap = 4.0;
+    let col_w = ((zone_w - 2.0 * col_gap) / 3.0).max(60.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = col_gap;
+        for (param_id, title) in [
+            (P::GrooveFidelity, "Pocket"),
+            (P::HarmonicDivergence, "Heresy"),
+            (P::MelodicMutation, "Hubris"),
+        ] {
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, body_h),
+                Layout::top_down(Align::Center),
+                |ui| draw_maestro_knob(ui, state, param_id, title),
+            );
+        }
+    });
+}
+
+fn draw_inline_slider_row(
+    ui: &mut egui::Ui,
+    state: &PluginContext<GrooveParams>,
+    param_id: P,
+    label: &str,
+    tooltip: &str,
+    label_w: f32,
+    slider_w: f32,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_w, 20.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(label).size(11.0).color(TEXT_MUTED))
+                        .truncate(),
+                )
+                .on_hover_text(tooltip);
+            },
+        );
+        ui.spacing_mut().slider_width = slider_w;
+        let resp = param_slider(ui, state, param_id);
+        changed = resp.changed();
+        resp.on_hover_text(tooltip);
+    });
+    changed
 }
 
 fn capture_param_norms(params: &GrooveParams) -> Vec<(u32, f64)> {
@@ -1103,32 +1195,11 @@ impl GrooveUi {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
-            ui.horizontal(|ui| {
-                self.draw_paskovich_emblem(ui, 28.0);
-                ui.add_space(4.0);
-                ui.label(wide_tracked_paskovich_job());
-                ui.add_space(6.0);
-
-                if let Some(snap) = snapshot {
-                    let stability_pct = (snap.tempo_stability * 100.0).round();
-                    let summary = format!(
-                        "Subject: {} · {:.1} BPM · {} {} · {:.0}% grid",
-                        snap.filename,
-                        snap.median_bpm,
-                        snap.detected_key,
-                        scale_display(snap.detected_scale),
-                        stability_pct
-                    );
-                    ui.label(egui::RichText::new(summary).size(12.0).color(TEXT_PRIMARY));
-                } else {
-                    ui.label(
-                        egui::RichText::new("No subject submitted.")
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                    );
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let total_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(total_w, 28.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
                     let has_snap = snapshot.is_some();
                     let resp = ui
                         .scope(|ui| {
@@ -1165,11 +1236,55 @@ impl GrooveUi {
                     resp.on_hover_text(
                         "Drag full multi-track .mid arrangement out to DAW or Finder",
                     );
-                });
-            });
 
+                    let left_w = ui.available_width().max(1.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                            self.draw_paskovich_emblem(ui, 28.0);
+                            ui.add_space(4.0);
+                            ui.label(wide_tracked_paskovich_job());
+                            ui.add_space(6.0);
+
+                            if let Some(snap) = snapshot {
+                                let stability_pct = (snap.tempo_stability * 100.0).round();
+                                let summary = format!(
+                                    "Subject: {} · {:.1} BPM · {} {} · {:.0}% grid",
+                                    snap.filename,
+                                    snap.median_bpm,
+                                    snap.detected_key,
+                                    scale_display(snap.detected_scale),
+                                    stability_pct
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&summary)
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(summary);
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("No subject submitted.")
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        },
+                    );
+                },
+            );
+
+            let line2_w = ui.available_width();
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
                 if ui.button("Feed the Maestro...").clicked() {
                     self.request_dialog(ui.ctx(), DialogAction::PickAudio);
@@ -1188,6 +1303,7 @@ impl GrooveUi {
 
                 self.process_pending_dialogs(state);
 
+                let ensemble_w = (line2_w * 0.21).clamp(150.0, 185.0);
                 let fallback_profile = params.active_hardware_profile();
                 let active_profile = snapshot.map_or(
                     fallback_profile.as_str(),
@@ -1195,7 +1311,8 @@ impl GrooveUi {
                 );
                 egui::ComboBox::from_id_salt("paskovich_profile_combo")
                     .selected_text(format!("Ensemble: {}", profile_display(active_profile)))
-                    .width(185.0)
+                    .width(ensemble_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for (id, label) in [
                             ("roland_mc707_8ch", "Roland MC-707 (8ch)"),
@@ -1215,6 +1332,7 @@ impl GrooveUi {
                         }
                     });
 
+                let midi_w = (line2_w * 0.19).clamp(140.0, 175.0);
                 let port_label = params.connected_coremidi_port();
                 let display_port = if is_coremidi_port_unavailable(&port_label) {
                     "Unavailable"
@@ -1223,7 +1341,8 @@ impl GrooveUi {
                 };
                 let combo_resp = egui::ComboBox::from_id_salt("paskovich_coremidi_port")
                     .selected_text(format!("MIDI Out: {display_port}"))
-                    .width(175.0)
+                    .width(midi_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         let v_sel = self.selected_midi_port.is_none();
                         if ui
@@ -1276,102 +1395,230 @@ impl GrooveUi {
                             Some("All Notes Off flushed. The hall is quiet.".to_string());
                     }
                 }
-
-                if let Some(ref job) = self.active_job {
-                    ui.add(
-                        egui::ProgressBar::new(self.analysis_progress)
-                            .desired_width(120.0)
-                            .text(format!(
-                                "{} ({:.0}%)",
-                                self.analysis_stage,
-                                self.analysis_progress * 100.0
-                            )),
-                    );
-                    if ui.button("Cancel").clicked() {
-                        job.cancel();
-                    }
-                }
             });
         });
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn draw_right_controls(
+    fn draw_bottom_controls(
         &mut self,
         ui: &mut egui::Ui,
         state: &PluginContext<GrooveParams>,
         snapshot: Option<&UiBlueprintSnapshot>,
     ) {
-        ui.label(
-            egui::RichText::new("Maestro's Discretion")
-                .strong()
-                .size(15.5)
-                .color(BRASS_WORDMARK),
-        );
+        self.draw_bottom_controls_header(ui, state, snapshot);
+        ui.add_space(2.0);
         ui.separator();
         ui.add_space(4.0);
 
-        ui.columns(3, |cols| {
-            draw_maestro_knob(&mut cols[0], state, P::GrooveFidelity, "Pocket");
-            draw_maestro_knob(&mut cols[1], state, P::HarmonicDivergence, "Heresy");
-            draw_maestro_knob(&mut cols[2], state, P::MelodicMutation, "Hubris");
-        });
+        let total_w = ui.available_width().max(718.0);
+        let body_h = 114.0;
+        let gap_x = 6.0;
+        let usable = (total_w - 4.0 * gap_x - 2.0).max(690.0);
+        let zone1_w = (usable * 0.28).clamp(200.0, 276.0);
+        let zone3_w = (usable * 0.405).clamp(290.0, 405.0);
+        let zone2_w = (usable - zone1_w - zone3_w).max(220.0);
 
-        ui.add_space(8.0);
-        draw_discipline_selector(ui, state);
+        ui.allocate_ui_with_layout(
+            Vec2::new(total_w, body_h),
+            Layout::left_to_right(Align::TOP),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = gap_x;
 
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new("Orchestra Size (1..16)")
-                .size(11.5)
-                .color(TEXT_MUTED),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(zone1_w, body_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| draw_bottom_knobs_zone(ui, state, zone1_w, body_h),
+                );
+                draw_vertical_divider(ui, body_h);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(zone2_w, body_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| self.draw_bottom_restraint_zone(ui, state, zone2_w),
+                );
+                draw_vertical_divider(ui, body_h);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(zone3_w, body_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| self.draw_bottom_routing_zone(ui, state, snapshot, zone3_w),
+                );
+            },
         );
-        if param_slider(ui, state, P::TargetTrackCount).changed() {
+    }
+
+    fn draw_bottom_controls_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &PluginContext<GrooveParams>,
+        snapshot: Option<&UiBlueprintSnapshot>,
+    ) {
+        let total_w = ui.available_width().max(240.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(total_w, 22.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                if let Some(snap) = snapshot {
+                    if ui.small_button("New Opus").clicked()
+                        && let Err(e) = state.params().update_recipe_and_recompile(|r, _| {
+                            r.seed = r
+                                .seed
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1_442_695_040_888_963_407);
+                        })
+                    {
+                        self.status_override = Some(e);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("Manuscript: 0x{:08X}", snap.recipe.seed))
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Submit audio or Open Score to edit Key, Scale, and Opus.",
+                            )
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                }
+
+                let left_w = ui.available_width().max(1.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("Maestro's Discretion")
+                                .strong()
+                                .size(14.5)
+                                .color(BRASS_WORDMARK),
+                        );
+                    },
+                );
+            },
+        );
+    }
+
+    fn draw_bottom_restraint_zone(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &PluginContext<GrooveParams>,
+        zone_w: f32,
+    ) {
+        ui.set_width(zone_w);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        draw_discipline_selector(ui, state);
+        ui.add_space(4.0);
+
+        let wide_labels = zone_w >= 285.0;
+        let label_w = if wide_labels { 132.0 } else { 94.0 };
+        let slider_w = (zone_w - label_w - 48.0).clamp(72.0, 140.0);
+
+        let size_changed = draw_inline_slider_row(
+            ui,
+            state,
+            P::TargetTrackCount,
+            if wide_labels {
+                "Orchestra Size (1..16)"
+            } else {
+                "Orchestra Size"
+            },
+            "Target output track count (1..16)",
+            label_w,
+            slider_w,
+        );
+        if size_changed {
             self.status_override = None;
         }
-
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Opus Variation (0..127)")
-                .size(11.5)
-                .color(TEXT_MUTED),
-        );
-        param_slider(ui, state, P::SeedSlot);
-
-        ui.add_space(10.0);
-        draw_param_dropdown(
+        ui.add_space(2.0);
+        let _ = draw_inline_slider_row(
             ui,
             state,
-            P::DrumLayout,
-            "percussion_seating",
-            "Percussion Seating",
-            232.0,
+            P::SeedSlot,
+            if wide_labels {
+                "Opus Variation (0..127)"
+            } else {
+                "Opus Variation"
+            },
+            "Deterministic variation slot (0..127)",
+            label_w,
+            slider_w,
         );
-        ui.add_space(8.0);
-        draw_param_dropdown(
-            ui,
-            state,
-            P::TempoMode,
-            "conductor_clock",
-            "Conductor Clock",
-            232.0,
-        );
-        ui.add_space(8.0);
-        draw_param_dropdown(
-            ui,
-            state,
-            P::OutputMode,
-            "signal_routing",
-            "Signal Routing",
-            232.0,
-        );
+    }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(4.0);
+    fn draw_bottom_routing_zone(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &PluginContext<GrooveParams>,
+        snapshot: Option<&UiBlueprintSnapshot>,
+        zone_w: f32,
+    ) {
+        let sub_gap = 6.0;
+        let left_w = ((zone_w - sub_gap) * 0.48).clamp(138.0, 194.0);
+        let right_w = (zone_w - sub_gap - left_w).max(146.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = sub_gap;
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 100.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    draw_param_dropdown(
+                        ui,
+                        state,
+                        P::DrumLayout,
+                        "percussion_seating",
+                        "Percussion Seating",
+                        left_w,
+                    );
+                    ui.add_space(6.0);
+                    draw_param_dropdown(
+                        ui,
+                        state,
+                        P::OutputMode,
+                        "signal_routing",
+                        "Signal Routing",
+                        left_w,
+                    );
+                },
+            );
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, 100.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    draw_param_dropdown(
+                        ui,
+                        state,
+                        P::TempoMode,
+                        "conductor_clock",
+                        "Conductor Clock",
+                        right_w,
+                    );
+                    ui.add_space(6.0);
+                    self.draw_concert_key_and_mode(ui, state, snapshot, right_w);
+                },
+            );
+        });
+    }
+
+    fn draw_concert_key_and_mode(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &PluginContext<GrooveParams>,
+        snapshot: Option<&UiBlueprintSnapshot>,
+        width: f32,
+    ) {
         ui.label(
             egui::RichText::new("Concert Key & Mode")
-                .size(11.5)
+                .size(11.0)
                 .color(TEXT_MUTED),
         );
         ui.add_space(2.0);
@@ -1380,12 +1627,15 @@ impl GrooveUi {
             let mut key = snap.recipe.target_key;
             let mut scale = snap.recipe.target_scale;
             let mut changed_harmony = false;
+            let key_w = (width * 0.31).clamp(46.0, 72.0);
+            let scale_w = (width - key_w - 4.0).max(96.0);
 
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 egui::ComboBox::from_id_salt("paskovich_target_key")
                     .selected_text(key.to_string())
-                    .width(74.0)
+                    .width(key_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for pc in ALL_PITCH_CLASSES {
                             if ui.selectable_label(key == pc, pc.to_string()).clicked() {
@@ -1396,7 +1646,8 @@ impl GrooveUi {
                     });
                 egui::ComboBox::from_id_salt("paskovich_target_scale")
                     .selected_text(scale_display(scale))
-                    .width(150.0)
+                    .width(scale_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for sk in ALL_SCALES {
                             if ui.selectable_label(scale == sk, scale_display(sk)).clicked() {
@@ -1415,31 +1666,14 @@ impl GrooveUi {
             {
                 self.status_override = Some(e);
             }
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("Manuscript: 0x{:08X}", snap.recipe.seed))
-                        .monospace()
-                        .size(11.5)
-                        .color(TEXT_PRIMARY),
-                );
-                if ui.button("New Opus").clicked()
-                    && let Err(e) = state.params().update_recipe_and_recompile(|r, _| {
-                        r.seed = r
-                            .seed
-                            .wrapping_mul(6_364_136_223_846_793_005)
-                            .wrapping_add(1_442_695_040_888_963_407);
-                    })
-                {
-                    self.status_override = Some(e);
-                }
-            });
         } else {
-            ui.label(
-                egui::RichText::new("Submit audio or Open Score to edit Key, Scale, and Opus.")
-                    .size(11.0)
-                    .color(TEXT_MUTED),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("Load audio or score to edit.")
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                )
+                .wrap(),
             );
         }
     }
@@ -1502,20 +1736,13 @@ impl GrooveUi {
         state: &PluginContext<GrooveParams>,
         snapshot: &UiBlueprintSnapshot,
         arr: &CompiledArrangement,
+        max_matrix_h: f32,
     ) {
         let viewport_w = ui.available_width().max(240.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Movements & Dynamics")
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            ui.label(
-                egui::RichText::new("· Drag to export .mid · Click or right-click clips for cues")
-                    .size(11.0)
-                    .color(TEXT_MUTED),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(viewport_w, 22.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
                 if ui
                     .small_button("Fit")
                     .on_hover_text("Reset timeline zoom to fit window (1.0x)")
@@ -1524,7 +1751,11 @@ impl GrooveUi {
                     self.timeline_zoom = 1.0;
                     self.timeline_scroll_x = 0.0;
                 }
-                if ui.small_button("+").on_hover_text("Zoom in Movements & Dynamics").clicked() {
+                if ui
+                    .small_button("+")
+                    .on_hover_text("Zoom in Movements & Dynamics")
+                    .clicked()
+                {
                     self.apply_timeline_zoom(1.35, viewport_w * 0.5, viewport_w);
                 }
                 ui.label(
@@ -1537,11 +1768,39 @@ impl GrooveUi {
                             TEXT_MUTED
                         }),
                 );
-                if ui.small_button("-").on_hover_text("Zoom out Movements & Dynamics").clicked() {
+                if ui
+                    .small_button("-")
+                    .on_hover_text("Zoom out Movements & Dynamics")
+                    .clicked()
+                {
                     self.apply_timeline_zoom(1.0 / 1.35, viewport_w * 0.5, viewport_w);
                 }
-            });
-        });
+
+                let left_w = ui.available_width().max(1.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                        ui.label(
+                            egui::RichText::new("Movements & Dynamics")
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "· Drag to export .mid · Click or right-click clips for cues",
+                                )
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+            },
+        );
         ui.add_space(4.0);
 
         #[allow(clippy::cast_precision_loss)]
@@ -1551,7 +1810,8 @@ impl GrooveUi {
         let row_pitch = row_h + 2.0;
         #[allow(clippy::cast_precision_loss)]
         let all_rows_h = (arr.tracks.len() as f32) * row_pitch;
-        let matrix_viewport_h = all_rows_h.clamp(row_pitch, 8.0 * row_pitch);
+        let capped_max = max_matrix_h.clamp(row_pitch, 8.0 * row_pitch);
+        let matrix_viewport_h = all_rows_h.clamp(row_pitch, capped_max);
 
         let mut header_rect_out = Rect::NOTHING;
         let mut matrix_viewport_rect = Rect::NOTHING;
@@ -1690,17 +1950,31 @@ impl GrooveUi {
                 ui.add_space(4.0);
 
                 // 2. Vertically Scrollable Matrix Covering ALL 1..=16 Tracks
-                let vscroll_out = egui::ScrollArea::vertical()
-                    .id_salt("paskovich_matrix_vscroll")
-                    .min_scrolled_height(matrix_viewport_h)
-                    .max_height(matrix_viewport_h)
-                    .auto_shrink([false, true])
-                    .scroll_source(ScrollSource {
-                        drag: false,
-                        scroll_bar: true,
-                        mouse_wheel: !zoom_mods_active,
-                    })
-                    .show(ui, |ui| {
+                let vscroll_out = ui
+                    .scope(|ui| {
+                        let mut scroll = egui::style::ScrollStyle::solid();
+                        scroll.bar_width = 7.0;
+                        scroll.bar_inner_margin = 4.0;
+                        ui.style_mut().spacing.scroll = scroll;
+                        ui.visuals_mut().widgets.inactive.bg_fill =
+                            Color32::from_rgb(0x4E, 0x46, 0x5A);
+                        ui.visuals_mut().widgets.hovered.bg_fill = BRASS_ACCENT;
+                        ui.visuals_mut().widgets.active.bg_fill = BRASS_WORDMARK;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("paskovich_matrix_vscroll")
+                            .min_scrolled_height(matrix_viewport_h)
+                            .max_height(matrix_viewport_h)
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .scroll_source(ScrollSource {
+                                drag: false,
+                                scroll_bar: true,
+                                mouse_wheel: !zoom_mods_active,
+                            })
+                            .show(ui, |ui| {
                         let (matrix_rect, _) = ui.allocate_exact_size(
                             Vec2::new(canvas_w, all_rows_h.max(row_h)),
                             Sense::hover(),
@@ -1871,7 +2145,9 @@ impl GrooveUi {
                                 resp.on_hover_text(tip);
                             }
                         }
-                    });
+                    })
+                    })
+                    .inner;
                 matrix_viewport_rect = vscroll_out.inner_rect;
                     })
             })
@@ -1967,14 +2243,27 @@ impl GrooveUi {
         });
         ui.add_space(4.0);
 
-        egui::ScrollArea::vertical()
-            .id_salt("paskovich_roster_vscroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for track in &arr.tracks {
-                    self.draw_track_row(ui, params, snapshot, arr, track);
-                }
-            });
+        let roster_scroll_h = ui.available_height().max(48.0);
+        ui.scope(|ui| {
+            let mut scroll = egui::style::ScrollStyle::solid();
+            scroll.bar_width = 7.0;
+            scroll.bar_inner_margin = 4.0;
+            ui.style_mut().spacing.scroll = scroll;
+            ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(0x4E, 0x46, 0x5A);
+            ui.visuals_mut().widgets.hovered.bg_fill = BRASS_ACCENT;
+            ui.visuals_mut().widgets.active.bg_fill = BRASS_WORDMARK;
+            ui.spacing_mut().item_spacing.y = 3.0;
+            egui::ScrollArea::vertical()
+                .id_salt("paskovich_roster_vscroll")
+                .max_height(roster_scroll_h)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    for track in &arr.tracks {
+                        self.draw_track_row(ui, params, snapshot, arr, track);
+                    }
+                });
+        });
     }
 
     fn draw_track_row(
@@ -2002,7 +2291,9 @@ impl GrooveUi {
             .fill(CARD_BG)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 let total_w = ui.available_width();
                 let row_h = ui.spacing().interact_size.y.max(22.0);
                 ui.allocate_ui_with_layout(
@@ -2016,42 +2307,49 @@ impl GrooveUi {
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                            let drag_chip = egui::Button::new("Drag .mid")
-                                .sense(Sense::click_and_drag());
-                            let drag_resp = ui.add(drag_chip);
-                            if drag_resp.drag_started() {
-                                self.trigger_drag_midi(
-                                    snapshot,
-                                    &ExportScope::SingleTrack {
-                                        track_index: track.track_index,
-                                    },
-                                    &track.role_label,
-                                );
-                            }
-                            drag_resp.on_hover_text("Drag track SMF (.mid) to DAW or Finder");
+                                let drag_chip = egui::Button::new("Drag .mid")
+                                    .sense(Sense::click_and_drag());
+                                let drag_resp = ui.add(drag_chip);
+                                if drag_resp.drag_started() {
+                                    self.trigger_drag_midi(
+                                        snapshot,
+                                        &ExportScope::SingleTrack {
+                                            track_index: track.track_index,
+                                        },
+                                        &track.role_label,
+                                    );
+                                }
+                                drag_resp.on_hover_text("Drag track SMF (.mid) to DAW or Finder");
 
-                            let dot_color = tier_color(track.energy_tier);
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
+                                let dot_color = tier_color(track.energy_tier);
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
 
-                            ui.label(
-                                egui::RichText::new(&track.midi_track_name)
-                                    .strong()
-                                    .size(12.5)
-                                    .color(if is_muted { TEXT_MUTED } else { TEXT_PRIMARY }),
-                            )
-                            .on_hover_text(&stems_tooltip);
-
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(track.source_stem_ids.join("+"))
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&track.midi_track_name)
+                                            .strong()
+                                            .size(12.5)
+                                            .color(if is_muted {
+                                                TEXT_MUTED
+                                            } else {
+                                                TEXT_PRIMARY
+                                            }),
+                                    )
+                                    .truncate(),
                                 )
-                                .truncate(),
-                            )
-                            .on_hover_text(&stems_tooltip);
+                                .on_hover_text(&stems_tooltip);
+
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(track.source_stem_ids.join("+"))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&stems_tooltip);
                             },
                         );
                     },
@@ -2134,7 +2432,8 @@ impl GrooveUi {
         let art_text = song_art.map_or("Art: Auto", articulation_label);
         egui::ComboBox::from_id_salt(("paskovich_track_art", track.track_index))
             .selected_text(art_text)
-            .width(96.0)
+            .width(88.0)
+            .truncate()
             .show_ui(ui, |ui| {
                 if ui.selectable_label(song_art.is_none(), "Auto").clicked()
                     && let Err(e) = params.set_whole_song_track_articulation(
@@ -2207,8 +2506,9 @@ impl GrooveUi {
         let ch_before = ch;
         egui::ComboBox::from_id_salt(("paskovich_track_ch", track.track_index))
             .selected_text(format!("Ch {ch}"))
-            .width(64.0)
+            .width(56.0)
             .height(360.0)
+            .truncate()
             .show_ui(ui, |ui| {
                 for c in 1..=16u8 {
                     ui.selectable_value(&mut ch, c, format!("Ch {c}"));
@@ -2236,30 +2536,30 @@ impl GrooveUi {
         if let Some(snap) = snapshot
             && let Some(ref arr) = snap.arrangement
         {
-            self.draw_timeline_and_matrix(ui, state, snap, arr);
-            ui.add_space(8.0);
+            let center_avail_h = ui.available_height();
+            let timeline_chrome_h = 84.0;
+            let separator_h = 12.0;
+            let min_roster_total_h = (center_avail_h * 0.44).clamp(112.0, 210.0);
+            let max_matrix_h = (center_avail_h - timeline_chrome_h - separator_h - min_roster_total_h)
+                .clamp(24.0, 8.0 * 24.0);
+
+            self.draw_timeline_and_matrix(ui, state, snap, arr, max_matrix_h);
+            ui.add_space(6.0);
             ui.separator();
+            ui.add_space(2.0);
             self.draw_track_rack(ui, state.params(), snap, arr);
         } else {
             self.draw_empty_drop_zone(ui);
         }
     }
-}
 
-impl EditorUi<GrooveParams> for GrooveUi {
-    fn ui(&mut self, ui: &mut egui::Ui, state: &PluginContext<GrooveParams>) {
-        self.poll_background_events(ui.ctx(), state);
-        let snapshot = state.params().ui_snapshot();
+    fn draw_status_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &PluginContext<GrooveParams>,
+        snapshot: Option<&UiBlueprintSnapshot>,
+    ) {
         let has_blueprint = snapshot.is_some();
-
-        egui::Panel::top("paskovich_top_bar")
-            .exact_size(76.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(10.0))
-            .show_inside(ui, |ui| {
-                self.draw_top_bar(ui, state, snapshot.as_ref());
-            });
-
         let coremidi_port = state.params().connected_coremidi_port();
         let output_mode = state.params().output_mode.value();
         let coremidi_routing_active = matches!(
@@ -2268,56 +2568,102 @@ impl EditorUi<GrooveParams> for GrooveUi {
                 | crate::params::OutputModeParam::CoreMidiOnly
         );
         let track_count = snapshot
-            .as_ref()
             .and_then(|s| s.arrangement.as_ref().map(|a| a.tracks.len()))
-            .or_else(|| {
-                snapshot
-                    .as_ref()
-                    .map(|s| usize::from(s.recipe.target_track_count))
+            .or_else(|| snapshot.map(|s| usize::from(s.recipe.target_track_count)));
+
+        let total_w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            Vec2::new(total_w, 20.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                let about_btn = egui::Button::new(
+                    egui::RichText::new("Op. 3310")
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE));
+                if ui
+                    .add(about_btn)
+                    .on_hover_text("About Maestro Pyotr Paskovich")
+                    .clicked()
+                {
+                    self.show_about_modal = !self.show_about_modal;
+                }
+
+                if let Some(ref job) = self.active_job {
+                    if ui.small_button("Cancel").clicked() {
+                        job.cancel();
+                    }
+                    ui.add(
+                        egui::ProgressBar::new(self.analysis_progress)
+                            .desired_width(115.0)
+                            .text(format!(
+                                "{} ({:.0}%)",
+                                self.analysis_stage,
+                                self.analysis_progress * 100.0
+                            )),
+                    );
+                }
+
+                let left_w = ui.available_width().max(1.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let status = self.effective_status_line(
+                            has_blueprint,
+                            track_count,
+                            &coremidi_port,
+                            coremidi_routing_active,
+                        );
+                        let status_color = if status == MSG_ERR_NO_COREMIDI
+                            || status == MSG_ERR_INVALID_AUDIO
+                            || status == MSG_ERR_SILENT_AUDIO
+                            || status == MSG_ERR_FAILED_OR_CANCELLED
+                        {
+                            Color32::from_rgb(0xE0, 0x7A, 0x7A)
+                        } else if status == MSG_STATUS_MONOPHONIC {
+                            BRASS_WORDMARK
+                        } else {
+                            TEXT_MUTED
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(status).size(11.5).color(status_color),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+            },
+        );
+    }
+}
+
+impl EditorUi<GrooveParams> for GrooveUi {
+    fn ui(&mut self, ui: &mut egui::Ui, state: &PluginContext<GrooveParams>) {
+        self.poll_background_events(ui.ctx(), state);
+        let snapshot = state.params().ui_snapshot();
+
+        egui::Panel::top("paskovich_top_bar")
+            .exact_size(76.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(8.0))
+            .show_inside(ui, |ui| {
+                self.draw_top_bar(ui, state, snapshot.as_ref());
             });
 
         egui::Panel::bottom("paskovich_status_bar")
             .exact_size(28.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(6.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
             .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let status = self.effective_status_line(
-                        has_blueprint,
-                        track_count,
-                        &coremidi_port,
-                        coremidi_routing_active,
-                    );
-                    let status_color = if status == MSG_ERR_NO_COREMIDI
-                        || status == MSG_ERR_INVALID_AUDIO
-                        || status == MSG_ERR_SILENT_AUDIO
-                        || status == MSG_ERR_FAILED_OR_CANCELLED
-                    {
-                        Color32::from_rgb(0xE0, 0x7A, 0x7A)
-                    } else if status == MSG_STATUS_MONOPHONIC {
-                        BRASS_WORDMARK
-                    } else {
-                        TEXT_MUTED
-                    };
-                    ui.label(egui::RichText::new(status).size(11.5).color(status_color));
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let about_btn = egui::Button::new(
-                            egui::RichText::new("Op. 3310")
-                                .size(10.5)
-                                .color(TEXT_MUTED),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE));
-                        if ui
-                            .add(about_btn)
-                            .on_hover_text("About Maestro Pyotr Paskovich")
-                            .clicked()
-                        {
-                            self.show_about_modal = !self.show_about_modal;
-                        }
-                    });
-                });
+                self.draw_status_bar(ui, state, snapshot.as_ref());
             });
 
         if self.show_about_modal {
@@ -2336,12 +2682,12 @@ impl EditorUi<GrooveParams> for GrooveUi {
             );
         }
 
-        egui::Panel::right("paskovich_right_controls")
-            .exact_size(348.0)
+        egui::Panel::bottom("paskovich_maestro_controls")
+            .exact_size(164.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(12.0))
+            .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(8.0))
             .show_inside(ui, |ui| {
-                self.draw_right_controls(ui, state, snapshot.as_ref());
+                self.draw_bottom_controls(ui, state, snapshot.as_ref());
             });
 
         egui::CentralPanel::default()
@@ -2388,7 +2734,7 @@ impl GrooveEditor {
             .with_visuals(concert_hall_noir_visuals())
             .resizable(true)
             .maximizable(true)
-            .min_size((880, 560));
+            .min_size((760, 560));
 
         let editor: Box<dyn Editor> = Box::new(Self {
             inner,

@@ -29,7 +29,6 @@ pub struct MeasureArc {
     pub section_label: SectionLabel,
     pub occurrence: u8,
     pub motif_id: u16,
-    pub is_variant: bool,
     pub phrase_pos: u8,
     pub phrase_len: u8,
     pub is_turnaround_bar: bool,
@@ -212,6 +211,7 @@ fn clone_bar_events_to_target_bar(
     let donor_len = timing.bar_duration_ticks_at_tick(donor_start).max(1);
     let target_len = timing.bar_duration_ticks_at_tick(target_start).max(1);
 
+    let target_tpb = crate::timing::ticks_per_beat(timing.time_sig_at_bar(target_bar)).max(1.0);
     let mut cloned = Vec::new();
     for item in events {
         if item.event.bar != donor_bar {
@@ -224,16 +224,27 @@ fn clone_bar_events_to_target_bar(
             u64::try_from(u128::from(rel_ticks) * u128::from(target_len) / u128::from(donor_len))
                 .unwrap_or(rel_ticks)
         };
-        let new_start = target_start.saturating_add(scaled_rel.min(target_len.saturating_sub(1)));
+        let clamped_rel = scaled_rel.min(target_len.saturating_sub(1));
+        let new_start = target_start.saturating_add(clamped_rel);
+        #[allow(clippy::cast_precision_loss)]
+        let new_snapped_beat_in_bar = (clamped_rel as f64) / target_tpb;
+        let new_beat_pos = 1.0 + new_snapped_beat_in_bar;
+        let new_tick_in_bar = u32::try_from(clamped_rel).unwrap_or(15_360).min(15_360);
         let new_ev = RhythmicEvent {
             bar: target_bar,
+            beat_pos: new_beat_pos,
+            tick_in_bar: new_tick_in_bar,
+            poly_group_id: item
+                .event
+                .poly_group_id
+                .map(|pg| pg ^ target_bar.wrapping_mul(0x9E37_79B9)),
             ..item.event.clone()
         };
         cloned.push(SnappedEvent {
             event: new_ev,
             start_tick: new_start,
-            dur_ticks: item.dur_ticks.min(target_len.saturating_sub(scaled_rel).max(1)),
-            snapped_beat_in_bar: item.snapped_beat_in_bar,
+            dur_ticks: item.dur_ticks.min(target_len.saturating_sub(clamped_rel).max(1)),
+            snapped_beat_in_bar: new_snapped_beat_in_bar,
             sub_grid: item.sub_grid,
             is_strong_beat: item.is_strong_beat,
         });
@@ -577,51 +588,46 @@ struct StemClusterCfg<'a> {
     chorus_lift_bars: &'a BTreeMap<u32, u8>,
 }
 
-type FamilyCanonicalEntry = (u16, Vec<BarFingerprint>, u16);
+type FamilyCanonicalEntry = Vec<(u16, BarFingerprint)>;
 
 fn resolve_bar_motif_id(
     bar: u32,
     phrase_pos: u32,
-    is_phrase_end: bool,
     sec_label: SectionLabel,
     fps: &BTreeMap<u32, BarFingerprint>,
     family_canonicals: &mut BTreeMap<(SectionLabel, u32), FamilyCanonicalEntry>,
     next_motif_id: &mut u16,
-) -> (u16, bool, Option<u16>) {
+) -> (u16, Option<u16>) {
     let slot_bucket = phrase_pos % 2;
     let Some(fp) = fps.get(&bar) else {
-        return (0, false, None);
+        return (0, None);
     };
     let entry = family_canonicals
         .entry((sec_label, slot_bucket))
         .or_insert_with(|| {
             let id = *next_motif_id;
             *next_motif_id = next_motif_id.saturating_add(1);
-            (id, vec![fp.clone()], id)
+            vec![(id, fp.clone())]
         });
 
     let best_match = entry
-        .1
         .iter()
         .enumerate()
-        .map(|(idx, cand)| (idx, bar_similarity(fp, cand)))
+        .map(|(idx, (_, cand))| (idx, bar_similarity(fp, cand)))
         .max_by(|a, b| a.1.total_cmp(&b.1));
 
-    let (motif_id, is_var) = if let Some((idx, sim)) = best_match
+    let motif_id = if let Some((idx, sim)) = best_match
         && sim >= 0.58
     {
-        let assigned = if idx == 0 { entry.0 } else { entry.2 };
-        let var = phrase_pos >= 2 || is_phrase_end || sim < 0.85;
-        (assigned, var)
+        entry[idx].0
     } else {
         let new_id = *next_motif_id;
         *next_motif_id = next_motif_id.saturating_add(1);
-        entry.1.push(fp.clone());
-        entry.2 = new_id;
-        (new_id, phrase_pos >= 2)
+        entry.push((new_id, fp.clone()));
+        new_id
     };
-    let base_id = (entry.0 != motif_id).then_some(entry.0);
-    (motif_id, is_var, base_id)
+    let base_id = (entry[0].0 != motif_id).then_some(entry[0].0);
+    (motif_id, base_id)
 }
 
 fn annotate_stem_bars_and_motifs(
@@ -670,10 +676,9 @@ fn annotate_stem_bars_and_motifs(
                 BarCadenceGoal::None
             };
 
-            let (motif_id, is_variant, base_id) = resolve_bar_motif_id(
+            let (motif_id, base_id) = resolve_bar_motif_id(
                 bar,
                 phrase_pos,
-                is_phrase_end,
                 sec.label,
                 &fps,
                 &mut family_canonicals,
@@ -710,7 +715,6 @@ fn annotate_stem_bars_and_motifs(
                     section_label: sec.label,
                     occurrence: occ,
                     motif_id,
-                    is_variant,
                     phrase_pos: u8::try_from(phrase_pos).unwrap_or(0),
                     phrase_len: u8::try_from(phrase_len).unwrap_or(4),
                     is_turnaround_bar: turn_tick != u64::MAX,

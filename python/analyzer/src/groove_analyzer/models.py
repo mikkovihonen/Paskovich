@@ -18,25 +18,27 @@ from pydantic import (
 
 SCHEMA_VERSION = "2.0.0"
 
-FiniteFloat = Annotated[float, Field()]
-
 
 class StrictIrModel(BaseModel):
     """Base model enforcing JSON Schema `additionalProperties: false` and finite floats."""
 
     model_config = ConfigDict(extra="forbid")
 
-    @field_validator("*", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _reject_bool_for_numeric(cls, value: object, info: object) -> object:
-        field_name = getattr(info, "field_name", None)
-        if field_name is not None and field_name in cls.model_fields:
-            ann = cls.model_fields[field_name].annotation
-            if ann is bool or ann is StrictBool:
-                return value
-            if isinstance(value, bool):
-                raise ValueError(f"{field_name} must be numeric, not bool")
-        return value
+    def _reject_bool_for_numeric(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        for field_name, value in data.items():
+            if field_name in cls.model_fields:
+                ann = cls.model_fields[field_name].annotation
+                if ann is bool or ann is StrictBool:
+                    continue
+                if isinstance(value, bool):
+                    raise ValueError(f"{field_name} must be numeric, not bool")
+                if isinstance(value, dict) and any(isinstance(v, bool) for v in value.values()):
+                    raise ValueError(f"{field_name} values must be numeric, not bool")
+        return data
 
 
 class PitchClass(StrEnum):
@@ -174,7 +176,7 @@ class SourceMeta(StrictIrModel):
     filename: str = Field(min_length=1)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     duration_sec: float = Field(gt=0.0, allow_inf_nan=False)
-    sample_rate: StrictInt = Field(ge=8000)
+    sample_rate: StrictInt = Field(ge=8000, le=4_294_967_295)
     detected_key: PitchClass
     detected_scale: ScaleKind
     median_bpm: float = Field(ge=20.0, le=300.0, allow_inf_nan=False)
@@ -183,7 +185,7 @@ class SourceMeta(StrictIrModel):
 
 
 class TempoPoint(StrictIrModel):
-    bar: StrictInt = Field(ge=1)
+    bar: StrictInt = Field(ge=1, le=4_294_967_295)
     beat: float = Field(ge=1.0, allow_inf_nan=False)
     time_sec: float = Field(ge=0.0, allow_inf_nan=False)
     bpm: float = Field(ge=20.0, le=300.0, allow_inf_nan=False)
@@ -203,8 +205,8 @@ class TempoPoint(StrictIrModel):
 class Section(StrictIrModel):
     id: str = Field(min_length=1)
     label: SectionLabel
-    start_bar: StrictInt = Field(ge=1)
-    end_bar: StrictInt = Field(ge=2)
+    start_bar: StrictInt = Field(ge=1, le=4_294_967_295)
+    end_bar: StrictInt = Field(ge=2, le=4_294_967_295)
     energy_score: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     energy_tier: EnergyTier
     per_stem_energy: dict[str, Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]]
@@ -220,7 +222,7 @@ class Section(StrictIrModel):
 
 
 class ChordEvent(StrictIrModel):
-    bar: StrictInt = Field(ge=1)
+    bar: StrictInt = Field(ge=1, le=4_294_967_295)
     beat: float = Field(ge=1.0, allow_inf_nan=False)
     duration_beats: float = Field(gt=0.0, allow_inf_nan=False)
     degree: StrictInt = Field(ge=1, le=7)
@@ -233,7 +235,7 @@ class ChordEvent(StrictIrModel):
 
 
 class RhythmicEvent(StrictIrModel):
-    bar: StrictInt = Field(ge=1)
+    bar: StrictInt = Field(ge=1, le=4_294_967_295)
     beat_pos: float = Field(ge=1.0, allow_inf_nan=False)
     tick_in_bar: StrictInt = Field(ge=0, le=15360)
     subdivision_hint: SubdivisionKind = SubdivisionKind.SIXTEENTH
@@ -246,7 +248,7 @@ class RhythmicEvent(StrictIrModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
     contour_step: StrictInt | None = Field(default=None, ge=-24, le=24)
     pitch_register_norm: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
-    poly_group_id: StrictInt | None = Field(default=None, ge=0)
+    poly_group_id: StrictInt | None = Field(default=None, ge=0, le=4_294_967_295)
 
 
 class Stem(StrictIrModel):
@@ -302,6 +304,12 @@ class HardwareProfile(StrictIrModel):
     drum_note_map: dict[StemRole, Annotated[StrictInt, Field(ge=0, le=127)]]
     default_channels: list[HardwareChannelDefault] = Field(min_length=1)
 
+    @model_validator(mode="after")
+    def _validate_track_counts(self) -> HardwareProfile:
+        if self.default_track_count > self.max_tracks:
+            raise ValueError("default_track_count must not exceed max_tracks")
+        return self
+
 
 NonEmptyStr = Annotated[str, Field(min_length=1)]
 
@@ -324,12 +332,13 @@ class DirectionTargetTrack(StrictIrModel):
     track_index: StrictInt = Field(ge=0, le=15)
 
 
-DirectionTarget = (
+DirectionTarget = Annotated[
     DirectionTargetTutti
     | DirectionTargetDrumSection
     | DirectionTargetTonalSection
-    | DirectionTargetTrack
-)
+    | DirectionTargetTrack,
+    Field(discriminator="kind"),
+]
 
 
 class DirectionScopeWholeSong(StrictIrModel):
@@ -343,8 +352,8 @@ class DirectionScopeSection(StrictIrModel):
 
 class DirectionScopeBarRange(StrictIrModel):
     kind: Literal["bar_range"] = "bar_range"
-    start_bar: StrictInt = Field(ge=1)
-    end_bar: StrictInt = Field(ge=2)
+    start_bar: StrictInt = Field(ge=1, le=4_294_967_295)
+    end_bar: StrictInt = Field(ge=2, le=4_294_967_295)
 
     @model_validator(mode="after")
     def _validate_bar_span(self) -> DirectionScopeBarRange:
@@ -353,7 +362,10 @@ class DirectionScopeBarRange(StrictIrModel):
         return self
 
 
-DirectionScope = DirectionScopeWholeSong | DirectionScopeSection | DirectionScopeBarRange
+DirectionScope = Annotated[
+    DirectionScopeWholeSong | DirectionScopeSection | DirectionScopeBarRange,
+    Field(discriminator="kind"),
+]
 
 
 class ArticulationMark(StrEnum):
@@ -439,7 +451,7 @@ class ScoreDirection(StrictIrModel):
 
 class GenerationRecipe(StrictIrModel):
     prng_algo: Literal[PrngAlgo.CHACHA8] = PrngAlgo.CHACHA8
-    seed: StrictInt = Field(ge=0)
+    seed: StrictInt = Field(ge=0, le=18_446_744_073_709_551_615)
     seed_slot: StrictInt = Field(ge=0, le=127)
     target_track_count: StrictInt = Field(ge=1, le=16)
     drum_layout: DrumLayout

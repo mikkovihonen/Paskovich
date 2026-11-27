@@ -474,6 +474,12 @@ impl HardwareProfile {
         if !(1..=16).contains(&self.max_tracks) {
             return Err(fail("custom_profile.max_tracks", "must be in 1..=16"));
         }
+        if self.default_track_count > self.max_tracks {
+            return Err(fail(
+                "custom_profile.default_track_count",
+                "must not exceed max_tracks",
+            ));
+        }
         if self.energy_cc > 127 {
             return Err(fail("custom_profile.energy_cc", "must be in 0..=127"));
         }

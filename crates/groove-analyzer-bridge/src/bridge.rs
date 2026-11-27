@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -129,6 +130,10 @@ impl AnalyzerConfig {
         {
             let mut cfg = Self::direct_python(py);
             cfg.models_dir = models_dir;
+            if cfg.ffmpeg_executable.is_none() {
+                cfg.ffmpeg_executable =
+                    resolve_dev_ffmpeg(workspace_analyzer_hint, bundle_resources);
+            }
             return Some(cfg);
         }
 
@@ -456,6 +461,17 @@ pub struct AnalyzerJobHandle {
     work_dir: PathBuf,
 }
 
+fn signal_process_group(pgid: u32, sig: libc::c_int) {
+    if let Ok(pid_i32) = i32::try_from(pgid)
+        && pid_i32 > 0
+    {
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = libc::kill(-pid_i32, sig);
+        }
+    }
+}
+
 impl AnalyzerJobHandle {
     /// Request cancellation of the running ML subprocess and worker thread.
     pub fn cancel(&self) {
@@ -463,12 +479,7 @@ impl AnalyzerJobHandle {
         if let Ok(guard) = self.child_pid.lock()
             && let Some(pid) = *guard
         {
-            // Terminate subprocess promptly via SIGTERM; the worker thread also calls Child::kill.
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            signal_process_group(pid, libc::SIGTERM);
         }
     }
 
@@ -544,9 +555,13 @@ fn create_isolated_work_dir() -> Result<(PathBuf, String), BridgeError> {
 
 fn read_bounded_stderr(stderr: impl Read + Send + 'static) -> JoinHandle<String> {
     thread::spawn(move || {
-        let reader = BufReader::new(stderr);
+        let mut reader = BufReader::new(stderr);
         let mut buf = Vec::new();
-        let _ = reader.take(64 * 1024).read_to_end(&mut buf);
+        {
+            let mut limited = (&mut reader).take(64 * 1024);
+            let _ = limited.read_to_end(&mut buf);
+        }
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
         String::from_utf8_lossy(&buf).into_owned()
     })
 }
@@ -631,7 +646,15 @@ pub fn build_analyzer_command(
         }
         AnalyzerRuntime::DirectPython { python_executable } => {
             env.insert("PYTHONNOUSERSITE".to_string(), "1".to_string());
-            env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+            let path_env = config
+                .ffmpeg_executable
+                .as_ref()
+                .and_then(|ff| ff.parent())
+                .map_or_else(
+                    || "/usr/bin:/bin".to_string(),
+                    |dir| format!("{}:/usr/bin:/bin", dir.display()),
+                );
+            env.insert("PATH".to_string(), path_env);
             let mut py_args = vec!["-m".to_string(), "groove_analyzer.cli".to_string()];
             py_args.extend(common_args);
             (python_executable.clone(), py_args, None)
@@ -656,6 +679,26 @@ pub fn build_analyzer_command(
     }
 }
 
+fn clear_child_pid(child_pid: &Mutex<Option<u32>>) -> Option<u32> {
+    child_pid.lock().ok().and_then(|mut guard| guard.take())
+}
+
+fn kill_child_process_group(child: &mut Child, child_pid: &Mutex<Option<u32>>) {
+    let pgid = child_pid.lock().ok().and_then(|guard| *guard).unwrap_or_else(|| child.id());
+    signal_process_group(pgid, libc::SIGTERM);
+    for _ in 0..8 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            clear_child_pid(child_pid);
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    signal_process_group(pgid, libc::SIGKILL);
+    let _ = child.kill();
+    let _ = child.wait();
+    clear_child_pid(child_pid);
+}
+
 fn wait_for_child_or_cancel(
     child: &mut Child,
     cancel_flag: &AtomicBool,
@@ -664,24 +707,19 @@ fn wait_for_child_or_cancel(
 ) -> Option<std::process::ExitStatus> {
     loop {
         if cancel_flag.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Ok(mut guard) = child_pid.lock() {
-                *guard = None;
-            }
+            kill_child_process_group(child, child_pid);
             let _ = tx.send(AnalyzerEvent::Cancelled);
             return None;
         }
 
         match child.try_wait() {
-            Ok(Some(st)) => return Some(st),
+            Ok(Some(st)) => {
+                clear_child_pid(child_pid);
+                return Some(st);
+            }
             Ok(None) => thread::sleep(Duration::from_millis(25)),
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Ok(mut guard) = child_pid.lock() {
-                    *guard = None;
-                }
+                kill_child_process_group(child, child_pid);
                 let _ = tx.send(AnalyzerEvent::Failed(format!(
                     "error waiting for analyzer process: {e}"
                 )));
@@ -717,6 +755,15 @@ fn run_sidecar_worker(
     }
     for (k, v) in &cmd_spec.env {
         cmd.env(k, v);
+    }
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 
     let mut child: Child = match cmd.spawn() {

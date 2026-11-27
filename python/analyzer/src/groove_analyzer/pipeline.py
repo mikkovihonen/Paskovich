@@ -84,15 +84,17 @@ def resolve_bundled_ffmpeg() -> Path:
             f"PASKOVICH_FFMPEG does not point to an executable ffmpeg binary: {cand}"
         )
 
-    candidates = [
-        Path(sys.executable).resolve().parent / "ffmpeg",
-        Path(__file__).resolve().parents[4]
-        / "target"
-        / "dist"
-        / "ffmpeg-stage"
-        / "bin"
-        / "ffmpeg",
-    ]
+    candidates = [Path(sys.executable).resolve().parent / "ffmpeg"]
+    resolved_file = Path(__file__).resolve()
+    if len(resolved_file.parents) > 4:
+        candidates.append(
+            resolved_file.parents[4]
+            / "target"
+            / "dist"
+            / "ffmpeg-stage"
+            / "bin"
+            / "ffmpeg"
+        )
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
@@ -112,6 +114,7 @@ def _ingest_and_normalize(
     ffmpeg_bin = resolve_bundled_ffmpeg()
     cmd = [
         str(ffmpeg_bin),
+        "-nostdin",
         "-y",
         "-v",
         "error",
@@ -125,7 +128,7 @@ def _ingest_and_normalize(
         "pcm_f32le",
         str(norm_wav_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     if proc.returncode != 0 or not norm_wav_path.is_file():
         raise RuntimeError(
             f"ffmpeg ingest failed (rc={proc.returncode}): {proc.stderr.strip()}"
@@ -218,7 +221,7 @@ def _run_demucs_model(
         del model
         _mps_cleanup()
 
-    sources = (sources[0] * std + mean).cpu()
+    sources = (sources[0] * std).cpu()
     return source_names, sources
 
 
@@ -923,7 +926,19 @@ def _track_beats_beat_this(
             gap0 = beats_refined[0] - first_a
             if first_a <= 0.025 and med_dt > 0.25 and abs(gap0 - med_dt) <= 0.08 * med_dt:
                 beats_refined.insert(0, first_a)
-                if len(downbeats_raw) > 0 and abs(float(downbeats_raw[0]) - beats_refined[min(4, len(beats_refined) - 1)]) <= 0.12:
+                inferred_bpb = 4
+                if len(downbeats_raw) >= 2:
+                    db_diffs = np.diff(np.asarray(downbeats_raw, dtype=np.float64))
+                    pos_diffs = db_diffs[db_diffs > 0.25]
+                    if len(pos_diffs) > 0:
+                        est_bpb = int(round(float(np.median(pos_diffs)) / med_dt))
+                        if 2 <= est_bpb <= 12:
+                            inferred_bpb = est_bpb
+                if (
+                    len(downbeats_raw) > 0
+                    and len(beats_refined) > inferred_bpb
+                    and abs(float(downbeats_raw[0]) - beats_refined[inferred_bpb]) <= 0.12
+                ):
                     downbeats_raw = np.concatenate([[first_a], np.asarray(downbeats_raw, dtype=np.float64)])
 
         # Fine consensus-guarded per-beat lock onto neural kick/snare/clap anchors within +-35 ms
@@ -998,24 +1013,19 @@ def _analyze_structure_allin1_mlx(
     spec_dir = work_dir / "allin1_spec"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    prev_cwd = Path.cwd()
-    os.chdir(work_dir)
-    try:
-        result = allin1_analyze(
-            paths=[str(norm_wav_path)],
-            out_dir=str(out_dir),
-            demix_dir=str(demix_dir),
-            spec_dir=str(spec_dir),
-            stems_dir=str(stems_dir),
-            model="harmonix-all",
-            device="mlx",
-            multiprocess=False,
-            keep_byproducts=False,
-            mlx_weights_dir=str(weights_dir),
-            demix_seed=42,
-        )
-    finally:
-        os.chdir(prev_cwd)
+    result = allin1_analyze(
+        paths=[str(norm_wav_path)],
+        out_dir=str(out_dir),
+        demix_dir=str(demix_dir),
+        spec_dir=str(spec_dir),
+        stems_dir=str(stems_dir),
+        model="harmonix-all",
+        device="mlx",
+        multiprocess=False,
+        keep_byproducts=False,
+        mlx_weights_dir=str(weights_dir),
+        demix_seed=42,
+    )
 
     res_obj = result[0] if isinstance(result, list) else result
     return [(float(seg.start), float(seg.end), str(seg.label)) for seg in res_obj.segments]
@@ -1194,6 +1204,8 @@ def run_analysis(
             from basic_pitch.inference import Model as BPModel
 
             bp_model = BPModel(manifest["basic_pitch"]["onnx"])
+            inst_wav = job_root / "instrumental.wav"
+            low_end_ref_path = inst_wav if inst_wav.is_file() else norm_wav
             tonal_raw, tonal_energy = extract_tonal_stems(
                 tonal_paths,
                 grid,
@@ -1201,6 +1213,7 @@ def run_analysis(
                 bp_model,
                 fcpe_pt_path=Path(manifest["fcpe"]["pt"]),
                 tonal_composite_path=tonal_composite_path,
+                low_end_ref_path=low_end_ref_path,
             )
 
             detected_key, detected_scale, harmonic_grid = extract_harmonic_grid(tonal_paths, grid)
@@ -1212,6 +1225,15 @@ def run_analysis(
             sections, stems = finalize_sections_and_stems(
                 all_raw_stems, all_energy, snapped_sections
             )
+
+            end_bar_limit = max((e_bar for _, _, _, e_bar in snapped_sections), default=None)
+            if end_bar_limit is not None:
+                harmonic_grid = [c for c in harmonic_grid if c.bar < end_bar_limit]
+                for s in stems:
+                    s.events = [ev for ev in s.events if ev.bar < end_bar_limit]
+                stems = [s for s in stems if s.events]
+            if not stems:
+                raise RuntimeError("SILENT_AUDIO: no audible rhythmic or melodic stems extracted")
 
             blueprint = SongBlueprint(
                 source_meta=SourceMeta(
@@ -1254,7 +1276,12 @@ def run_analysis(
             if pkg_schema.is_file():
                 schema = json.loads(pkg_schema.read_text(encoding="utf-8"))
             else:
-                schema_candidate = Path(__file__).resolve().parents[4] / "schema" / "song_blueprint.schema.json"
+                resolved_file = Path(__file__).resolve()
+                if len(resolved_file.parents) <= 4:
+                    raise FileNotFoundError(
+                        "Packaged song_blueprint.schema.json missing and workspace root unavailable"
+                    )
+                schema_candidate = resolved_file.parents[4] / "schema" / "song_blueprint.schema.json"
                 schema = json.loads(schema_candidate.read_text(encoding="utf-8"))
             jsonschema.Draft202012Validator(schema).validate(
                 blueprint.model_dump(mode="json")
@@ -1262,8 +1289,12 @@ def run_analysis(
 
             out_blueprint_json.parent.mkdir(parents=True, exist_ok=True)
             tmp_out = out_blueprint_json.with_suffix(".json.tmp")
-            tmp_out.write_text(blueprint.model_dump_json(indent=2), encoding="utf-8")
-            tmp_out.replace(out_blueprint_json)
+            try:
+                tmp_out.write_text(blueprint.model_dump_json(indent=2), encoding="utf-8")
+                tmp_out.replace(out_blueprint_json)
+            except Exception:
+                tmp_out.unlink(missing_ok=True)
+                raise
 
         emit("complete", 1.0, "Applying superior Paskovich counterpoint...")
         return blueprint

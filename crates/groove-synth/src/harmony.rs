@@ -233,7 +233,7 @@ fn resolve_low_heresy_slot(
     ctx: &SlotHarmonicCtx,
     chord: &ChordEvent,
     mode: DisciplineMode,
-    family_motif: &mut BTreeMap<(SectionLabel, u32, u32), u8>,
+    family_motif: &mut BTreeMap<(SectionLabel, u32, u32, u8), u8>,
     rng: &mut ChaCha8Rng,
 ) -> (u8, Vec<u8>, Vec<u8>) {
     let sub_prob = match mode {
@@ -241,7 +241,7 @@ fn resolve_low_heresy_slot(
         DisciplineMode::SlightlyPaskovich => (ctx.heresy * 1.15).clamp(0.0, 0.70),
         DisciplineMode::TotalPaskovich => (ctx.heresy * 1.40).clamp(0.0, 0.85),
     };
-    let key = (ctx.section_label, ctx.bar_in_phrase, ctx.sub_slot);
+    let key = (ctx.section_label, ctx.bar_in_phrase, ctx.sub_slot, chord.degree);
     let deg = if mode == DisciplineMode::Conservatory
         && let Some(&memorized) = family_motif.get(&key)
         && !(ctx.is_section_end && ctx.phrase_role == PhraseSlotRole::Cadence)
@@ -305,10 +305,10 @@ fn resolve_high_heresy_slot(
     ctx: &SlotHarmonicCtx,
     chord: &ChordEvent,
     mode: DisciplineMode,
-    family_motif: &mut BTreeMap<(SectionLabel, u32, u32), u8>,
+    family_motif: &mut BTreeMap<(SectionLabel, u32, u32, u8), u8>,
     rng: &mut ChaCha8Rng,
 ) -> (u8, Vec<u8>, Vec<u8>) {
-    let key = (ctx.section_label, ctx.bar_in_phrase, ctx.sub_slot);
+    let key = (ctx.section_label, ctx.bar_in_phrase, ctx.sub_slot, chord.degree);
     let deg = match mode {
         DisciplineMode::Conservatory => {
             if ctx.is_section_end && ctx.phrase_role == PhraseSlotRole::Cadence {
@@ -378,7 +378,7 @@ fn resolve_slot_with_phrase_memory(
     ctx: &SlotHarmonicCtx,
     chord: &ChordEvent,
     mode: DisciplineMode,
-    family_motif: &mut BTreeMap<(SectionLabel, u32, u32), u8>,
+    family_motif: &mut BTreeMap<(SectionLabel, u32, u32, u8), u8>,
     rng: &mut ChaCha8Rng,
 ) -> (u8, Vec<u8>, Vec<u8>) {
     if ctx.heresy <= f64::EPSILON {
@@ -482,19 +482,11 @@ struct BarPhraseMeta {
 }
 
 fn resolve_bar_phrase_meta(
-    blueprint: &SongBlueprint,
+    sorted_secs: &[&groove_ir::Section],
     bar: u32,
     chord_start_tick: u64,
     sections: &[CompiledSectionMarker],
 ) -> BarPhraseMeta {
-    let mut sorted_secs: Vec<_> = blueprint.sections.iter().collect();
-    sorted_secs.sort_by(|a, b| {
-        a.start_bar
-            .cmp(&b.start_bar)
-            .then_with(|| a.end_bar.cmp(&b.end_bar))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
     if let Some(sec) = sorted_secs
         .iter()
         .find(|s| bar >= s.start_bar && bar < s.end_bar)
@@ -533,6 +525,13 @@ fn precompute_slot_meta(
     timing: &TimingMap,
     sections: &[CompiledSectionMarker],
 ) -> Vec<(u64, u64, BarPhraseMeta, u32)> {
+    let mut sorted_secs: Vec<_> = blueprint.sections.iter().collect();
+    sorted_secs.sort_by(|a, b| {
+        a.start_bar
+            .cmp(&b.start_bar)
+            .then_with(|| a.end_bar.cmp(&b.end_bar))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let mut cur_bar = 0u32;
     let mut sub_slot = 0u32;
     sorted
@@ -547,7 +546,7 @@ fn precompute_slot_meta(
                 cur_bar = chord.bar;
                 sub_slot = 0;
             }
-            let pmeta = resolve_bar_phrase_meta(blueprint, chord.bar, st, sections);
+            let pmeta = resolve_bar_phrase_meta(&sorted_secs, chord.bar, st, sections);
             (st, end, pmeta, sub_slot)
         })
         .collect()
@@ -599,7 +598,7 @@ pub fn build_harmonic_progression(
 
     let mut resolved = Vec::with_capacity(sorted.len());
     let mut prev_degree = 1u8;
-    let mut family_motif: BTreeMap<(SectionLabel, u32, u32), u8> = BTreeMap::new();
+    let mut family_motif: BTreeMap<(SectionLabel, u32, u32, u8), u8> = BTreeMap::new();
 
     for (idx, chord) in sorted.iter().enumerate() {
         let (start_tick, end_tick, ref pmeta, sub_slot) = slot_meta[idx];

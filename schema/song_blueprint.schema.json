@@ -37,7 +37,7 @@
         "filename": { "type": "string", "minLength": 1 },
         "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
         "duration_sec": { "type": "number", "exclusiveMinimum": 0 },
-        "sample_rate": { "type": "integer", "minimum": 8000 },
+        "sample_rate": { "type": "integer", "minimum": 8000, "maximum": 4294967295 },
         "detected_key": { "$ref": "#/$defs/PitchClass" },
         "detected_scale": { "$ref": "#/$defs/ScaleKind" },
         "median_bpm": { "type": "number", "minimum": 20.0, "maximum": 300.0 },
@@ -53,7 +53,7 @@
         "additionalProperties": false,
         "required": ["bar", "beat", "time_sec", "bpm", "time_sig"],
         "properties": {
-          "bar": { "type": "integer", "minimum": 1 },
+          "bar": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
           "beat": { "type": "number", "minimum": 1.0 },
           "time_sec": { "type": "number", "minimum": 0.0 },
           "bpm": { "type": "number", "minimum": 20.0, "maximum": 300.0 },
@@ -90,12 +90,13 @@
             "type": "string",
             "enum": ["intro", "verse", "pre_chorus", "chorus", "drop", "bridge", "breakdown", "solo", "outro", "other"]
           },
-          "start_bar": { "type": "integer", "minimum": 1 },
-          "end_bar": { "type": "integer", "minimum": 2 },
+          "start_bar": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "end_bar": { "type": "integer", "minimum": 2, "maximum": 4294967295 },
           "energy_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
           "energy_tier": { "$ref": "#/$defs/EnergyTier" },
           "per_stem_energy": {
             "type": "object",
+            "propertyNames": { "minLength": 1 },
             "additionalProperties": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
           }
         }
@@ -119,7 +120,7 @@
           "tension"
         ],
         "properties": {
-          "bar": { "type": "integer", "minimum": 1 },
+          "bar": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
           "beat": { "type": "number", "minimum": 1.0 },
           "duration_beats": { "type": "number", "exclusiveMinimum": 0.0 },
           "degree": { "type": "integer", "minimum": 1, "maximum": 7 },
@@ -192,7 +193,7 @@
       ],
       "properties": {
         "prng_algo": { "type": "string", "const": "chacha8" },
-        "seed": { "type": "integer", "minimum": 0 },
+        "seed": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
         "seed_slot": { "type": "integer", "minimum": 0, "maximum": 127 },
         "target_track_count": { "type": "integer", "minimum": 1, "maximum": 16 },
         "drum_layout": {
@@ -380,8 +381,8 @@
           "required": ["kind", "start_bar", "end_bar"],
           "properties": {
             "kind": { "const": "bar_range" },
-            "start_bar": { "type": "integer", "minimum": 1 },
-            "end_bar": { "type": "integer", "minimum": 2 }
+            "start_bar": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+            "end_bar": { "type": "integer", "minimum": 2, "maximum": 4294967295 }
           }
         }
       ]
@@ -491,7 +492,7 @@
         "confidence"
       ],
       "properties": {
-        "bar": { "type": "integer", "minimum": 1 },
+        "bar": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "beat_pos": { "type": "number", "minimum": 1.0 },
         "tick_in_bar": { "type": "integer", "minimum": 0, "maximum": 15360 },
         "subdivision_hint": { "$ref": "#/$defs/SubdivisionKind" },
@@ -504,7 +505,7 @@
         "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "contour_step": { "type": ["integer", "null"], "minimum": -24, "maximum": 24 },
         "pitch_register_norm": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
-        "poly_group_id": { "type": ["integer", "null"], "minimum": 0 }
+        "poly_group_id": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295 }
       }
     }
   }

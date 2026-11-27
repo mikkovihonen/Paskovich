@@ -46,6 +46,7 @@ struct TestHostHarness {
     ui: GrooveUi,
     automated_ids: Arc<Mutex<Vec<(u32, f64)>>>,
     last_shapes: Vec<egui::epaint::ClippedShape>,
+    viewport_size: egui::Vec2,
     time_sec: f64,
 }
 
@@ -90,19 +91,22 @@ impl TestHostHarness {
             ui: GrooveUi::new_for_test(dialogs),
             automated_ids,
             last_shapes: Vec::new(),
+            viewport_size: egui::vec2(1040.0, 680.0),
             time_sec: 0.0,
         };
         harness.step(Vec::new());
         harness
     }
 
+    fn set_viewport(&mut self, w: f32, h: f32) {
+        self.viewport_size = egui::vec2(w, h);
+        self.step(Vec::new());
+    }
+
     fn step(&mut self, events: Vec<egui::Event>) {
         self.time_sec += 1.0 / 60.0;
         let raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                Pos2::ZERO,
-                egui::vec2(1040.0, 680.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.viewport_size)),
             time: Some(self.time_sec),
             focused: true,
             events,
@@ -115,11 +119,18 @@ impl TestHostHarness {
         self.last_shapes = output.shapes;
     }
 
-    fn text_centers(&self, exact_or_prefix: &str, exact: bool) -> Vec<Pos2> {
+    fn text_rects(&self, exact_or_prefix: &str, exact: bool) -> Vec<egui::Rect> {
         let mut out = Vec::new();
-        collect_text_centers(&self.last_shapes, exact_or_prefix, exact, &mut out);
-        out.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+        collect_text_rects(&self.last_shapes, exact_or_prefix, exact, &mut out);
+        out.sort_by(|a, b| a.min.y.total_cmp(&b.min.y).then_with(|| a.min.x.total_cmp(&b.min.x)));
         out
+    }
+
+    fn text_centers(&self, exact_or_prefix: &str, exact: bool) -> Vec<Pos2> {
+        self.text_rects(exact_or_prefix, exact)
+            .into_iter()
+            .map(|r| r.center())
+            .collect()
     }
 
     fn click_pos(&mut self, pos: Pos2) {
@@ -200,9 +211,10 @@ impl TestHostHarness {
 
 fn scan_shape(
     shape: &egui::epaint::Shape,
+    clip: egui::Rect,
     needle: &str,
     exact: bool,
-    out: &mut Vec<Pos2>,
+    out: &mut Vec<egui::Rect>,
 ) {
     match shape {
         egui::epaint::Shape::Text(ts) => {
@@ -212,27 +224,28 @@ fn scan_shape(
             } else {
                 txt.contains(needle)
             };
-            if matched {
-                out.push(ts.pos + ts.galley.size() * 0.5);
+            let rect = egui::Rect::from_min_size(ts.pos, ts.galley.size());
+            if matched && clip.intersects(rect) {
+                out.push(rect);
             }
         }
         egui::epaint::Shape::Vec(children) => {
             for ch in children {
-                scan_shape(ch, needle, exact, out);
+                scan_shape(ch, clip, needle, exact, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_text_centers(
+fn collect_text_rects(
     shapes: &[egui::epaint::ClippedShape],
     needle: &str,
     exact: bool,
-    out: &mut Vec<Pos2>,
+    out: &mut Vec<egui::Rect>,
 ) {
     for cs in shapes {
-        scan_shape(&cs.shape, needle, exact, out);
+        scan_shape(&cs.shape, cs.clip_rect, needle, exact, out);
     }
 }
 
@@ -346,11 +359,10 @@ fn feed_the_maestro_button_rejects_bad_file_starts_and_cancels_analysis() {
     // 2. Clicking Feed the Maestro... with valid WAV spawns analyzer job & renders Cancel control.
     h.click_text_nth("Feed the Maestro...", true, 0);
     assert!(h.ui.is_analyzing(), "expected analyzer job running");
-    h.step(Vec::new());
-    assert!(
-        !h.text_centers("Cancel", true).is_empty(),
-        "expected Cancel button while analyzing"
-    );
+    h.set_viewport(760.0, 560.0);
+    let min_bounds = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(760.0, 560.0));
+    assert_rect_within_bounds(&h, "Cancel", true, min_bounds);
+    assert_rect_within_bounds(&h, "Silence!", true, min_bounds);
 
     // 3. Clicking Cancel terminates the job cleanly and resets state.
     h.click_text_nth("Cancel", true, 0);
@@ -1089,4 +1101,114 @@ fn maestro_restraint_segmented_selector_defaults_to_conservatory_and_automates()
         recorded.iter().any(|&(id, v)| id == param_id && (v - 1.0).abs() < 1e-4),
         "Total Paskovich click must automate 1.0: {recorded:?}"
     );
+}
+
+fn assert_rect_within_bounds(h: &TestHostHarness, label: &str, exact: bool, bounds: egui::Rect) {
+    let rects = h.text_rects(label, exact);
+    assert!(
+        !rects.is_empty(),
+        "expected `{label}` (exact={exact}) rendered inside {bounds:?}"
+    );
+    let r = rects[0];
+    assert!(
+        r.left() >= bounds.left() - 1.0
+            && r.right() <= bounds.right() + 1.0
+            && r.top() >= bounds.top() - 1.0
+            && r.bottom() <= bounds.bottom() + 1.0,
+        "`{label}` rect {r:?} escapes viewport {bounds:?}"
+    );
+}
+
+#[test]
+fn three_row_layout_places_maestro_discretion_at_bottom_scrolls_roster_and_fits_min_width() {
+    let params = Plugin::create().params_arc();
+    params
+        .load_blueprint_and_compile(twelve_stem_blueprint(), Vec::new(), true)
+        .expect("load 12-stem blueprint");
+
+    let mut h = TestHostHarness::new(Arc::clone(&params), DialogHooks::default());
+    let arr = params.latest_arrangement().expect("12-track arrangement");
+    assert_eq!(arr.tracks.len(), 12);
+    let first_track_name = &arr.tracks[0].midi_track_name;
+    let last_track_name = &arr.tracks[11].midi_track_name;
+
+    for (w, h_px) in [(1040.0_f32, 680.0_f32), (760.0_f32, 560.0_f32)] {
+        h.set_viewport(w, h_px);
+        let bounds = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h_px));
+
+        let movements_y = h.text_centers("Movements & Dynamics", true)[0].y;
+        let roster_y = h.text_centers("Orchestra Roster", true)[0].y;
+        let discretion_y = h.text_centers("Maestro's Discretion", true)[0].y;
+        let status_y = h.text_centers("Op. 3310", true)[0].y;
+
+        assert!(
+            movements_y < roster_y && roster_y < discretion_y && discretion_y < status_y,
+            "expected 3-row vertical stack at {w}x{h_px}: movements={movements_y}, roster={roster_y}, discretion={discretion_y}, status={status_y}"
+        );
+
+        // Key labels across Top Bar, Row 1, Row 2, Row 3, and Status Bar stay inside viewport.
+        for (lbl, exact) in [
+            ("Claim Masterpiece >>", true),
+            ("Feed the Maestro...", true),
+            ("Silence!", true),
+            ("Fit", true),
+            ("Score Cues...", true),
+            ("Maestro's Discretion", true),
+            ("New Opus", true),
+            ("Pocket", true),
+            ("Heresy", true),
+            ("Hubris", true),
+            ("Conservatory", true),
+            ("Slightly Paskovich", true),
+            ("Total Paskovich", true),
+            ("Orchestra Size", false),
+            ("Opus Variation", false),
+            ("Percussion Seating", true),
+            ("Conductor Clock", true),
+            ("Signal Routing", true),
+            ("Concert Key & Mode", true),
+            ("Op. 3310", true),
+        ] {
+            assert_rect_within_bounds(&h, lbl, exact, bounds);
+        }
+
+        // Verify Zone 2 segment buttons do not overlap each other horizontally at min width.
+        let r_cons = h.text_rects("Conservatory", true)[0];
+        let r_slight = h.text_rects("Slightly Paskovich", true)[0];
+        let r_total = h.text_rects("Total Paskovich", true)[0];
+        assert!(
+            r_cons.right() < r_slight.left() && r_slight.right() < r_total.left(),
+            "Maestro Restraint segment labels must not overlap at {w}x{h_px}: {r_cons:?}, {r_slight:?}, {r_total:?}"
+        );
+    }
+
+    // Middle row Orchestra Roster vertical scroll test at minimum 760x560 window:
+    // scrolling down reveals track 12 while Movements & Dynamics and Maestro's Discretion stay pinned.
+    h.set_viewport(760.0, 560.0);
+    let mov_y_before = h.text_centers("Movements & Dynamics", true)[0].y;
+    let disc_y_before = h.text_centers("Maestro's Discretion", true)[0].y;
+    let first_track_pos = h.text_centers(first_track_name, false)[0];
+    assert!(
+        h.text_centers(last_track_name, false).is_empty(),
+        "track 12 `{last_track_name}` should initially sit below scrolled Roster viewport at 760x560"
+    );
+
+    for _ in 0..3 {
+        h.wheel_at(
+            first_track_pos,
+            egui::vec2(0.0, -400.0),
+            egui::Modifiers::NONE,
+        );
+    }
+    for _ in 0..12 {
+        h.step(Vec::new());
+    }
+    assert!(
+        !h.text_centers(last_track_name, false).is_empty(),
+        "vertical scrolling Orchestra Roster must reveal track 12 `{last_track_name}`"
+    );
+    let mov_y_after = h.text_centers("Movements & Dynamics", true)[0].y;
+    let disc_y_after = h.text_centers("Maestro's Discretion", true)[0].y;
+    assert!((mov_y_after - mov_y_before).abs() < 0.5);
+    assert!((disc_y_after - disc_y_before).abs() < 0.5);
 }

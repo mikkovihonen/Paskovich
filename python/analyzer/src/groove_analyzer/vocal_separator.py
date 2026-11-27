@@ -43,6 +43,8 @@ _VOCALS_ROFORMER_CFG: dict[str, object] = {
 
 def _remap_legacy_roformer_state_dict(raw_sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Remap pre-hyper-connections MelBandRoformer layer indices cleanly into bs_roformer >= 1.4.1."""
+    if any(".branch." in k for k in raw_sd):
+        return dict(raw_sd)
     remapped: dict[str, torch.Tensor] = {}
     for k, v in raw_sd.items():
         parts = k.split(".")
@@ -57,6 +59,18 @@ def _remap_legacy_roformer_state_dict(raw_sd: dict[str, torch.Tensor]) -> dict[s
         else:
             remapped[k] = v
     return remapped
+
+
+def _ola_edge_window(seg_len: int, is_first: bool, is_last: bool) -> torch.Tensor:
+    if is_first and is_last:
+        return torch.ones(seg_len, dtype=torch.float32)
+    win = torch.hann_window(seg_len + 2, periodic=False)[1:-1]
+    half = seg_len // 2
+    if is_first and half > 0:
+        win[:half] = 1.0
+    if is_last and half > 0:
+        win[seg_len - half :] = 1.0
+    return win
 
 
 class VocalSeparator:
@@ -74,15 +88,6 @@ class VocalSeparator:
         ckpt = Path(checkpoint_path)
         if not ckpt.is_file():
             raise FileNotFoundError(f"Missing MelBandRoformer vocal weights: {ckpt}")
-
-        random.seed(42)
-        np.random.seed(42)
-        torch.manual_seed(42)
-        if torch.backends.mps.is_available():
-            try:
-                torch.mps.manual_seed(42)
-            except Exception:
-                pass
 
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=r"A window was not provided.*", category=UserWarning)
@@ -114,11 +119,11 @@ class VocalSeparator:
             raise ValueError(f"Expected stereo `(2, N)` waveform, got shape {tuple(x.shape)}")
 
         n_samples = x.size(1)
-        if float(x.abs().max()) < 1e-8 or n_samples < 512:
+        if float(x.abs().max()) < 1e-8 or n_samples < 2048:
             return torch.zeros_like(x), x.clone()
 
         chunk = self.chunk_samples
-        step = max(1, chunk - self.chunk_overlap_samples)
+        step = max(1, min(chunk - self.chunk_overlap_samples, chunk // 2))
 
         if n_samples <= chunk:
             est = self.model(x.unsqueeze(0).to(self.device)).squeeze(0).cpu()[..., :n_samples]
@@ -131,14 +136,14 @@ class VocalSeparator:
             if starts[-1] + chunk < n_samples:
                 starts.append(n_samples - chunk)
 
-            for start in starts:
+            for idx, start in enumerate(starts):
                 end = min(n_samples, start + chunk)
                 sub = x[:, start:end]
                 sub_len = end - start
                 if sub_len < chunk:
                     sub = F.pad(sub, (0, chunk - sub_len))
                 out_sub = self.model(sub.unsqueeze(0).to(self.device)).squeeze(0).cpu()[..., :sub_len]
-                win_t = torch.hann_window(sub_len + 2, periodic=False)[1:-1].view(1, sub_len)
+                win_t = _ola_edge_window(sub_len, idx == 0, idx == len(starts) - 1).view(1, sub_len)
                 acc[:, start:end] += out_sub * win_t
                 w_sum[:, start:end] += win_t
 

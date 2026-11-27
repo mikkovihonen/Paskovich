@@ -24,9 +24,12 @@ use crate::types::{CompiledSectionMarker, PPQN};
 struct EnsemblePitchContext {
     has_active_lead: bool,
     bass_notes: Vec<(u64, u64, u8)>,
+    bass_prefix_max_end: Vec<u64>,
     lead_notes: Vec<(u64, u64, u8)>,
+    lead_prefix_max_end: Vec<u64>,
     lead_rest_spans: Vec<(u64, u64)>,
     harmony_notes: Vec<(u8, u64, u64, u8)>,
+    harmony_prefix_max_end: Vec<u64>,
 }
 
 impl EnsemblePitchContext {
@@ -34,48 +37,108 @@ impl EnsemblePitchContext {
         Self {
             has_active_lead,
             bass_notes: Vec::new(),
+            bass_prefix_max_end: Vec::new(),
             lead_notes: Vec::new(),
+            lead_prefix_max_end: Vec::new(),
             lead_rest_spans: Vec::new(),
             harmony_notes: Vec::new(),
+            harmony_prefix_max_end: Vec::new(),
+        }
+    }
+
+    fn finalize_bass(&mut self) {
+        self.bass_notes.sort_by_key(|&(s, e, p)| (s, e, p));
+        self.bass_prefix_max_end.clear();
+        self.bass_prefix_max_end.reserve(self.bass_notes.len());
+        let mut max_e = 0u64;
+        for &(_, e, _) in &self.bass_notes {
+            max_e = max_e.max(e);
+            self.bass_prefix_max_end.push(max_e);
+        }
+    }
+
+    fn finalize_harmony(&mut self) {
+        self.harmony_notes.sort_by_key(|&(tr, s, e, p)| (s, e, tr, p));
+        self.harmony_prefix_max_end.clear();
+        self.harmony_prefix_max_end.reserve(self.harmony_notes.len());
+        let mut max_e = 0u64;
+        for &(_, _, e, _) in &self.harmony_notes {
+            max_e = max_e.max(e);
+            self.harmony_prefix_max_end.push(max_e);
         }
     }
 
     fn overlapping_bass_max(&self, start_tick: u64, end_tick: u64) -> Option<u8> {
-        self.bass_notes
-            .iter()
-            .filter(|&&(s, e, _)| s < end_tick && e > start_tick)
-            .map(|&(_, _, p)| p)
-            .max()
+        let mut idx = self.bass_notes.partition_point(|&(s, _, _)| s < end_tick);
+        let mut best: Option<u8> = None;
+        while idx > 0 {
+            idx -= 1;
+            if self.bass_prefix_max_end[idx] <= start_tick {
+                break;
+            }
+            let (_, e, p) = self.bass_notes[idx];
+            if e > start_tick {
+                best = Some(best.map_or(p, |b| b.max(p)));
+            }
+        }
+        best
     }
 
     fn bass_pitch_at_tick(&self, tick: u64) -> Option<u8> {
-        self.bass_notes
-            .iter()
-            .filter(|&&(s, e, _)| s <= tick && tick < e)
-            .map(|&(_, _, p)| p)
-            .next()
+        let mut idx = self.bass_notes.partition_point(|&(s, _, _)| s <= tick);
+        while idx > 0 {
+            idx -= 1;
+            if self.bass_prefix_max_end[idx] <= tick {
+                break;
+            }
+            let (_, e, p) = self.bass_notes[idx];
+            if tick < e {
+                return Some(p);
+            }
+        }
+        None
     }
 
     fn overlapping_lead(&self, start_tick: u64, end_tick: u64) -> Vec<u8> {
-        self.lead_notes
-            .iter()
-            .filter(|&&(s, e, _)| s < end_tick && e > start_tick)
-            .map(|&(_, _, p)| p)
-            .collect()
+        let mut idx = self.lead_notes.partition_point(|&(s, _, _)| s < end_tick);
+        let mut out = Vec::new();
+        while idx > 0 {
+            idx -= 1;
+            if self.lead_prefix_max_end[idx] <= start_tick {
+                break;
+            }
+            let (_, e, p) = self.lead_notes[idx];
+            if e > start_tick {
+                out.push(p);
+            }
+        }
+        out
     }
 
     fn is_in_lead_rest(&self, start_tick: u64, end_tick: u64) -> bool {
-        self.has_active_lead
-            && self
-                .lead_rest_spans
-                .iter()
-                .any(|&(rs, re)| start_tick >= rs && start_tick < re && end_tick <= re + 240)
+        if !self.has_active_lead || self.lead_rest_spans.is_empty() {
+            return false;
+        }
+        let idx = self.lead_rest_spans.partition_point(|&(rs, _)| rs <= start_tick);
+        if idx == 0 {
+            return false;
+        }
+        let (rs, re) = self.lead_rest_spans[idx - 1];
+        start_tick >= rs && start_tick < re && end_tick <= re + 240
     }
 
     fn claimed_harmony_pcs(&self, start_tick: u64, end_tick: u64, exclude_track: u8) -> [bool; 12] {
         let mut mask = [false; 12];
-        for &(tr, s, e, p) in &self.harmony_notes {
-            if tr != exclude_track && s < end_tick && e > start_tick {
+        let finalized_len = self.harmony_prefix_max_end.len().min(self.harmony_notes.len());
+        let finalized = &self.harmony_notes[..finalized_len];
+        let mut idx = finalized.partition_point(|&(_, s, _, _)| s < end_tick);
+        while idx > 0 {
+            idx -= 1;
+            if self.harmony_prefix_max_end[idx] <= start_tick {
+                break;
+            }
+            let (tr, _, e, p) = finalized[idx];
+            if tr != exclude_track && e > start_tick {
                 mask[usize::from(p % 12)] = true;
             }
         }
@@ -83,14 +146,20 @@ impl EnsemblePitchContext {
     }
 
     fn finalize_lead_rests(&mut self, timing: &TimingMap) {
+        self.lead_notes.sort_by_key(|&(s, e, p)| (s, e, p));
+        self.lead_prefix_max_end.clear();
+        self.lead_prefix_max_end.reserve(self.lead_notes.len());
+        let mut max_e = 0u64;
+        for &(_, e, _) in &self.lead_notes {
+            max_e = max_e.max(e);
+            self.lead_prefix_max_end.push(max_e);
+        }
         if !self.has_active_lead || self.lead_notes.is_empty() {
             return;
         }
-        let mut sorted = self.lead_notes.clone();
-        sorted.sort_by_key(|&(s, e, _)| (s, e));
         let min_gap = u64::from(PPQN) + u64::from(PPQN / 2);
         let mut cur_end = 0u64;
-        for (s, e, _) in sorted {
+        for &(s, e, _) in &self.lead_notes {
             if s.saturating_sub(cur_end) >= min_gap {
                 self.lead_rest_spans.push((cur_end, s));
             }
@@ -385,15 +454,15 @@ fn score_bass_candidates(params: &BassStepParams<'_>) -> Vec<i64> {
     let is_downbeat_anchor = params.is_change
         || (params.item.is_strong_beat
             && (params.item.snapped_beat_in_bar < 0.20 || ev.accent_weight >= 0.75));
-    let is_pickup_tail = params.step_idx + 1 == params.total_steps
-        || (params
-            .prepared
-            .measure_arcs
-            .get(&ev.bar)
-            .is_some_and(|arc| {
-                arc.is_turnaround_bar && params.item.start_tick >= arc.turnaround_start_tick
-            })
-            && params.next_bar_is_new);
+    let is_pickup_tail = params.next_bar_is_new
+        && (params.step_idx + 1 == params.total_steps
+            || params
+                .prepared
+                .measure_arcs
+                .get(&ev.bar)
+                .is_some_and(|arc| {
+                    arc.is_turnaround_bar && params.item.start_tick >= arc.turnaround_start_tick
+                }));
 
     let target_hint = if ev.pitch_register_norm.is_some() {
         target_pitch_from_norm(ev.pitch_register_norm, params.bounds.0, params.bounds.1)
@@ -839,6 +908,7 @@ struct LeadStepParams<'a> {
     bounds: (u8, u8),
     mid_default: u8,
     prev_global_pitch: Option<u8>,
+    next_bar_is_new: bool,
     prepared: &'a PreparedStemEvents,
     env: EnsembleEnv<'a>,
     mode: DisciplineMode,
@@ -903,7 +973,7 @@ fn score_lead_candidates(params: &LeadStepParams<'_>) -> Vec<i64> {
         || params.item.is_strong_beat
         || ev.accent_weight >= 0.75
         || ev.duration_beats >= 0.75;
-    let is_phrase_end = params.step_idx + 1 == params.total_steps;
+    let is_phrase_end = params.step_idx + 1 == params.total_steps && params.next_bar_is_new;
 
     params
         .pool
@@ -955,21 +1025,26 @@ fn score_lead_candidates(params: &LeadStepParams<'_>) -> Vec<i64> {
         .collect()
 }
 
+struct LeadStepTransMeta<'a> {
+    chord: &'a ResolvedChord,
+    prev_chord: Option<&'a ResolvedChord>,
+    bass_prev: Option<u8>,
+    bass_cur: Option<u8>,
+    motif_deg_step: i8,
+}
+
 struct LeadTransCfg<'a> {
-    slice: &'a [SnappedEvent],
-    step: usize,
+    item: &'a SnappedEvent,
     local_idx: usize,
     is_change: bool,
-    motif_deg_step: i8,
+    meta: &'a LeadStepTransMeta<'a>,
     hubris: f64,
     mode: DisciplineMode,
-    env: EnsembleEnv<'a>,
-    blackboard: &'a EnsemblePitchContext,
 }
 
 fn lead_transition_cost(prev_p: u8, cand_p: u8, cfg: &LeadTransCfg<'_>) -> i64 {
-    let item = &cfg.slice[cfg.step];
-    let chord = chord_at_tick(cfg.env.chords, item.start_tick);
+    let item = cfg.item;
+    let chord = cfg.meta.chord;
     let mut cost = if cfg.local_idx == 0 {
         // Bar-motif head transitions from the previous bar's tail should connect smoothly without forcing unison.
         let jump = prev_p.abs_diff(cand_p);
@@ -980,12 +1055,12 @@ fn lead_transition_cost(prev_p: u8, cand_p: u8, cfg: &LeadTransCfg<'_>) -> i64 {
         }
     } else {
         let actual_step = scale_degree_distance(prev_p, cand_p, chord.scale_pcs);
-        let step_err = (actual_step - i16::from(cfg.motif_deg_step)).abs();
+        let step_err = (actual_step - i16::from(cfg.meta.motif_deg_step)).abs();
         let contour_w = if cfg.hubris <= 0.25 { 55 } else { 36 };
         let mut step_cost = i64::from(step_err) * contour_w;
-        if cfg.motif_deg_step != 0 && cand_p == prev_p {
+        if cfg.meta.motif_deg_step != 0 && cand_p == prev_p {
             step_cost += 85;
-        } else if cfg.motif_deg_step == 0 && !cfg.is_change && cand_p != prev_p {
+        } else if cfg.meta.motif_deg_step == 0 && !cfg.is_change && cand_p != prev_p {
             step_cost += 65;
         }
         step_cost
@@ -993,29 +1068,29 @@ fn lead_transition_cost(prev_p: u8, cand_p: u8, cfg: &LeadTransCfg<'_>) -> i64 {
     if prev_p.abs_diff(cand_p) > 12 {
         cost += i64::from(prev_p.abs_diff(cand_p) - 12) * 20;
     }
-    if cfg.is_change {
-        let prev_chord = chord_at_tick(cfg.env.chords, cfg.slice[cfg.step - 1].start_tick);
-        if prev_chord.next_guide_pcs.contains(&(cand_p % 12)) && prev_p.abs_diff(cand_p) <= 2 {
-            cost -= 165;
-        }
+    if cfg.is_change
+        && let Some(prev_chord) = cfg.meta.prev_chord
+        && prev_chord.next_guide_pcs.contains(&(cand_p % 12))
+        && prev_p.abs_diff(cand_p) <= 2
+    {
+        cost -= 165;
     }
-    if cfg.mode == DisciplineMode::Conservatory && item.is_strong_beat {
-        let bass_prev = cfg.blackboard.bass_pitch_at_tick(cfg.slice[cfg.step - 1].start_tick);
-        let bass_cur = cfg.blackboard.bass_pitch_at_tick(item.start_tick);
-        if let (Some(pb), Some(cb)) = (bass_prev, bass_cur) {
-            let lead_dir = (i16::from(cand_p) - i16::from(prev_p)).signum();
-            let bass_dir = (i16::from(cb) - i16::from(pb)).signum();
-            let iv_cur = cand_p.abs_diff(cb) % 12;
-            let iv_prev = prev_p.abs_diff(pb) % 12;
-            if lead_dir != 0 && lead_dir == bass_dir {
-                if iv_cur == 0 && iv_prev == 0 {
-                    cost += 260;
-                } else if iv_cur == 7 && iv_prev == 7 {
-                    cost += 180;
-                }
-            } else if lead_dir != 0 && bass_dir != 0 && lead_dir == -bass_dir {
-                cost -= 75;
+    if cfg.mode == DisciplineMode::Conservatory
+        && item.is_strong_beat
+        && let (Some(pb), Some(cb)) = (cfg.meta.bass_prev, cfg.meta.bass_cur)
+    {
+        let lead_dir = (i16::from(cand_p) - i16::from(prev_p)).signum();
+        let bass_dir = (i16::from(cb) - i16::from(pb)).signum();
+        let iv_cur = cand_p.abs_diff(cb) % 12;
+        let iv_prev = prev_p.abs_diff(pb) % 12;
+        if lead_dir != 0 && lead_dir == bass_dir {
+            if iv_cur == 0 && iv_prev == 0 {
+                cost += 260;
+            } else if iv_cur == 7 && iv_prev == 7 {
+                cost += 180;
             }
+        } else if lead_dir != 0 && bass_dir != 0 && lead_dir == -bass_dir {
+            cost -= 75;
         }
     }
     cost
@@ -1053,8 +1128,30 @@ fn solve_lead_window(
 
     let mut cands = Vec::with_capacity(slice.len());
     let mut costs = Vec::with_capacity(slice.len());
+    let mut trans_meta = Vec::with_capacity(slice.len());
     for (step, item) in slice.iter().enumerate() {
         let chord = chord_at_tick(state.env.chords, item.start_tick);
+        let prev_chord = (step > 0).then(|| chord_at_tick(state.env.chords, slice[step - 1].start_tick));
+        let (bass_prev, bass_cur) = if step > 0
+            && state.mode == DisciplineMode::Conservatory
+            && item.is_strong_beat
+        {
+            (
+                blackboard.bass_pitch_at_tick(slice[step - 1].start_tick),
+                blackboard.bass_pitch_at_tick(item.start_tick),
+            )
+        } else {
+            (None, None)
+        };
+        let (motif_deg_step, _, _, _, _, _) =
+            motif_slot_for_event(state.prepared, item.event.bar, slice_indices[step]);
+        trans_meta.push(LeadStepTransMeta {
+            chord,
+            prev_chord,
+            bass_prev,
+            bass_cur,
+            motif_deg_step,
+        });
         let bass_floor = blackboard
             .overlapping_bass_max(item.start_tick, item.start_tick.saturating_add(item.dur_ticks))
             .map_or(state.bounds.0, |bp| bp.saturating_add(3));
@@ -1066,6 +1163,10 @@ fn solve_lead_window(
         if pool.is_empty() {
             pool = collect_scale_pitches(chord.scale_pcs, state.bounds.0, state.bounds.1);
         }
+        let next_bar_is_new = state
+            .events
+            .get(win_start + step + 1)
+            .is_none_or(|nx| nx.event.bar != item.event.bar);
         let step_costs = score_lead_candidates(&LeadStepParams {
             item,
             step_idx: step,
@@ -1077,6 +1178,7 @@ fn solve_lead_window(
             bounds: state.bounds,
             mid_default: state.mid_default,
             prev_global_pitch: *prev_global_pitch,
+            next_bar_is_new,
             prepared: state.prepared,
             env: state.env,
             mode: state.mode,
@@ -1086,21 +1188,16 @@ fn solve_lead_window(
     }
 
     let decoded = decode_viterbi_indices(slice.len(), &cands, &costs, |step, prev_p, cand_p| {
-        let (motif_deg_step, _, _, _, _, _) =
-            motif_slot_for_event(state.prepared, slice[step].event.bar, slice_indices[step]);
         lead_transition_cost(
             prev_p,
             cand_p,
             &LeadTransCfg {
-                slice,
-                step,
+                item: &slice[step],
                 local_idx: slice_indices[step],
                 is_change: changes[step],
-                motif_deg_step,
+                meta: &trans_meta[step],
                 hubris: state.hubris,
                 mode: state.mode,
-                env: state.env,
-                blackboard,
             },
         )
     });
@@ -1492,9 +1589,10 @@ fn pick_ensemble_chord_voicing(
             break;
         }
         let no_mud = chosen.iter().all(|&ex| {
-            ex.abs_diff(cand) >= min_gap(ex, cand)
-                && (req.mode != DisciplineMode::Conservatory
-                    || !matches!(ex.abs_diff(cand) % 12, 1 | 11))
+            let diff = ex.abs_diff(cand);
+            let low_m9 = diff == 13 && ex.min(cand) < 60;
+            diff >= min_gap(ex, cand)
+                && (req.mode != DisciplineMode::Conservatory || (diff != 1 && !low_m9))
         });
         if !chosen.contains(&cand) && no_mud {
             chosen.push(cand);
@@ -1846,9 +1944,23 @@ fn emit_harmony_group(
     };
 
     if group.len() > 1 {
+        let mut expanded = voicing.clone();
+        let mut oct_idx = 0usize;
+        while expanded.len() < group.len() && oct_idx < voicing.len() * 2 {
+            let base = voicing[oct_idx % voicing.len()];
+            let cand_hi = base.saturating_add(12);
+            let cand_lo = base.saturating_sub(12);
+            if cand_hi <= bounds.1 && !expanded.contains(&cand_hi) {
+                expanded.push(cand_hi);
+            } else if cand_lo >= bounds.0 && !expanded.contains(&cand_lo) {
+                expanded.push(cand_lo);
+            }
+            oct_idx += 1;
+        }
+        expanded.sort_unstable();
         let mut emitted = Vec::with_capacity(group.len());
         for (idx, item) in group.iter().enumerate() {
-            let pitch = voicing[idx % voicing.len()];
+            let pitch = expanded[idx % expanded.len()];
             emitted.push(pitch);
             push_harmony_chord_note(item, pitch, vel_scale, &dir, hctx, blackboard, out);
         }
@@ -1959,6 +2071,8 @@ pub(crate) fn synthesize_ensemble_raw(
         EnsemblePitchContext::new(has_active_lead_track(plans, dir_contexts, env.rearranger));
     let mut results: Vec<Vec<RawNote>> = vec![Vec::new(); plans.len()];
 
+    blackboard.finalize_bass();
+
     for (p_idx, plan) in plans.iter().enumerate().filter(|(_, p)| p.is_drum) {
         for &stem in &plan.stems {
             if let Some(prep) = env.rearranger.by_stem_id.get(&stem.id) {
@@ -1966,6 +2080,8 @@ pub(crate) fn synthesize_ensemble_raw(
             }
         }
     }
+
+    blackboard.finalize_bass();
 
     for (p_idx, plan) in plans
         .iter()
@@ -1989,7 +2105,10 @@ pub(crate) fn synthesize_ensemble_raw(
                 ));
             }
         }
+        blackboard.finalize_harmony();
     }
+
+    blackboard.finalize_bass();
 
     for (p_idx, plan) in plans
         .iter()
@@ -2013,6 +2132,7 @@ pub(crate) fn synthesize_ensemble_raw(
                 ));
             }
         }
+        blackboard.finalize_harmony();
     }
     blackboard.finalize_lead_rests(env.timing);
 
@@ -2047,6 +2167,7 @@ pub(crate) fn synthesize_ensemble_raw(
                 ));
             }
         }
+        blackboard.finalize_harmony();
     }
 
     results

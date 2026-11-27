@@ -153,15 +153,19 @@ Given source stems and target track count `N` (`1..=16`):
 
 ## 7. `truce-egui` UI & Native macOS Drag-Out
 
-- **Window Size:** Default `1040 x 680` logical points, resizable, dark theme via `truce_egui::theme`.
-- **Top Bar:** Audio file drop/browse button, analysis progress bar + cancel button, `.pasko.json` Load/Save buttons, hardware profile selector (`Roland MC-707`, `GM Standard`, `Custom`), CoreMIDI destination dropdown + virtual port status badge, and **Drag Full MIDI** chip.
-- **Arrangement Timeline (Center-Top):** Horizontal section strip color-coded by `energy_tier` (`Low` slate, `Mid` teal, `High` amber, `Peak` crimson) with live playhead indicator from `PluginContext`. Each `(Section, Track)` cell is a draggable clip handle.
-- **Track Rack (Center-Bottom):** One row per output track showing:
-  - Drag handle (single-track `.mid` drag-out)
-  - Track label & energy badge (`E:High | Peak@Drop_1`)
-  - MIDI channel selector (`1..=16`) & Mute/Solo toggles
-  - Source stems merged into this track (tooltip/sub-label)
-- **Generation Controls (Right Panel):** `truce_egui::widgets` controls for `Groove Fidelity`, `Harmonic Divergence`, `Melodic Mutation`, `Track Count (1..16)`, `Drum Layout`, `Tempo Mode`, `Target Key/Scale`, and `Seed` (with Re-roll button).
+- **Window Size:** Default `1040 x 680` logical points (`760 x 560` minimum), resizable, Concert Hall Noir & Tarnished Brass theme via `truce_egui`.
+- **Top Bar:** Portrait emblem + `PASKOVICH` wordmark, source subject summary, **Claim Masterpiece >>** full-song drag chip, audio browse (`Feed the Maestro...`), `.pasko.json` `Open Score` / `Archive Score`, `Ensemble` hardware profile selector (`Roland MC-707`, `GM Standard`, `Custom Routing`), `MIDI Out` CoreMIDI destination dropdown, and `Silence!` MIDI panic button.
+- **Three-Row Main Workspace (between Top Bar and Status Bar):**
+  1. **Top Row — Movements & Dynamics:** Full-width horizontal section strip color-coded by `energy_tier` (`Low` slate, `Mid` teal, `High` amber, `Peak` crimson) with live playhead indicator, zoom controls (`- / + / Fit`), and a vertically bounded clip matrix where each `(Section, Track)` cell supports drag-out and Score Direction cues.
+  2. **Middle Row — Orchestra Roster:** Full-width vertically scrollable track list (`ScrollBarVisibility::VisibleWhenNeeded`, solid scrollbar) filling remaining vertical space between Movements & Dynamics and Maestro's Discretion, with `Score Cues...` modal button and one row per output track showing:
+     - `Drag .mid` handle (single-track `.mid` drag-out)
+     - Energy dot, track label (`E:High | Peak@Drop_1`), and source stem tags
+     - Per-track `Art` articulation dropdown, `+ Cue` modal trigger, MIDI channel selector (`1..=16`), and Mute (`M`) / Solo (`S`) toggles
+  3. **Bottom Row — Maestro's Discretion:** Full-width 3-zone control strip docked above the status bar with header `Manuscript` seed + `New Opus` re-roll button:
+     - **Zone 1 (Knobs):** `Pocket` (`Groove Fidelity`), `Heresy` (`Harmonic Divergence`), `Hubris` (`Melodic Mutation`)
+     - **Zone 2 (Restraint & Size):** `Maestro Restraint` segmented selector (`Conservatory`, `Slightly Paskovich`, `Total Paskovich`), `Orchestra Size (1..16)`, and `Opus Variation (0..127)`
+     - **Zone 3 (Routing & Harmony):** `Percussion Seating`, `Conductor Clock`, `Signal Routing`, and `Concert Key & Mode`
+- **Status Bar:** Live status line, analysis `ProgressBar` + `Cancel` button while analyzing, and `Op. 3310` About trigger.
 
 ---
 

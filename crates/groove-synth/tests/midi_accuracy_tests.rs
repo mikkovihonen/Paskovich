@@ -1298,3 +1298,85 @@ fn rhythm_section_locks_2_and_4_backbeats_with_kick_snare_priority_and_min_tick_
         "expected earliest top-note chord head preserved before delayed bottom voice: {b1_starts:?}"
     );
 }
+
+#[test]
+fn grid_snap_carries_pushed_downbeats_across_beats_and_bars_and_keeps_low_conf_bass() {
+    let mut bp = build_jazz_drift_test_blueprint(DisciplineMode::Conservatory);
+    bp.source_meta.median_bpm = 120.0;
+    bp.generation_recipe.target_bpm = 120.0;
+    bp.generation_recipe.groove_fidelity = 1.0;
+    bp.generation_recipe.harmonic_divergence = 0.0;
+    bp.generation_recipe.melodic_mutation = 0.0;
+    bp.generation_recipe.target_track_count = 4;
+    bp.tempo_map = vec![TempoPoint {
+        bar: 1,
+        beat: 1.0,
+        time_sec: 0.0,
+        bpm: 120.0,
+        time_sig: [4, 4],
+    }];
+    bp.sections = vec![Section {
+        id: "verse_1".into(),
+        label: SectionLabel::Verse,
+        start_bar: 1,
+        end_bar: 3,
+        energy_score: 0.85,
+        energy_tier: EnergyTier::High,
+        per_stem_energy: BTreeMap::new(),
+    }];
+
+    // Quarter-note kick + snare anchoring all 4 beats of bars 1 and 2
+    let kick_evs: Vec<RhythmicEvent> = [1, 2]
+        .into_iter()
+        .flat_map(|bar| [1.0, 2.0, 3.0, 4.0].map(move |b| make_test_ev(bar, b, 0.4, 110, 0.95, None, None, None)))
+        .collect();
+    // Pushed hit at 1.87 (bar 1 beat 1.87) and late-bar pushed downbeat at 4.88 (bar 1 beat 4.88 -> bar 2 beat 1.0)
+    // Plus a short 0.20-beat low-confidence (0.30) bass note on bar 2 beat 3.0 that must survive Conservatory bleed gating
+    let bass_evs = vec![
+        make_test_ev(1, 1.87, 0.4, 102, 0.90, Some(0), Some(0.5), None),
+        make_test_ev(1, 4.88, 0.4, 104, 0.92, Some(0), Some(0.5), None),
+        make_test_ev(2, 3.00, 0.20, 88, 0.30, Some(0), Some(0.5), None),
+    ];
+    // Separate bias-compensated stem: events lagged at +0.16 on beats 1,3,4 while beat 2 sits at 2.02 (-> cont_raw 0.86)
+    let mut keys_lag = vec![
+        make_test_ev(1, 1.16, 0.5, 96, 0.90, Some(0), Some(0.5), None),
+        make_test_ev(1, 2.02, 0.5, 96, 0.90, Some(0), Some(0.5), None),
+        make_test_ev(1, 3.16, 0.5, 96, 0.90, Some(0), Some(0.5), None),
+        make_test_ev(1, 4.16, 0.5, 96, 0.90, Some(0), Some(0.5), None),
+    ];
+    keys_lag[1].confidence = 0.48; // excluded from bias median estimator (> 0.50 needed) so bias = +0.16
+
+    bp.stems = vec![
+        pocket_stem("kick_1", StemRole::DrumKick, StemDomain::Percussive, 36, 36, kick_evs),
+        pocket_stem("bass_1", StemRole::Bass, StemDomain::Tonal, 36, 52, bass_evs),
+        pocket_stem("keys_1", StemRole::HarmonyKeys, StemDomain::Tonal, 48, 72, keys_lag),
+    ];
+    bp.sections[0].per_stem_energy = bp.stems.iter().map(|s| (s.id.clone(), 0.85)).collect();
+
+    let arr = compile_arrangement(&bp, &[]).expect("forward carry compile");
+    let bass = arr.tracks.iter().find(|t| t.role_label == "Bass").unwrap();
+    let keys = arr.tracks.iter().find(|t| t.role_label == "Harmony_Keys").unwrap();
+
+    // Pushed 1.87 -> beat 2.0 (960 ticks), pushed 4.88 -> bar 2 beat 1.0 (3840 ticks), low-conf 0.30 survives @ bar 2 beat 3.0 (5760 ticks)
+    assert!(
+        bass.notes.iter().any(|n| n.start_tick.abs_diff(960) <= 60),
+        "expected pushed 1.87 bass note carried forward to ~960 ticks, got {:?}",
+        bass.notes.iter().map(|n| n.start_tick).collect::<Vec<_>>()
+    );
+    assert!(
+        bass.notes.iter().any(|n| n.start_tick.abs_diff(3840) <= 60),
+        "expected late-bar 4.88 bass note wrapped to bar 2 beat 1.0 (~3840 ticks), got {:?}",
+        bass.notes.iter().map(|n| n.start_tick).collect::<Vec<_>>()
+    );
+    assert!(
+        bass.notes.iter().any(|n| n.start_tick.abs_diff(5760) <= 30),
+        "expected 0.30-conf short bass note preserved in Conservatory, got {:?}",
+        bass.notes.iter().map(|n| n.start_tick).collect::<Vec<_>>()
+    );
+    // Bias-shifted downbeat at 2.02 - 0.16 = 0.86 -> carried forward to beat 2.0 (960 ticks) rather than backward to 1.75 (720) or 1.50 (480)
+    assert!(
+        keys.notes.iter().any(|n| n.start_tick.abs_diff(960) <= 60),
+        "expected bias-shifted keys downbeat (0.86) carried forward to ~960 ticks, got {:?}",
+        keys.notes.iter().map(|n| n.start_tick).collect::<Vec<_>>()
+    );
+}
