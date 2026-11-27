@@ -96,4 +96,57 @@ cargo truce run
 
 ---
 
+## Packaging (macOS `.pkg` Installer)
+
+[`scripts/package_macos.sh`](scripts/package_macos.sh) builds release bundles (`CLAP`, `VST3`, `AUv2`, `Standalone`), a self-contained Apple Silicon Python 3.14 ML runtime, a pinned-source LGPL-2.1-or-later `ffmpeg` (`9.1`), and verified offline ML weights into a zero-dependency macOS installer under `target/dist/`.
+
+### Prerequisites
+In addition to the build prerequisites above:
+- Xcode Command Line Tools (`clang`, `pkgbuild`, `productbuild`, `codesign`, `otool`, `install_name_tool`)
+- Synced analyzer virtualenv (`python/analyzer/.venv`) and verified offline models:
+  ```bash
+  uv sync --directory python/analyzer
+  uv run --directory python/analyzer groove-analyzer fetch-models
+  ```
+- First-time FFmpeg build requires temporary network access to fetch and SHA-256 verify `ffmpeg-9.1.tar.xz` (unless cached in `target/dist/sources/` or `/tmp/`). Subsequent runs can pass `--skip-ffmpeg-build` to reuse `target/dist/ffmpeg-stage/bin/ffmpeg`.
+
+### Build an Installer Package
+```bash
+# Default: interactive installer letting the user pick per-user (~) or system-wide (/Library)
+./scripts/package_macos.sh
+
+# Build + run hermetic offline verification (stripped PATH, empty HOME, .pkg BOM & domain checks)
+./scripts/package_macos.sh --verify
+
+# Fast rebuild when FFmpeg is already staged in target/dist/ffmpeg-stage/bin/ffmpeg
+./scripts/package_macos.sh --skip-ffmpeg-build --verify
+```
+
+**Install scope flags** (output filename reflects `Cargo.toml` workspace version, e.g. `0.1.0`):
+- `--ask` *(default)* → `target/dist/Paskovich-<version>-arm64.pkg` (user chooses install domain in Installer.app)
+- `--user` → `target/dist/Paskovich-<version>-arm64-user.pkg` (locked to `~/Library` & `~/Applications`, no admin prompt)
+- `--system` → `target/dist/Paskovich-<version>-arm64-system.pkg` (locked to `/Library` & `/Applications`, requires admin privileges)
+- `--models-dir <dir>` → override the source models directory (defaults to `~/Library/Application Support/Paskovich/models`)
+
+The script automatically enforces zero-Homebrew/non-hermetic `otool -L` linkage checks, strips dev-only Python packages (packaging a clean `groove_analyzer` wheel), verifies `models_manifest.json`, and audits Rust/Python dependency licenses for `MPL-2.0` compatibility.
+
+### Developer ID Signing & Notarization
+By default, binaries are ad-hoc signed (`-`) and notarization is skipped (`--no-notarize`), which is suitable for local builds. For distribution:
+```bash
+export TRUCE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+export INSTALLER_SIGNING_IDENTITY="Developer ID Installer: Your Name (TEAMID)"
+./scripts/package_macos.sh --notarize --verify
+```
+`--notarize` submits the signed `.pkg` via `xcrun notarytool submit --wait` (requires configured `notarytool` credentials) and staples the ticket with `xcrun stapler staple`.
+
+### Uninstalling
+To remove installed plugin bundles, Standalone app, runtime/models payloads, caches, and `pkgutil` receipts:
+```bash
+./scripts/uninstall_macos.sh
+# Re-run with sudo if removing a system-wide (/Library, /Applications) installation:
+sudo ./scripts/uninstall_macos.sh
+```
+
+---
+
 *Maestro Pyotr Paskovich — Opus 3310. Industrialized creative incompetence since 1889. Bringing questionable MIDI to mobile and desktop since 1999.*
