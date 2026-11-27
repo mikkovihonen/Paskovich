@@ -5,9 +5,12 @@ use groove_ir::{
     DrumLayout, DynamicContour, DynamicLevel, EnergyTier, GenerationRecipe, MetricFeel, OctaveShift,
     PedalMode, PitchClass, PresenceRole, PrngAlgo, RhythmicEvent, SCHEMA_VERSION, ScaleKind,
     ScoreDirection, Section, SectionLabel, SimpliceMode, SongBlueprint, SourceMeta, Stem,
-    StemRole, SubdivisionKind, TempoMode, TempoPoint, TimingFeel, VoicingStyle,
+    StemRole, SubdivisionKind, TempoMode, TempoPoint, TimingFeel, TrackRouteConfig, VoicingStyle,
 };
-use groove_synth::{MidiEventKind, compile_arrangement, prune_directions_for_blueprint};
+use groove_synth::{
+    ChordToneSet, CompiledNote, MidiEventKind, ModalProfile, ToneRole, compile_arrangement,
+    modal::scale_pitch_classes, prune_directions_for_blueprint,
+};
 
 fn make_stem(id: &str, role: StemRole, energy: f64, lo: u8, hi: u8, events: Vec<RhythmicEvent>) -> Stem {
     Stem {
@@ -603,28 +606,16 @@ fn portamento_pedal_voicing_soli_and_tacet_work_deterministically() {
             && bass_full.control_changes.iter().any(|c| c.cc == 65 && c.value == 0)
     );
 
-    let keys_full = arr_full
-        .tracks
-        .iter()
-        .find(|t| t.role_label == "Harmony_Keys")
-        .unwrap();
+    let keys_full = arr_full.tracks.iter().find(|t| t.role_label == "Harmony_Keys").unwrap();
     assert!(
         keys_full.control_changes.iter().any(|c| c.cc == 64 && c.value == 127)
             && keys_full.control_changes.iter().any(|c| c.cc == 64 && c.value == 0)
     );
-    let keys_clip = keys_full
-        .clip_cues
-        .iter()
-        .find(|c| c.section_id == "intro_1")
-        .expect("clip cue present");
+    let keys_clip = keys_full.clip_cues.iter().find(|c| c.section_id == "intro_1").expect("clip cue present");
     assert!(keys_clip.badge_tokens.contains(&"Legato".to_string()));
     assert!(keys_clip.midi_cue_text.is_some());
 
-    let lead_full = arr_full
-        .tracks
-        .iter()
-        .find(|t| t.role_label == "Lead_Melody")
-        .unwrap();
+    let lead_full = arr_full.tracks.iter().find(|t| t.role_label == "Lead_Melody").unwrap();
     assert!(lead_full.notes.len() > 4);
     assert_ne!(arr_full.content_hash(), baseline.content_hash());
 }
@@ -660,4 +651,500 @@ fn discipline_mode_switch_is_deterministic_and_anchors_bass_under_conservatory()
     }
     let unique: BTreeSet<String> = mode_hashes.into_iter().collect();
     assert_eq!(unique.len(), 3, "each DisciplineMode must produce a distinct deterministic arrangement");
+}
+
+fn ev_conf(bar: u32, beat_pos: f64, vel: u8, conf: f64, contour: Option<i8>, poly: Option<u32>) -> RhythmicEvent {
+    let mut item = ev(bar, beat_pos, vel, f64::from(vel) / 127.0, contour);
+    item.confidence = conf;
+    item.poly_group_id = poly;
+    item.duration_beats = 0.75;
+    item
+}
+
+fn push_triad_strike(out: &mut Vec<RhythmicEvent>, bar: u32, beat_pos: f64, vel: u8, poly_id: u32) {
+    for (voice_idx, norm) in [0.25_f64, 0.50, 0.75].into_iter().enumerate() {
+        let mut item = ev_conf(bar, beat_pos, vel, 0.95, Some(2), Some(poly_id));
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            item.voice_index = voice_idx as u8;
+        }
+        item.pitch_register_norm = Some(norm);
+        out.push(item);
+    }
+}
+
+fn chord_ev(bar: u32, beat: f64, dur: f64, degree: u8, quality: ChordQuality) -> ChordEvent {
+    ChordEvent {
+        bar,
+        beat,
+        duration_beats: dur,
+        degree,
+        accidental: 0,
+        quality,
+        bass_degree: None,
+        bass_accidental: 0,
+        confidence: 0.95,
+        tension: 0.35,
+    }
+}
+
+fn sec_block(id: &str, label: SectionLabel, start: u32, end: u32, energy: f64, stem_e: BTreeMap<String, f64>) -> Section {
+    Section {
+        id: id.to_string(),
+        label,
+        start_bar: start,
+        end_bar: end,
+        energy_score: energy,
+        energy_tier: EnergyTier::from_score(energy),
+        per_stem_energy: stem_e,
+    }
+}
+
+fn build_modal_bp(key: PitchClass, scale: ScaleKind, chords: Vec<ChordEvent>, heresy: f64) -> SongBlueprint {
+    let mut kick_evs = Vec::new();
+    let mut bass_evs = Vec::new();
+    let mut lead_evs = Vec::new();
+    let mut keys_evs = Vec::new();
+    for bar in 1..=4 {
+        kick_evs.push(ev_conf(bar, 1.0, 112, 0.95, None, Some(0)));
+        kick_evs.push(ev_conf(bar, 3.0, 108, 0.95, None, Some(0)));
+        bass_evs.push(ev_conf(bar, 1.0, 108, 0.95, Some(0), Some(0)));
+        bass_evs.push(ev_conf(bar, 3.0, 96, 0.95, Some(4), Some(0)));
+        for (idx, step) in [(1.0, 0), (2.0, 1), (3.0, 2), (4.0, 1)] {
+            lead_evs.push(ev_conf(bar, idx, 100, 0.95, Some(step), Some(0)));
+        }
+        push_triad_strike(&mut keys_evs, bar, 1.0, 88, bar);
+    }
+    let stems = vec![
+        make_stem("kick", StemRole::DrumKick, 0.85, 36, 36, kick_evs),
+        make_stem("bass", StemRole::Bass, 0.82, 33, 55, bass_evs),
+        make_stem("keys", StemRole::HarmonyKeys, 0.68, 48, 74, keys_evs),
+        make_stem("lead", StemRole::LeadMelody, 0.78, 60, 84, lead_evs),
+    ];
+    let mut sec_e = BTreeMap::new();
+    for st in &stems {
+        sec_e.insert(st.id.clone(), st.overall_energy);
+    }
+    SongBlueprint {
+        schema_version: SCHEMA_VERSION.to_string(),
+        source_meta: SourceMeta {
+            filename: "modal_test.wav".to_string(),
+            sha256: "a".repeat(64),
+            duration_sec: 8.0,
+            sample_rate: 44100,
+            detected_key: key,
+            detected_scale: scale,
+            median_bpm: 120.0,
+            tempo_stability: 0.98,
+            integrated_lufs: Some(-11.0),
+        },
+        tempo_map: vec![TempoPoint { bar: 1, beat: 1.0, time_sec: 0.0, bpm: 120.0, time_sig: [4, 4] }],
+        sections: vec![sec_block("verse_1", SectionLabel::Verse, 1, 5, 0.65, sec_e)],
+        harmonic_grid: chords,
+        stems,
+        generation_recipe: GenerationRecipe {
+            prng_algo: PrngAlgo::ChaCha8,
+            seed: 4242,
+            seed_slot: 0,
+            target_track_count: 8,
+            drum_layout: DrumLayout::ConsolidatedMc707,
+            tempo_mode: TempoMode::HostSync,
+            target_bpm: 120.0,
+            target_key: key,
+            target_scale: scale,
+            groove_fidelity: 0.95,
+            harmonic_divergence: heresy,
+            melodic_mutation: 0.25,
+            discipline_mode: DisciplineMode::Conservatory,
+            hardware_profile: "roland_mc707_8ch".to_string(),
+            custom_profile: None,
+            track_overrides: Vec::new(),
+            directions: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn modal_grammar_honors_dorian_phrygian_lydian_mixolydian_colors_and_cadences() {
+    let cases = [
+        (PitchClass::E, ScaleKind::Phrygian, 5u8, vec![chord_ev(1, 1.0, 4.0, 1, ChordQuality::Min), chord_ev(2, 1.0, 4.0, 2, ChordQuality::Maj), chord_ev(3, 1.0, 4.0, 2, ChordQuality::Maj), chord_ev(4, 1.0, 4.0, 1, ChordQuality::Min)]),
+        (PitchClass::F, ScaleKind::Lydian, 11u8, vec![chord_ev(1, 1.0, 4.0, 1, ChordQuality::Maj), chord_ev(2, 1.0, 4.0, 2, ChordQuality::Maj), chord_ev(3, 1.0, 4.0, 2, ChordQuality::Maj), chord_ev(4, 1.0, 4.0, 1, ChordQuality::Maj)]),
+        (PitchClass::D, ScaleKind::Dorian, 11u8, vec![chord_ev(1, 1.0, 4.0, 1, ChordQuality::Min), chord_ev(2, 1.0, 4.0, 4, ChordQuality::Maj), chord_ev(3, 1.0, 4.0, 4, ChordQuality::Maj), chord_ev(4, 1.0, 4.0, 1, ChordQuality::Min)]),
+        (PitchClass::G, ScaleKind::Mixolydian, 5u8, vec![chord_ev(1, 1.0, 4.0, 1, ChordQuality::Maj), chord_ev(2, 1.0, 4.0, 7, ChordQuality::Maj), chord_ev(3, 1.0, 4.0, 7, ChordQuality::Maj), chord_ev(4, 1.0, 4.0, 1, ChordQuality::Maj)]),
+    ];
+    for (key, scale, char_pc, chords) in cases {
+        let profile = ModalProfile::for_scale(scale);
+        let scale_pcs = scale_pitch_classes(key.semitone(), scale);
+        let tonic_triad = [scale_pcs[0], scale_pcs[2], scale_pcs[4]];
+        let tonic_colors = profile.compute_color_pcs(scale_pcs, 1, &tonic_triad, scale_pcs[0]);
+        assert!(tonic_colors.contains(&char_pc), "{scale:?} must keep characteristic pc {char_pc} in color_pcs={tonic_colors:?}");
+        let tones = ChordToneSet { bass_pc: scale_pcs[0], root_pc: scale_pcs[0], triad_pcs: &tonic_triad, chord_pcs: &tonic_triad, color_pcs: &tonic_colors, scale_pcs };
+        assert_ne!(profile.classify_tone_role(char_pc, &tones), ToneRole::HarshAvoid);
+
+        let arr_modal = compile_arrangement(&build_modal_bp(key, scale, chords.clone(), 0.0), &[]).unwrap();
+        let all_pcs: BTreeSet<u8> = arr_modal.tracks.iter().filter(|t| !t.is_drum).flat_map(|t| t.notes.iter().map(|n| n.pitch % 12)).collect();
+        assert!(all_pcs.contains(&char_pc), "{scale:?} compiled arrangement missed color pc {char_pc}");
+
+        let arr_heretic = compile_arrangement(&build_modal_bp(key, scale, chords, 0.70), &[]).unwrap();
+        for tr in arr_heretic.tracks.iter().filter(|t| !t.is_drum) {
+            for note in &tr.notes {
+                assert!(scale_pcs.contains(&(note.pitch % 12)), "{scale:?} heretic note {} leaked outside mode", note.pitch % 12);
+            }
+        }
+    }
+}
+
+fn collect_mean_pitch_vel(notes: &[CompiledNote], lo_tick: u64, hi_tick: u64) -> (f64, f64, usize) {
+    let slice: Vec<&CompiledNote> = notes.iter().filter(|n| n.start_tick >= lo_tick && n.start_tick < hi_tick).collect();
+    let count = slice.len().max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let mean_p = slice.iter().map(|n| f64::from(n.pitch)).sum::<f64>() / (count as f64);
+    #[allow(clippy::cast_precision_loss)]
+    let mean_v = slice.iter().map(|n| f64::from(n.velocity)).sum::<f64>() / (count as f64);
+    (mean_p, mean_v, slice.len())
+}
+
+fn build_rearranger_blueprint() -> SongBlueprint {
+    let mut kick_evs = Vec::new();
+    let mut bass_evs = Vec::new();
+    let mut lead_evs = Vec::new();
+    let mut keys_evs = Vec::new();
+    let mut chords = Vec::new();
+    for bar in 1..=16 {
+        kick_evs.push(ev_conf(bar, 1.0, 114, 0.96, None, Some(0)));
+        kick_evs.push(ev_conf(bar, 3.0, 110, 0.96, None, Some(0)));
+        bass_evs.push(ev_conf(bar, 1.0, 108, 0.95, Some(0), Some(0)));
+        bass_evs.push(ev_conf(bar, 3.0, 96, 0.95, Some(4), Some(0)));
+        let steps = if bar <= 4 || (9..=12).contains(&bar) { [0, 2, -1, 1] } else { [0, 3, -2, 2] };
+        for (beat_idx, step) in steps.into_iter().enumerate() {
+            let vel = if beat_idx == 0 { 104 } else { 88 };
+            let beat_pos = f64::from(u8::try_from(beat_idx + 1).unwrap_or(1));
+            let mut item = ev_conf(bar, beat_pos, vel, 0.95, Some(step), Some(0));
+            if beat_idx > 0 {
+                item.duration_beats = 0.5;
+            }
+            item.pitch_register_norm = Some(0.5);
+            lead_evs.push(item);
+        }
+        push_triad_strike(&mut keys_evs, bar, 1.0, 90, bar);
+        chords.push(chord_ev(bar, 1.0, 4.0, if bar % 4 == 0 { 5 } else { 1 }, ChordQuality::Min));
+    }
+    let stems = vec![
+        make_stem("kick", StemRole::DrumKick, 0.90, 36, 36, kick_evs),
+        make_stem("bass", StemRole::Bass, 0.84, 33, 55, bass_evs),
+        make_stem("keys", StemRole::HarmonyKeys, 0.70, 48, 76, keys_evs),
+        make_stem("lead", StemRole::LeadMelody, 0.80, 58, 86, lead_evs),
+    ];
+    let stem_energy = |val: f64| -> BTreeMap<String, f64> {
+        stems.iter().map(|s| (s.id.clone(), val)).collect()
+    };
+    SongBlueprint {
+        schema_version: SCHEMA_VERSION.to_string(),
+        source_meta: SourceMeta {
+            filename: "rearranger_fixture.wav".to_string(),
+            sha256: "c".repeat(64),
+            duration_sec: 32.0,
+            sample_rate: 44100,
+            detected_key: PitchClass::A,
+            detected_scale: ScaleKind::Minor,
+            median_bpm: 120.0,
+            tempo_stability: 0.98,
+            integrated_lufs: Some(-10.0),
+        },
+        tempo_map: vec![TempoPoint { bar: 1, beat: 1.0, time_sec: 0.0, bpm: 120.0, time_sig: [4, 4] }],
+        sections: vec![
+            sec_block("verse_1", SectionLabel::Verse, 1, 5, 0.50, stem_energy(0.50)),
+            sec_block("chorus_1", SectionLabel::Chorus, 5, 9, 0.72, stem_energy(0.72)),
+            sec_block("verse_2", SectionLabel::Verse, 9, 13, 0.52, stem_energy(0.52)),
+            sec_block("chorus_2", SectionLabel::Chorus, 13, 17, 0.95, stem_energy(0.95)),
+        ],
+        harmonic_grid: chords,
+        stems,
+        generation_recipe: GenerationRecipe {
+            prng_algo: PrngAlgo::ChaCha8,
+            seed: 7777,
+            seed_slot: 0,
+            target_track_count: 8,
+            drum_layout: DrumLayout::ConsolidatedMc707,
+            tempo_mode: TempoMode::HostSync,
+            target_bpm: 120.0,
+            target_key: PitchClass::A,
+            target_scale: ScaleKind::Minor,
+            groove_fidelity: 0.95,
+            harmonic_divergence: 0.0,
+            melodic_mutation: 0.35,
+            discipline_mode: DisciplineMode::Conservatory,
+            hardware_profile: "roland_mc707_8ch".to_string(),
+            custom_profile: None,
+            track_overrides: Vec::new(),
+            directions: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn rearranger_locks_motifs_across_bars_and_develops_chorus2_cleanly() {
+    let mut bp = build_rearranger_blueprint();
+    let arr_base = compile_arrangement(&bp, &[]).expect("compile base");
+    let lead_base = arr_base.tracks.iter().find(|t| t.role_label == "Lead_Melody").unwrap();
+    let bar1: Vec<i16> = lead_base.notes.iter().filter(|n| n.start_tick < 3840).map(|n| i16::from(n.pitch)).collect();
+    let bar2: Vec<i16> = lead_base.notes.iter().filter(|n| (3840..7680).contains(&n.start_tick)).map(|n| i16::from(n.pitch)).collect();
+    let dirs1: Vec<i16> = bar1.windows(2).map(|w| (w[1] - w[0]).signum()).collect();
+    let dirs2: Vec<i16> = bar2.windows(2).map(|w| (w[1] - w[0]).signum()).collect();
+    assert_eq!(dirs1, dirs2, "repeating Verse 1 bars must lock motif contour");
+
+    let (c1_p, c1_v, c1_n) = collect_mean_pitch_vel(&lead_base.notes, 4 * 3840, 8 * 3840);
+    let (c2_p, c2_v, c2_n) = collect_mean_pitch_vel(&lead_base.notes, 12 * 3840, 16 * 3840);
+    assert_eq!(c1_n, c2_n);
+    assert!(c2_p >= c1_p && c2_v >= c1_v, "Chorus 2 must lift over Chorus 1: c1=({c1_p:.1},{c1_v:.1}), c2=({c2_p:.1},{c2_v:.1})");
+
+    let lead_idx = lead_base.track_index;
+    let mut d_tacet = empty_dir(
+        "d_lead_v2_tacet",
+        DirectionTarget::Track { stem_ids: vec!["lead".to_string()], track_index: lead_idx },
+        DirectionScope::Section { section_id: "verse_2".to_string() },
+    );
+    d_tacet.presence = Some(PresenceRole::Tacet);
+    bp.generation_recipe.directions.push(d_tacet);
+    let arr_tacet = compile_arrangement(&bp, &[]).expect("compile verse_2 tacet");
+    let chorus1_end = 8 * 3840;
+    for tr_b in &arr_base.tracks {
+        let tr_t = arr_tacet.tracks.iter().find(|t| t.role_label == tr_b.role_label).unwrap();
+        let before_b: Vec<_> = tr_b.notes.iter().filter(|n| n.start_tick < chorus1_end).collect();
+        let before_t: Vec<_> = tr_t.notes.iter().filter(|n| n.start_tick < chorus1_end).collect();
+        assert_eq!(before_b, before_t, "Verse 2 Tacet must not scramble earlier {} notes", tr_b.role_label);
+    }
+}
+
+#[test]
+fn dropout_repair_fixes_partial_ostinato_gap_while_preserving_breakdown_tacet() {
+    let mut kick_evs = Vec::new();
+    let mut bass_evs = Vec::new();
+    let mut keys_evs = Vec::new();
+    let mut chords = Vec::new();
+    for bar in 1..=12 {
+        chords.push(chord_ev(bar, 1.0, 4.0, 1, ChordQuality::Min));
+        let in_breakdown = (5..=8).contains(&bar);
+        if in_breakdown {
+            continue;
+        }
+        for beat in [1.0, 2.0, 3.0, 4.0] {
+            kick_evs.push(ev_conf(bar, beat, 110, 0.95, None, Some(0)));
+        }
+        if bar == 3 {
+            bass_evs.push(ev_conf(3, 1.0, 90, 0.40, Some(0), Some(0)));
+        } else {
+            for (b_idx, beat) in [1.0, 2.0, 3.0, 4.0].into_iter().enumerate() {
+                bass_evs.push(ev_conf(bar, beat, 108, 0.95, Some(0), Some(0)));
+                let poly_id = bar * 10 + u32::try_from(b_idx).unwrap_or(0);
+                push_triad_strike(&mut keys_evs, bar, beat, 88, poly_id);
+            }
+        }
+    }
+    let stems = vec![
+        make_stem("kick", StemRole::DrumKick, 0.90, 36, 36, kick_evs),
+        make_stem("bass", StemRole::Bass, 0.85, 33, 55, bass_evs),
+        make_stem("keys", StemRole::HarmonyKeys, 0.72, 48, 74, keys_evs),
+    ];
+    let mut intro_e = BTreeMap::new();
+    let mut brk_e = BTreeMap::new();
+    let mut drop_e = BTreeMap::new();
+    for st in &stems {
+        intro_e.insert(st.id.clone(), 0.78);
+        brk_e.insert(st.id.clone(), 0.05);
+        drop_e.insert(st.id.clone(), 0.90);
+    }
+    let mut bp = SongBlueprint {
+        schema_version: SCHEMA_VERSION.to_string(),
+        source_meta: SourceMeta {
+            filename: "dropout_fixture.wav".to_string(),
+            sha256: "d".repeat(64),
+            duration_sec: 24.0,
+            sample_rate: 44100,
+            detected_key: PitchClass::D,
+            detected_scale: ScaleKind::Dorian,
+            median_bpm: 124.0,
+            tempo_stability: 0.98,
+            integrated_lufs: Some(-10.5),
+        },
+        tempo_map: vec![TempoPoint { bar: 1, beat: 1.0, time_sec: 0.0, bpm: 124.0, time_sig: [4, 4] }],
+        sections: vec![
+            sec_block("intro_1", SectionLabel::Intro, 1, 5, 0.78, intro_e),
+            sec_block("breakdown_1", SectionLabel::Breakdown, 5, 9, 0.12, brk_e),
+            sec_block("drop_1", SectionLabel::Drop, 9, 13, 0.92, drop_e),
+        ],
+        harmonic_grid: chords,
+        stems,
+        generation_recipe: GenerationRecipe {
+            prng_algo: PrngAlgo::ChaCha8,
+            seed: 5150,
+            seed_slot: 0,
+            target_track_count: 8,
+            drum_layout: DrumLayout::ConsolidatedMc707,
+            tempo_mode: TempoMode::HostSync,
+            target_bpm: 124.0,
+            target_key: PitchClass::D,
+            target_scale: ScaleKind::Dorian,
+            groove_fidelity: 0.95,
+            harmonic_divergence: 0.0,
+            melodic_mutation: 0.25,
+            discipline_mode: DisciplineMode::Conservatory,
+            hardware_profile: "roland_mc707_8ch".to_string(),
+            custom_profile: None,
+            track_overrides: Vec::new(),
+            directions: Vec::new(),
+        },
+    };
+    let arr = compile_arrangement(&bp, &[]).expect("compile dropout repair");
+    let bass = arr.tracks.iter().find(|t| t.role_label == "Bass").unwrap();
+    let keys = arr.tracks.iter().find(|t| t.role_label == "Harmony_Keys").unwrap();
+    assert!(bass.notes.iter().filter(|n| (7680..11520).contains(&n.start_tick)).count() >= 3, "bar 3 Bass dropout should be repaired");
+    assert!(keys.notes.iter().filter(|n| (7680..11520).contains(&n.start_tick)).count() >= 3, "bar 3 Keys dropout should be repaired");
+    assert_eq!(bass.notes.iter().filter(|n| (15360..30720).contains(&n.start_tick)).count(), 0, "silent Breakdown Bass must stay empty");
+    assert_eq!(keys.notes.iter().filter(|n| (15360..30720).contains(&n.start_tick)).count(), 0, "silent Breakdown Keys must stay empty");
+
+    let bass_idx = bass.track_index;
+    let mut d_tacet = empty_dir(
+        "d_bass_bar3_tacet",
+        DirectionTarget::Track { stem_ids: vec!["bass".to_string()], track_index: bass_idx },
+        DirectionScope::BarRange { start_bar: 3, end_bar: 4 },
+    );
+    d_tacet.presence = Some(PresenceRole::Tacet);
+    bp.generation_recipe.directions.push(d_tacet);
+    let arr_tacet = compile_arrangement(&bp, &[]).expect("compile tacet overrides repair");
+    let bass_t = arr_tacet.tracks.iter().find(|t| t.role_label == "Bass").unwrap();
+    assert_eq!(bass_t.notes.iter().filter(|n| (7680..11520).contains(&n.start_tick)).count(), 0, "explicit Tacet must override dropout repair");
+}
+
+fn build_blackboard_blueprint() -> SongBlueprint {
+    let mut kick_evs = Vec::new();
+    let mut bass_evs = Vec::new();
+    let mut lead_evs = Vec::new();
+    let mut pad_evs = Vec::new();
+    let mut keys_evs = Vec::new();
+    let mut gtr_evs = Vec::new();
+    for bar in 1..=4 {
+        kick_evs.push(ev_conf(bar, 1.0, 114, 0.95, None, Some(0)));
+        bass_evs.push(ev_conf(bar, 1.0, 112, 0.95, Some(0), Some(0)));
+        bass_evs.push(ev_conf(bar, 3.0, 102, 0.95, Some(0), Some(0)));
+        if bar != 3 {
+            for beat in [1.0, 2.0, 3.0, 4.0] {
+                lead_evs.push(ev_conf(bar, beat, 106, 0.95, Some(1), Some(0)));
+            }
+        }
+        for beat in [1.0, 3.0] {
+            pad_evs.push(ev_conf(bar, beat, 84, 0.95, Some(0), Some(0)));
+            keys_evs.push(ev_conf(bar, beat, 92, 0.95, Some(0), Some(0)));
+            gtr_evs.push(ev_conf(bar, beat, 96, 0.95, Some(0), Some(0)));
+        }
+    }
+    let stems = vec![
+        make_stem("kick", StemRole::DrumKick, 0.90, 36, 36, kick_evs),
+        make_stem("bass", StemRole::Bass, 0.85, 31, 55, bass_evs),
+        make_stem("lead", StemRole::LeadMelody, 0.82, 60, 84, lead_evs),
+        make_stem("pad", StemRole::HarmonyPad, 0.55, 44, 72, pad_evs),
+        make_stem("keys", StemRole::HarmonyKeys, 0.72, 48, 76, keys_evs),
+        make_stem("guitar", StemRole::HarmonyGuitar, 0.76, 54, 81, gtr_evs),
+    ];
+    let mut sec_e = BTreeMap::new();
+    for st in &stems {
+        sec_e.insert(st.id.clone(), st.overall_energy);
+    }
+    SongBlueprint {
+        schema_version: SCHEMA_VERSION.to_string(),
+        source_meta: SourceMeta {
+            filename: "blackboard_fixture.wav".to_string(),
+            sha256: "e".repeat(64),
+            duration_sec: 8.0,
+            sample_rate: 44100,
+            detected_key: PitchClass::D,
+            detected_scale: ScaleKind::Dorian,
+            median_bpm: 120.0,
+            tempo_stability: 0.98,
+            integrated_lufs: Some(-10.0),
+        },
+        tempo_map: vec![TempoPoint { bar: 1, beat: 1.0, time_sec: 0.0, bpm: 120.0, time_sig: [4, 4] }],
+        sections: vec![sec_block("drop_1", SectionLabel::Drop, 1, 5, 0.88, sec_e)],
+        harmonic_grid: vec![
+            ChordEvent { tension: 0.85, ..chord_ev(1, 1.0, 4.0, 1, ChordQuality::Min7) },
+            ChordEvent { tension: 0.85, ..chord_ev(2, 1.0, 4.0, 5, ChordQuality::Dom7) },
+            ChordEvent { tension: 0.85, ..chord_ev(3, 1.0, 4.0, 1, ChordQuality::Min7) },
+            chord_ev(4, 1.0, 4.0, 4, ChordQuality::Maj),
+        ],
+        stems,
+        generation_recipe: GenerationRecipe {
+            prng_algo: PrngAlgo::ChaCha8,
+            seed: 9001,
+            seed_slot: 0,
+            target_track_count: 8,
+            drum_layout: DrumLayout::ConsolidatedMc707,
+            tempo_mode: TempoMode::HostSync,
+            target_bpm: 120.0,
+            target_key: PitchClass::D,
+            target_scale: ScaleKind::Dorian,
+            groove_fidelity: 0.95,
+            harmonic_divergence: 0.0,
+            melodic_mutation: 0.25,
+            discipline_mode: DisciplineMode::Conservatory,
+            hardware_profile: "roland_mc707_8ch".to_string(),
+            custom_profile: None,
+            track_overrides: Vec::new(),
+            directions: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn ensemble_blackboard_partitions_registers_guide_tones_and_antiphonal_call_response() {
+    let mut bp = build_blackboard_blueprint();
+    let arr_base = compile_arrangement(&bp, &[]).expect("compile ensemble base");
+    let bass = arr_base.tracks.iter().find(|t| t.role_label == "Bass").unwrap();
+    let pad = arr_base.tracks.iter().find(|t| t.role_label == "Harmony_Pad").unwrap();
+    let keys = arr_base.tracks.iter().find(|t| t.role_label == "Harmony_Keys").unwrap();
+    let gtr = arr_base.tracks.iter().find(|t| t.role_label == "Harmony_Guitar").unwrap();
+
+    for harm in [pad, keys, gtr] {
+        for hn in &harm.notes {
+            for bn in bass.notes.iter().filter(|b| b.start_tick < hn.end_tick && b.end_tick > hn.start_tick) {
+                assert!(hn.pitch >= bn.pitch.saturating_add(4), "{} pitch {} too close to bass {}", harm.role_label, hn.pitch, bn.pitch);
+            }
+        }
+    }
+    let pad_mean = collect_mean_pitch_vel(&pad.notes, 0, 15360).0;
+    let gtr_mean = collect_mean_pitch_vel(&gtr.notes, 0, 15360).0;
+    assert!(gtr_mean > pad_mean, "Guitar register tier ({gtr_mean:.1}) should sit above Pad ({pad_mean:.1})");
+
+    let bar1_pcs: BTreeSet<u8> = arr_base.tracks.iter().filter(|t| !t.is_drum).flat_map(|t| t.notes.iter().filter(|n| n.start_tick < 3840).map(|n| n.pitch % 12)).collect();
+    assert!(bar1_pcs.contains(&5) && bar1_pcs.contains(&0), "Dm7 bar 1 should cover 3rd (F=5) and 7th (C=0), got {bar1_pcs:?}");
+    let (_, keys_b1_v, keys_b1_n) = collect_mean_pitch_vel(&keys.notes, 0, 3840);
+    let (_, keys_b3_v, keys_b3_n) = collect_mean_pitch_vel(&keys.notes, 7680, 11520);
+    assert!(keys_b3_n >= keys_b1_n && keys_b3_v > keys_b1_v, "Keys should expand in Lead rest bar 3: b1=({keys_b1_n},{keys_b1_v:.1}) vs b3=({keys_b3_n},{keys_b3_v:.1})");
+
+    let lead_track = arr_base.tracks.iter().find(|t| t.role_label == "Lead_Melody").unwrap();
+    let lead_idx = lead_track.track_index;
+    let routes = vec![TrackRouteConfig {
+        track_index: lead_idx,
+        midi_channel: lead_track.midi_channel,
+        muted: true,
+        solo: false,
+        custom_label: None,
+    }];
+    let arr_muted = compile_arrangement(&bp, &routes).expect("compile muted route");
+    for (tb, tm) in arr_base.tracks.iter().zip(arr_muted.tracks.iter()) {
+        assert_eq!(tb.notes, tm.notes, "Track Rack mute must not alter synthesized {} notes", tb.role_label);
+    }
+    assert!(arr_muted.tracks.iter().find(|t| t.track_index == lead_idx).unwrap().muted);
+    assert!(!arr_muted.timeline_events.iter().any(|ev| ev.track_index == lead_idx));
+
+    let mut lead_tacet = empty_dir(
+        "d_lead_bar1_tacet",
+        DirectionTarget::Track { stem_ids: vec!["lead".to_string()], track_index: lead_idx },
+        DirectionScope::BarRange { start_bar: 1, end_bar: 2 },
+    );
+    lead_tacet.presence = Some(PresenceRole::Tacet);
+    bp.generation_recipe.directions.push(lead_tacet);
+    let arr_tacet = compile_arrangement(&bp, &[]).expect("compile bar 1 lead tacet");
+    let keys_t = arr_tacet.tracks.iter().find(|t| t.role_label == "Harmony_Keys").unwrap();
+    let (_, keys_t_v, keys_t_n) = collect_mean_pitch_vel(&keys_t.notes, 0, 3840);
+    assert!(keys_t_n >= keys_b1_n && keys_t_v > keys_b1_v, "Lead Tacet in bar 1 should expand Keys vs active Lead: ({keys_t_n},{keys_t_v:.1}) vs ({keys_b1_n},{keys_b1_v:.1})");
 }

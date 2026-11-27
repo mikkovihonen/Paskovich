@@ -1,16 +1,21 @@
-//! Deterministic rhythm-locked contour resynthesis, priority-preserving track
+//! Deterministic ensemble-aware modal resynthesis, motif rearranging, priority-preserving track
 //! count reduction, and track/section energy labeling for `Paskovich`.
 
 pub mod directions;
+pub mod ensemble;
 pub mod error;
 pub mod grid_snap;
 pub mod harmony;
+pub mod modal;
+pub mod rearranger;
 pub mod reducer;
 pub mod resynth;
 pub mod timing;
 pub mod types;
 
-use groove_ir::{SongBlueprint, TrackRouteConfig};
+use std::collections::BTreeMap;
+
+use groove_ir::{SongBlueprint, StemRole, TrackRouteConfig};
 
 pub use directions::{
     InstructionTable, ResolvedDirective, TrackDirectionContext, articulation_label,
@@ -18,7 +23,8 @@ pub use directions::{
     prune_directions_for_blueprint, sorted_plan_stem_ids,
 };
 pub use error::SynthError;
-pub use harmony::ResolvedChord;
+pub use harmony::{PhraseSlotRole, ResolvedChord};
+pub use modal::{ChordToneSet, ModalProfile, ToneRole};
 pub use reducer::{reduce_tracks, resolve_hardware_profile};
 pub use timing::derive_seed_u64;
 pub use types::{
@@ -111,8 +117,84 @@ fn push_track_timeline_events(
     }
 }
 
+struct TrackBuildEnv<'a> {
+    timing: &'a timing::TimingMap,
+    section_markers: &'a [CompiledSectionMarker],
+    chords: &'a [ResolvedChord],
+    tempo_events: &'a [CompiledTempoPoint],
+    profile: &'a groove_ir::HardwareProfile,
+}
+
+fn build_compiled_tracks(
+    build_env: &TrackBuildEnv<'_>,
+    plans: &[reducer::ReducedTrackPlan<'_>],
+    dir_contexts: &[TrackDirectionContext],
+    raw_by_track: Vec<Vec<resynth::RawNote>>,
+) -> (Vec<CompiledTrack>, Vec<ScheduledMidiEvent>, u64) {
+    let open_hh = build_env.profile.drum_note_map.get(&StemRole::DrumOpenHh).copied();
+    let closed_hh = build_env
+        .profile
+        .drum_note_map
+        .get(&StemRole::DrumClosedHh)
+        .copied();
+
+    let mut tracks = Vec::with_capacity(plans.len());
+    let mut timeline_events = Vec::new();
+    let mut max_tick = build_env.timing.total_ticks;
+
+    for ((plan, dir_ctx), raw_notes) in plans.iter().zip(dir_contexts.iter()).zip(raw_by_track) {
+        let (notes, pitch_bends) = resynth::finalize_track_hygiene(
+            raw_notes,
+            plan.is_drum,
+            plan.max_polyphony,
+            build_env.timing,
+            dir_ctx,
+            open_hh,
+            closed_hh,
+        );
+        let control_changes = build_track_control_changes(
+            build_env.section_markers,
+            build_env.profile.energy_cc,
+            dir_ctx,
+            build_env.chords,
+            build_env.tempo_events,
+        );
+        let clip_cues = dir_ctx.summarize_clips(build_env.section_markers);
+
+        let track = CompiledTrack {
+            track_index: plan.track_index,
+            midi_channel: plan.midi_channel,
+            role_label: plan.role_label.clone(),
+            midi_track_name: plan.midi_track_name.clone(),
+            is_drum: plan.is_drum,
+            overall_energy: plan.overall_energy,
+            energy_tier: plan.energy_tier,
+            peak_section_label: plan.peak_section_label.clone(),
+            max_polyphony: plan.max_polyphony,
+            muted: plan.muted,
+            source_stem_ids: plan.stems.iter().map(|s| s.id.clone()).collect(),
+            notes,
+            control_changes,
+            pitch_bends,
+            clip_cues,
+        };
+        push_track_timeline_events(
+            plan,
+            &track.control_changes,
+            &track.pitch_bends,
+            &track.notes,
+            &mut timeline_events,
+            &mut max_tick,
+        );
+        tracks.push(track);
+    }
+
+    (tracks, timeline_events, max_tick)
+}
+
 /// Deterministically compile a [`SongBlueprint`] (plus runtime [`TrackRouteConfig`] overrides)
-/// into an immutable [`CompiledArrangement`] ready for both SMF Type 1 export and real-time playback.
+/// into an immutable [`CompiledArrangement`] using mode-native harmony, measure/part motif rearranging,
+/// and a coordinated ensemble pitch blackboard.
 ///
 /// # Errors
 /// Returns [`SynthError`] if the blueprint fails schema validation or lacks tempo/stem data.
@@ -142,69 +224,55 @@ pub fn compile_arrangement(
     let dir_table = directions::InstructionTable::build(blueprint, &timing, &section_markers);
     dir_table.populate_section_headers(&mut section_markers);
     let global_soli_spans = dir_table.collect_global_soli_spans(&plans);
+    let dir_contexts: Vec<TrackDirectionContext> = plans
+        .iter()
+        .map(|plan| dir_table.track_context(plan, &global_soli_spans))
+        .collect();
 
-    let mut tracks = Vec::with_capacity(plans.len());
-    let mut timeline_events = Vec::new();
-    let mut max_tick = timing.total_ticks;
-
-    for plan in &plans {
-        let dir_ctx = dir_table.track_context(plan, &global_soli_spans);
-        let (notes, pitch_bends) = resynth::synthesize_track_notes_with_grid(
-            plan,
-            blueprint,
-            &timing,
-            &section_markers,
-            &chords,
-            &profile,
-            &dir_ctx,
-            &ensemble_grid,
-        );
-        let control_changes = build_track_control_changes(
-            &section_markers,
-            profile.energy_cc,
-            &dir_ctx,
-            &chords,
-            &tempo_events,
-        );
-        let clip_cues = dir_ctx.summarize_clips(&section_markers);
-
-        tracks.push(CompiledTrack {
-            track_index: plan.track_index,
-            midi_channel: plan.midi_channel,
-            role_label: plan.role_label.clone(),
-            midi_track_name: plan.midi_track_name.clone(),
-            is_drum: plan.is_drum,
-            overall_energy: plan.overall_energy,
-            energy_tier: plan.energy_tier,
-            peak_section_label: plan.peak_section_label.clone(),
-            max_polyphony: plan.max_polyphony,
-            muted: plan.muted,
-            source_stem_ids: plan.stems.iter().map(|s| s.id.clone()).collect(),
-            notes,
-            control_changes,
-            pitch_bends,
-            clip_cues,
-        });
+    let recipe = &blueprint.generation_recipe;
+    let mut snapped_by_stem = BTreeMap::new();
+    for (plan, dir_ctx) in plans.iter().zip(dir_contexts.iter()) {
+        for &stem in &plan.stems {
+            let preprocessed = resynth::preprocess_stem_events(
+                stem,
+                &timing,
+                recipe.groove_fidelity,
+                recipe.discipline_mode,
+                dir_ctx,
+            );
+            let snapped =
+                ensemble_grid.snap_stem_events(stem, preprocessed, blueprint, &timing, dir_ctx);
+            snapped_by_stem.insert(stem.id.clone(), (stem, snapped, dir_ctx));
+        }
     }
 
-    resynth::polish_cross_track_harmony(
-        &mut tracks,
+    let rearranger = rearranger::RearrangerPlan::build(blueprint, &timing, snapped_by_stem);
+    let raw_by_track = ensemble::synthesize_ensemble_raw(
         &plans,
-        blueprint,
-        &chords,
-        blueprint.generation_recipe.discipline_mode,
+        &dir_contexts,
+        ensemble::EnsembleEnv {
+            blueprint,
+            timing: &timing,
+            sections: &section_markers,
+            chords: &chords,
+            profile_drum_map: &profile.drum_note_map,
+            rearranger: &rearranger,
+            modal: ModalProfile::for_scale(recipe.target_scale),
+        },
     );
 
-    for (plan, track) in plans.iter().zip(tracks.iter()) {
-        push_track_timeline_events(
-            plan,
-            &track.control_changes,
-            &track.pitch_bends,
-            &track.notes,
-            &mut timeline_events,
-            &mut max_tick,
-        );
-    }
+    let (tracks, mut timeline_events, max_tick) = build_compiled_tracks(
+        &TrackBuildEnv {
+            timing: &timing,
+            section_markers: &section_markers,
+            chords: &chords,
+            tempo_events: &tempo_events,
+            profile: &profile,
+        },
+        &plans,
+        &dir_contexts,
+        raw_by_track,
+    );
 
     // Sort deterministically: tick ASC, NoteOff < CC(0) < PitchBend < CC(>0) < NoteOn, track_index ASC, channel ASC
     timeline_events.sort_by(|a, b| {
@@ -221,7 +289,7 @@ pub fn compile_arrangement(
         ppqn: PPQN,
         total_ticks: max_tick,
         energy_cc: profile.energy_cc,
-        tempo_mode: blueprint.generation_recipe.tempo_mode,
+        tempo_mode: recipe.tempo_mode,
         tempo_events,
         tempo_curve,
         section_markers,
