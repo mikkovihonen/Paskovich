@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use groove_ir::{EnergyTier, Section, SongBlueprint, TempoMode, TempoPoint};
+use groove_ir::{EnergyTier, RhythmicEvent, Section, SongBlueprint, TempoMode, TempoPoint};
 use sha2::{Digest, Sha256};
 
 use crate::error::SynthError;
@@ -125,6 +125,33 @@ impl TimingMap {
             .unwrap_or([4, 4])
     }
 
+    /// Compute event start tick blending grid `(bar, beat_pos)` and raw 960-PPQN `tick_in_bar` with `groove_fidelity`.
+    #[must_use]
+    pub fn event_start_tick_precise(&self, ev: &RhythmicEvent, groove_fidelity: f64) -> u64 {
+        let g = groove_fidelity.clamp(0.0, 1.0);
+        let sig = self.time_sig_at_bar(ev.bar);
+        let tpb = ticks_per_beat(sig);
+        let raw_beats = f64::from(ev.tick_in_bar) / f64::from(PPQN);
+        let expected_beats = (ev.beat_pos - 1.0 + ev.microtiming_ratio).max(0.0);
+        if (raw_beats - expected_beats).abs() <= 0.02 {
+            #[allow(clippy::cast_precision_loss)]
+            let bar_tick = self.bar_start_tick(ev.bar) as f64;
+            let grid_in_bar = (ev.beat_pos - 1.0).max(0.0) * tpb;
+            let human_in_bar = f64::from(ev.tick_in_bar) * (tpb / f64::from(PPQN));
+            let blended = bar_tick + grid_in_bar + g * (human_in_bar - grid_in_bar);
+            if blended <= 0.0 || !blended.is_finite() {
+                0
+            } else {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    blended.round() as u64
+                }
+            }
+        } else {
+            self.event_start_tick(ev.bar, ev.beat_pos, ev.microtiming_ratio, g)
+        }
+    }
+
     /// Convert `(bar, beat_pos)` with `groove_fidelity * microtiming_ratio` to absolute tick.
     #[must_use]
     pub fn event_start_tick(
@@ -163,6 +190,25 @@ impl TimingMap {
             }
         }
     }
+
+    /// Approximate 1-based bar index containing `tick`.
+    #[must_use]
+    pub fn bar_at_tick(&self, tick: u64) -> u32 {
+        let count = self.bar_start_ticks.partition_point(|&start| start <= tick);
+        u32::try_from(count.max(1)).unwrap_or(1)
+    }
+
+    /// Ticks per quarter/signature beat active at `tick`.
+    #[must_use]
+    pub fn ticks_per_beat_at_tick(&self, tick: u64) -> f64 {
+        ticks_per_beat(self.time_sig_at_bar(self.bar_at_tick(tick)))
+    }
+
+    /// Total ticks in one full measure at `tick`.
+    #[must_use]
+    pub fn bar_duration_ticks_at_tick(&self, tick: u64) -> u64 {
+        bar_duration_ticks(self.time_sig_at_bar(self.bar_at_tick(tick)))
+    }
 }
 
 /// Number of MIDI ticks per time-signature beat (`[num, den]` at `PPQN = 960`).
@@ -179,6 +225,43 @@ pub fn bar_duration_ticks(time_sig: [u8; 2]) -> u64 {
     {
         (beats * ticks_per_beat(time_sig)).round().max(1.0) as u64
     }
+}
+
+/// Precompute monotonic `(cumulative_sec, tick_fp)` segments across `tempo_events`.
+#[must_use]
+pub fn build_tempo_curve(tempo_events: &[CompiledTempoPoint], total_ticks: u64) -> Vec<(f64, f64)> {
+    let ppqn_f = f64::from(PPQN);
+    if tempo_events.is_empty() {
+        #[allow(clippy::cast_precision_loss)]
+        let end_tick_f = total_ticks.max(1) as f64;
+        return vec![(0.0, 0.0), (end_tick_f / (2.0 * ppqn_f), end_tick_f)];
+    }
+    let mut curve = Vec::with_capacity(tempo_events.len() + 1);
+    let mut cum_sec = 0.0_f64;
+    let mut prev_tick = 0.0_f64;
+    let mut cur_bpm = tempo_events[0].bpm.clamp(20.0, 300.0);
+    curve.push((0.0, 0.0));
+
+    for tp in tempo_events {
+        #[allow(clippy::cast_precision_loss)]
+        let tick_f = tp.tick as f64;
+        if tick_f > prev_tick {
+            let tps = (cur_bpm / 60.0) * ppqn_f;
+            cum_sec += (tick_f - prev_tick) / tps;
+            curve.push((cum_sec, tick_f));
+            prev_tick = tick_f;
+        }
+        cur_bpm = tp.bpm.clamp(20.0, 300.0);
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    let end_tick_f = total_ticks.max(1) as f64;
+    if end_tick_f > prev_tick {
+        let tps = (cur_bpm / 60.0) * ppqn_f;
+        cum_sec += (end_tick_f - prev_tick) / tps;
+        curve.push((cum_sec, end_tick_f));
+    }
+    curve
 }
 
 /// Build Conductor Track 0 tempo & time-signature events.
@@ -288,6 +371,9 @@ pub fn build_section_markers(
             label: sec.label,
             energy_score: sec.energy_score,
             energy_tier: tier,
+            cue_tokens: Vec::new(),
+            has_explicit_tutti: false,
+            detail_lines: Vec::new(),
         });
     }
 

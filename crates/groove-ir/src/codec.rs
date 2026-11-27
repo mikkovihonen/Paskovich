@@ -9,7 +9,7 @@ use crate::validation::IrError;
 pub const GBIR_MAGIC: &[u8; 4] = b"GBIR";
 
 /// Current `GBIR` binary format version.
-pub const GBIR_VERSION: u16 = 1;
+pub const GBIR_VERSION: u16 = 2;
 
 /// Maximum allowed decompressed `MessagePack` payload size (64 MiB) to guard against malformed inputs.
 const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;

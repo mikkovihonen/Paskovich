@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://local.paskovich/schemas/song_blueprint.schema.json",
   "title": "SongBlueprint",
-  "description": "Immutable ML-analyzed musical blueprint paired with a deterministic MIDI generation recipe.",
+  "description": "Immutable ML-analyzed musical blueprint paired with a deterministic MIDI generation recipe (v2.0.0).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,7 +18,7 @@
     "schema_version": {
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-      "const": "1.0.0"
+      "const": "2.0.0"
     },
     "source_meta": {
       "type": "object",
@@ -38,14 +38,8 @@
         "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
         "duration_sec": { "type": "number", "exclusiveMinimum": 0 },
         "sample_rate": { "type": "integer", "minimum": 8000 },
-        "detected_key": {
-          "type": "string",
-          "enum": ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-        },
-        "detected_scale": {
-          "type": "string",
-          "enum": ["major", "minor", "dorian", "phrygian", "lydian", "mixolydian", "locrian", "harmonic_minor", "melodic_minor"]
-        },
+        "detected_key": { "$ref": "#/$defs/PitchClass" },
+        "detected_scale": { "$ref": "#/$defs/ScaleKind" },
         "median_bpm": { "type": "number", "minimum": 20.0, "maximum": 300.0 },
         "tempo_stability": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "integrated_lufs": { "type": ["number", "null"] }
@@ -112,17 +106,28 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["bar", "beat", "duration_beats", "degree", "quality", "tension"],
+        "required": [
+          "bar",
+          "beat",
+          "duration_beats",
+          "degree",
+          "accidental",
+          "quality",
+          "bass_degree",
+          "bass_accidental",
+          "confidence",
+          "tension"
+        ],
         "properties": {
           "bar": { "type": "integer", "minimum": 1 },
           "beat": { "type": "number", "minimum": 1.0 },
           "duration_beats": { "type": "number", "exclusiveMinimum": 0.0 },
           "degree": { "type": "integer", "minimum": 1, "maximum": 7 },
-          "accidental": { "type": "integer", "minimum": -1, "maximum": 1, "default": 0 },
-          "quality": {
-            "type": "string",
-            "enum": ["maj", "min", "dim", "aug", "sus2", "sus4", "dom7", "maj7", "min7", "power"]
-          },
+          "accidental": { "type": "integer", "minimum": -1, "maximum": 1 },
+          "quality": { "$ref": "#/$defs/ChordQuality" },
+          "bass_degree": { "type": ["integer", "null"], "minimum": 1, "maximum": 7 },
+          "bass_accidental": { "type": "integer", "minimum": -1, "maximum": 1 },
+          "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
           "tension": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
         }
       }
@@ -142,6 +147,9 @@
           "peak_section_id",
           "register_midi_low",
           "register_midi_high",
+          "robust_register_low",
+          "robust_register_high",
+          "swing_ratio",
           "events"
         ],
         "properties": {
@@ -153,6 +161,9 @@
           "peak_section_id": { "type": "string", "minLength": 1 },
           "register_midi_low": { "type": "integer", "minimum": 0, "maximum": 127 },
           "register_midi_high": { "type": "integer", "minimum": 0, "maximum": 127 },
+          "robust_register_low": { "type": "integer", "minimum": 0, "maximum": 127 },
+          "robust_register_high": { "type": "integer", "minimum": 0, "maximum": 127 },
+          "swing_ratio": { "type": "number", "minimum": 0.33, "maximum": 0.75 },
           "events": {
             "type": "array",
             "items": { "$ref": "#/$defs/RhythmicEvent" }
@@ -192,37 +203,244 @@
           "enum": ["host_sync", "source_tempo_map"]
         },
         "target_bpm": { "type": "number", "minimum": 20.0, "maximum": 300.0 },
-        "target_key": {
-          "type": "string",
-          "enum": ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-        },
-        "target_scale": {
-          "type": "string",
-          "enum": ["major", "minor", "dorian", "phrygian", "lydian", "mixolydian", "locrian", "harmonic_minor", "melodic_minor"]
-        },
+        "target_key": { "$ref": "#/$defs/PitchClass" },
+        "target_scale": { "$ref": "#/$defs/ScaleKind" },
         "groove_fidelity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "harmonic_divergence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "melodic_mutation": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "hardware_profile": { "type": "string", "minLength": 1 },
+        "custom_profile": {
+          "oneOf": [
+            { "$ref": "#/$defs/HardwareProfile" },
+            { "type": "null" }
+          ],
+          "default": null
+        },
         "track_overrides": {
           "type": "array",
           "default": [],
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["track_index", "midi_channel", "muted"],
+            "required": ["track_index", "midi_channel", "muted", "solo"],
             "properties": {
               "track_index": { "type": "integer", "minimum": 0, "maximum": 15 },
               "midi_channel": { "type": "integer", "minimum": 1, "maximum": 16 },
               "muted": { "type": "boolean" },
-              "custom_label": { "type": ["string", "null"] }
+              "solo": { "type": "boolean" },
+              "custom_label": { "type": ["string", "null"], "default": null }
             }
           }
+        },
+        "directions": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/$defs/ScoreDirection" }
         }
       }
     }
   },
   "$defs": {
+    "PitchClass": {
+      "type": "string",
+      "enum": ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    },
+    "ScaleKind": {
+      "type": "string",
+      "enum": ["major", "minor", "dorian", "phrygian", "lydian", "mixolydian", "locrian", "harmonic_minor", "melodic_minor"]
+    },
+    "ChordQuality": {
+      "type": "string",
+      "enum": [
+        "maj",
+        "min",
+        "dim",
+        "aug",
+        "sus2",
+        "sus4",
+        "dom7",
+        "maj7",
+        "min7",
+        "min7b5",
+        "dim7",
+        "add9",
+        "sus4_7",
+        "power"
+      ]
+    },
+    "SubdivisionKind": {
+      "type": "string",
+      "enum": ["sixteenth", "eighth_triplet", "thirty_second", "free"]
+    },
+    "HardwareChannelDefault": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["track_index", "role_hint", "midi_channel", "max_polyphony"],
+      "properties": {
+        "track_index": { "type": "integer", "minimum": 0, "maximum": 15 },
+        "role_hint": { "type": "string", "minLength": 1 },
+        "midi_channel": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "max_polyphony": { "type": "integer", "minimum": 1, "maximum": 32 }
+      }
+    },
+    "HardwareProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_id",
+        "display_name",
+        "default_track_count",
+        "max_tracks",
+        "send_midi_clock",
+        "energy_cc",
+        "drum_note_map",
+        "default_channels"
+      ],
+      "properties": {
+        "profile_id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string", "minLength": 1 },
+        "default_track_count": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "max_tracks": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "send_midi_clock": { "type": "boolean" },
+        "energy_cc": { "type": "integer", "minimum": 0, "maximum": 127 },
+        "drum_note_map": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/StemRole" },
+          "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 127 }
+        },
+        "default_channels": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/HardwareChannelDefault" }
+        }
+      }
+    },
+    "DirectionTarget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "tutti" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "drum_section" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "tonal_section" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "stem_ids", "track_index"],
+          "properties": {
+            "kind": { "const": "track" },
+            "stem_ids": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "track_index": { "type": "integer", "minimum": 0, "maximum": 15 }
+          }
+        }
+      ]
+    },
+    "DirectionScope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "whole_song" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "section_id"],
+          "properties": {
+            "kind": { "const": "section" },
+            "section_id": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "start_bar", "end_bar"],
+          "properties": {
+            "kind": { "const": "bar_range" },
+            "start_bar": { "type": "integer", "minimum": 1 },
+            "end_bar": { "type": "integer", "minimum": 2 }
+          }
+        }
+      ]
+    },
+    "ArticulationMark": {
+      "type": "string",
+      "enum": ["legato", "portamento", "tenuto", "marcato", "staccato", "staccatissimo", "choked"]
+    },
+    "DynamicLevel": {
+      "type": "string",
+      "enum": ["pp", "p", "mp", "mf", "f", "ff", "sfz"]
+    },
+    "DynamicContour": {
+      "type": "string",
+      "enum": ["crescendo", "diminuendo", "swell"]
+    },
+    "PedalMode": {
+      "type": "string",
+      "enum": ["con_pedale", "senza_pedale"]
+    },
+    "TimingFeel": {
+      "type": "string",
+      "enum": ["straight", "laid_back", "pushed"]
+    },
+    "MetricFeel": {
+      "type": "string",
+      "enum": ["half_time", "double_time"]
+    },
+    "OctaveShift": {
+      "type": "string",
+      "enum": ["octave_up", "octave_down", "octave_doubling"]
+    },
+    "VoicingStyle": {
+      "type": "string",
+      "enum": ["close", "open_drop2", "power_fifths"]
+    },
+    "PresenceRole": {
+      "type": "string",
+      "enum": ["tacet", "sparse", "soli"]
+    },
+    "SimpliceMode": {
+      "type": "string",
+      "enum": ["tie_repeats"]
+    },
+    "ScoreDirection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "target", "scope"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "target": { "$ref": "#/$defs/DirectionTarget" },
+        "scope": { "$ref": "#/$defs/DirectionScope" },
+        "enabled": { "type": "boolean", "default": true },
+        "articulation": { "oneOf": [{ "$ref": "#/$defs/ArticulationMark" }, { "type": "null" }], "default": null },
+        "dynamic_level": { "oneOf": [{ "$ref": "#/$defs/DynamicLevel" }, { "type": "null" }], "default": null },
+        "dynamic_contour": { "oneOf": [{ "$ref": "#/$defs/DynamicContour" }, { "type": "null" }], "default": null },
+        "sustain_pedal": { "oneOf": [{ "$ref": "#/$defs/PedalMode" }, { "type": "null" }], "default": null },
+        "timing_feel": { "oneOf": [{ "$ref": "#/$defs/TimingFeel" }, { "type": "null" }], "default": null },
+        "metric_feel": { "oneOf": [{ "$ref": "#/$defs/MetricFeel" }, { "type": "null" }], "default": null },
+        "octave_shift": { "oneOf": [{ "$ref": "#/$defs/OctaveShift" }, { "type": "null" }], "default": null },
+        "voicing": { "oneOf": [{ "$ref": "#/$defs/VoicingStyle" }, { "type": "null" }], "default": null },
+        "presence": { "oneOf": [{ "$ref": "#/$defs/PresenceRole" }, { "type": "null" }], "default": null },
+        "simplice": { "oneOf": [{ "$ref": "#/$defs/SimpliceMode" }, { "type": "null" }], "default": null }
+      }
+    },
     "EnergyTier": {
       "type": "string",
       "enum": ["Low", "Mid", "High", "Peak"]
@@ -256,18 +474,28 @@
       "required": [
         "bar",
         "beat_pos",
+        "tick_in_bar",
+        "subdivision_hint",
         "microtiming_ratio",
         "duration_beats",
         "velocity",
-        "accent_weight"
+        "accent_weight",
+        "voice_index",
+        "pitch_bend_cents",
+        "confidence"
       ],
       "properties": {
         "bar": { "type": "integer", "minimum": 1 },
         "beat_pos": { "type": "number", "minimum": 1.0 },
+        "tick_in_bar": { "type": "integer", "minimum": 0, "maximum": 15360 },
+        "subdivision_hint": { "$ref": "#/$defs/SubdivisionKind" },
         "microtiming_ratio": { "type": "number", "minimum": -0.5, "maximum": 0.5 },
         "duration_beats": { "type": "number", "exclusiveMinimum": 0.0 },
         "velocity": { "type": "integer", "minimum": 1, "maximum": 127 },
         "accent_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "voice_index": { "type": "integer", "minimum": 0, "maximum": 15 },
+        "pitch_bend_cents": { "type": "integer", "minimum": -200, "maximum": 200 },
+        "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "contour_step": { "type": ["integer", "null"], "minimum": -24, "maximum": 24 },
         "pitch_register_norm": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
         "poly_group_id": { "type": ["integer", "null"], "minimum": 0 }

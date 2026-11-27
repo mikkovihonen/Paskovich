@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -161,20 +162,32 @@ def _separate_6_stems_bs_roformer(
     return separate_stems_bs_roformer(norm_wav_path, stems_out_dir, ckpt_path, cfg_path)
 
 
-def _separate_6_stems_fast_demucs(
+def _seed_all(seed: int = 42) -> None:
+    """Deterministically seed stdlib random, NumPy, and PyTorch CPU/MPS generators."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.backends.mps.is_available():
+        try:
+            torch.mps.manual_seed(seed)
+        except Exception:
+            pass
+
+
+def _run_demucs_model(
     norm_wav_path: Path,
-    stems_out_dir: Path,
-) -> dict[str, Path]:
+    model_name: str,
+) -> tuple[list[str], torch.Tensor]:
     from demucs.apply import apply_model
     from demucs.pretrained import get_model as demucs_get_model
 
-    stems_out_dir.mkdir(parents=True, exist_ok=True)
-    torch.manual_seed(42)
-    model = demucs_get_model("htdemucs_6s")
+    _seed_all(42)
+    model = demucs_get_model(model_name)
     model.eval()
+    source_names = list(getattr(model, "sources", ["drums", "bass", "other", "vocals"]))
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
-    audio, sr = sf.read(norm_wav_path, dtype="float32")
+    audio, _sr = sf.read(norm_wav_path, dtype="float32")
     if audio.ndim == 1:
         audio = np.stack([audio, audio], axis=1)
     wav_tensor = torch.from_numpy(audio.T.copy()).unsqueeze(0)  # (1, 2, T)
@@ -202,9 +215,108 @@ def _separate_6_stems_fast_demucs(
         _mps_cleanup()
 
     sources = (sources[0] * std + mean).cpu()
+    return source_names, sources
+
+
+def _project_guitar_piano_residual(
+    other_ft: torch.Tensor,
+    other_6s: torch.Tensor,
+    guitar_6s: torch.Tensor,
+    piano_6s: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project `htdemucs_6s` guitar/piano components strictly inside `htdemucs_ft`'s `other` residual."""
+    n_fft = 2048
+    hop = 512
+    trim_len = other_ft.shape[-1]
+    win = torch.hann_window(n_fft, periodic=True)
+
+    def _stft_2ch(wav: torch.Tensor) -> torch.Tensor:
+        w = wav[..., :trim_len]
+        if w.shape[-1] < trim_len:
+            w = torch.nn.functional.pad(w, (0, trim_len - w.shape[-1]))
+        return torch.stft(
+            w,
+            n_fft=n_fft,
+            hop_length=hop,
+            win_length=n_fft,
+            window=win,
+            center=True,
+            return_complex=True,
+        )
+
+    s_ft = _stft_2ch(other_ft)
+    p_o = _stft_2ch(other_6s).abs().pow(2)
+    p_g = _stft_2ch(guitar_6s).abs().pow(2)
+    p_p = _stft_2ch(piano_6s).abs().pow(2)
+    denom = (p_g + p_p + p_o).clamp_min(1e-8)
+
+    def _istft_2ch(spec: torch.Tensor) -> torch.Tensor:
+        return torch.istft(
+            spec,
+            n_fft=n_fft,
+            hop_length=hop,
+            win_length=n_fft,
+            window=win,
+            center=True,
+            length=trim_len,
+        )
+
+    guitar_out = _istft_2ch(s_ft * (p_g / denom))
+    piano_out = _istft_2ch(s_ft * (p_p / denom))
+    other_out = _istft_2ch(s_ft * (p_o / denom))
+    return guitar_out, piano_out, other_out
+
+
+def _separate_6_stems_hybrid_ft(
+    norm_wav_path: Path,
+    stems_6_dir: Path,
+    stems_4_dir: Path,
+) -> dict[str, Path]:
+    """Run default MIT `htdemucs_ft` 4-stem separation + bounded `htdemucs_6s` guitar/piano projection."""
+    stems_6_dir.mkdir(parents=True, exist_ok=True)
+    stems_4_dir.mkdir(parents=True, exist_ok=True)
+
+    names_ft, src_ft = _run_demucs_model(norm_wav_path, "htdemucs_ft")
+    ft_map = {name: src_ft[idx] for idx, name in enumerate(names_ft) if idx < src_ft.shape[0]}
+    for req in ("drums", "bass", "vocals", "other"):
+        if req not in ft_map:
+            raise RuntimeError(f"htdemucs_ft separation did not produce required '{req}' stem")
+        sf.write(stems_4_dir / f"{req}.wav", ft_map[req].numpy().T, 44100, subtype="FLOAT")
+
+    names_6s, src_6s = _run_demucs_model(norm_wav_path, "htdemucs_6s")
+    s6_map = {name: src_6s[idx] for idx, name in enumerate(names_6s) if idx < src_6s.shape[0]}
+    guitar_t, piano_t, other_t = _project_guitar_piano_residual(
+        ft_map["other"],
+        s6_map.get("other", ft_map["other"]),
+        s6_map.get("guitar", torch.zeros_like(ft_map["other"])),
+        s6_map.get("piano", torch.zeros_like(ft_map["other"])),
+    )
+
+    final_stems = {
+        "drums": ft_map["drums"],
+        "bass": ft_map["bass"],
+        "vocals": ft_map["vocals"],
+        "guitar": guitar_t,
+        "piano": piano_t,
+        "other": other_t,
+    }
     stem_paths: dict[str, Path] = {}
-    for idx, name in enumerate(sources_names := ["drums", "bass", "other", "vocals", "guitar", "piano"]):
-        _ = sources_names
+    for name, tensor in final_stems.items():
+        dest = stems_6_dir / f"{name}.wav"
+        sf.write(dest, tensor.numpy().T, 44100, subtype="FLOAT")
+        stem_paths[name] = dest
+    return stem_paths
+
+
+def _separate_6_stems_fast_demucs(
+    norm_wav_path: Path,
+    stems_out_dir: Path,
+) -> dict[str, Path]:
+    stems_out_dir.mkdir(parents=True, exist_ok=True)
+    names_6s, sources = _run_demucs_model(norm_wav_path, "htdemucs_6s")
+
+    stem_paths: dict[str, Path] = {}
+    for idx, name in enumerate(names_6s):
         if idx < sources.shape[0]:
             dest = stems_out_dir / f"{name}.wav"
             sf.write(dest, sources[idx].numpy().T, 44100, subtype="FLOAT")
@@ -355,10 +467,16 @@ def run_analysis(
                 "Separating the wheat from your mixdown...",
             )
             stems_6_dir = job_root / "stems_6"
+            stems_4_dir = job_root / "stems_4"
             if not fast_mode and manifest.get("bs_roformer"):
                 stem_6_paths = _separate_6_stems_bs_roformer(norm_wav, stems_6_dir, manifest)
+                allin1_stems_dir = stems_6_dir
+            elif not fast_mode:
+                stem_6_paths = _separate_6_stems_hybrid_ft(norm_wav, stems_6_dir, stems_4_dir)
+                allin1_stems_dir = stems_4_dir
             else:
                 stem_6_paths = _separate_6_stems_fast_demucs(norm_wav, stems_6_dir)
+                allin1_stems_dir = stems_6_dir
 
             emit("drums", 0.42, "Isolating percussion before the Maestro loses patience...")
             drum_sub_paths = _separate_drums_6s(
@@ -371,9 +489,24 @@ def run_analysis(
 
             emit("structure", 0.74, "Cataloguing movements and questionable drop decisions...")
             raw_segments = _analyze_structure_allin1_mlx(
-                norm_wav, stems_6_dir, job_root, manifest
+                norm_wav, allin1_stems_dir, job_root, manifest
             )
-            snapped_sections = snap_sections_to_downbeats(raw_segments, grid)
+            wav_data, _ = sf.read(norm_wav, dtype="float32")
+            wav_mono = np.mean(wav_data, axis=1) if wav_data.ndim > 1 else wav_data
+            win_n = 512
+            n_frames = len(wav_mono) // win_n
+            active_end_sec = duration_sec
+            if n_frames > 0:
+                rms_frames = np.sqrt(
+                    np.mean(np.square(wav_mono[: n_frames * win_n].reshape(n_frames, win_n)), axis=1)
+                )
+                peak_rms = float(np.max(rms_frames))
+                active_idx = np.where(rms_frames >= max(1.5e-3, 0.025 * peak_rms))[0]
+                if len(active_idx) > 0:
+                    active_end_sec = float(
+                        min(duration_sec, ((int(active_idx[-1]) + 1) * win_n) / 44100.0 + 0.15)
+                    )
+            snapped_sections = snap_sections_to_downbeats(raw_segments, grid, active_end_sec=active_end_sec)
 
             # Map bar boundaries back to seconds for energy window calculations
             section_spans_sec: list[tuple[str, float, float]] = []

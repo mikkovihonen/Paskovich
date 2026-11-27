@@ -13,6 +13,7 @@ pub struct ResolvedChord {
     pub end_tick: u64,
     pub degree: u8,
     pub root_pc: u8,
+    pub bass_pc: u8,
     pub chord_pcs: Vec<u8>,
     pub scale_pcs: [u8; 7],
     pub tension: f64,
@@ -40,6 +41,10 @@ fn quality_intervals(quality: ChordQuality) -> &'static [u8] {
         ChordQuality::Dom7 => &[0, 4, 7, 10],
         ChordQuality::Maj7 => &[0, 4, 7, 11],
         ChordQuality::Min7 => &[0, 3, 7, 10],
+        ChordQuality::Min7b5 => &[0, 3, 6, 10],
+        ChordQuality::Dim7 => &[0, 3, 6, 9],
+        ChordQuality::Add9 => &[0, 2, 4, 7],
+        ChordQuality::Sus47 => &[0, 5, 7, 10],
         ChordQuality::Power => &[0, 7],
     }
 }
@@ -207,6 +212,7 @@ pub fn build_harmonic_progression(
             end_tick: timing.total_ticks.max(1),
             degree: 1,
             root_pc: target_root,
+            bass_pc: target_root,
             chord_pcs: chord_pcs_from_quality(target_root, default_q, 0.25, false),
             scale_pcs,
             tension: 0.25,
@@ -227,7 +233,7 @@ pub fn build_harmonic_progression(
             .iter()
             .any(|s| start_tick.abs_diff(s.start_tick) <= 60);
 
-        let (degree, chord_pcs) = resolve_chord_at_slot(
+        let (degree, mut chord_pcs) = resolve_chord_at_slot(
             idx,
             chord,
             prev_degree,
@@ -239,11 +245,26 @@ pub fn build_harmonic_progression(
 
         prev_degree = degree;
         let root_pc = chord_pcs[0];
+        let bass_pc = if h <= 0.35
+            && let Some(bd) = chord.bass_degree
+        {
+            let base = scale_pcs[usize::from(bd.saturating_sub(1)) % 7];
+            let shifted = (i16::from(base) + i16::from(chord.bass_accidental)).rem_euclid(12);
+            let candidate = u8::try_from(shifted).unwrap_or(root_pc);
+            if !chord_pcs.contains(&candidate) && h <= 0.15 {
+                chord_pcs.push(candidate);
+            }
+            candidate
+        } else {
+            root_pc
+        };
+
         resolved.push(ResolvedChord {
             start_tick,
             end_tick,
             degree,
             root_pc,
+            bass_pc,
             chord_pcs,
             scale_pcs,
             tension: chord.tension,

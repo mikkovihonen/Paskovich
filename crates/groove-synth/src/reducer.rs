@@ -264,10 +264,13 @@ fn merge_lowest_compatible_tonal(tonal_buckets: &mut Vec<TrackBucket<'_>>) -> bo
     false
 }
 
-/// Resolve the active [`HardwareProfile`] based on `drum_layout` and `hardware_profile`.
+/// Resolve the active [`HardwareProfile`] based on `custom_profile`, `drum_layout`, and `hardware_profile`.
 #[must_use]
 pub fn resolve_hardware_profile(blueprint: &SongBlueprint) -> HardwareProfile {
     let recipe = &blueprint.generation_recipe;
+    if let Some(custom) = &recipe.custom_profile {
+        return custom.clone();
+    }
     match recipe.drum_layout {
         DrumLayout::ConsolidatedGm => HardwareProfile::gm_standard(),
         DrumLayout::ConsolidatedMc707 => HardwareProfile::roland_mc707(),

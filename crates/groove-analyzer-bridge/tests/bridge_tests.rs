@@ -292,8 +292,13 @@ fn resolve_for_plugin_prefers_workspace_venv_with_resolved_ffmpeg() {
     let cfg = AnalyzerConfig::resolve_for_plugin(Some(&analyzer_dir), None)
         .expect("resolve workspace analyzer config");
     assert!(
-        matches!(cfg.runtime, AnalyzerRuntime::DirectPython { .. }),
-        "expected workspace .venv to resolve DirectPython without relying on Finder PATH uv, got {:?}",
+        matches!(
+            &cfg.runtime,
+            AnalyzerRuntime::DirectPython { python_executable }
+                if python_executable.starts_with(&analyzer_dir)
+        ),
+        "expected workspace .venv to resolve DirectPython under {}, got {:?}",
+        analyzer_dir.display(),
         cfg.runtime
     );
     let cmd = build_analyzer_command(

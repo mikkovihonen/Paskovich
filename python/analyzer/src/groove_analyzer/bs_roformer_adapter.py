@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import warnings
 from pathlib import Path
 from typing import Any, Mapping
@@ -114,6 +115,14 @@ def separate_stems_bs_roformer(
 ) -> dict[str, Path]:
     """Run chunked overlap-add separation with a user-supplied BS-RoFormer checkpoint."""
     stems_out_dir.mkdir(parents=True, exist_ok=True)
+    random.seed(42)
+    np.random.seed(42)
+    torch.manual_seed(42)
+    if torch.backends.mps.is_available():
+        try:
+            torch.mps.manual_seed(42)
+        except Exception:
+            pass
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     model, stem_names, chunk_size, hop_size = load_bs_roformer_model(
         checkpoint_path, config_path, device=device

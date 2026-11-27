@@ -7,7 +7,7 @@ use crate::codec::sha256_hex;
 use crate::validation::IrError;
 
 /// Canonical `SongBlueprint` JSON Schema version.
-pub const SCHEMA_VERSION: &str = "1.0.0";
+pub const SCHEMA_VERSION: &str = "2.0.0";
 
 /// Twelve chromatic pitch classes using sharp spellings per `song_blueprint.schema.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -216,7 +216,24 @@ pub enum ChordQuality {
     Dom7,
     Maj7,
     Min7,
+    #[serde(rename = "min7b5")]
+    Min7b5,
+    Dim7,
+    Add9,
+    #[serde(rename = "sus4_7")]
+    Sus47,
     Power,
+}
+
+/// Rhythmic subdivision feel detected around an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubdivisionKind {
+    #[default]
+    Sixteenth,
+    EighthTriplet,
+    ThirtySecond,
+    Free,
 }
 
 /// Physical stem domain separating drum/percussion from tonal instruments.
@@ -360,9 +377,11 @@ pub struct ChordEvent {
     pub beat: f64,
     pub duration_beats: f64,
     pub degree: u8,
-    #[serde(default)]
     pub accidental: i8,
     pub quality: ChordQuality,
+    pub bass_degree: Option<u8>,
+    pub bass_accidental: i8,
+    pub confidence: f64,
     pub tension: f64,
 }
 
@@ -372,15 +391,17 @@ pub struct ChordEvent {
 pub struct RhythmicEvent {
     pub bar: u32,
     pub beat_pos: f64,
+    pub tick_in_bar: u32,
+    pub subdivision_hint: SubdivisionKind,
     pub microtiming_ratio: f64,
     pub duration_beats: f64,
     pub velocity: u8,
     pub accent_weight: f64,
-    #[serde(default)]
+    pub voice_index: u8,
+    pub pitch_bend_cents: i16,
+    pub confidence: f64,
     pub contour_step: Option<i8>,
-    #[serde(default)]
     pub pitch_register_norm: Option<f64>,
-    #[serde(default)]
     pub poly_group_id: Option<u32>,
 }
 
@@ -396,18 +417,207 @@ pub struct Stem {
     pub peak_section_id: String,
     pub register_midi_low: u8,
     pub register_midi_high: u8,
+    pub robust_register_low: u8,
+    pub robust_register_high: u8,
+    pub swing_ratio: f64,
     pub events: Vec<RhythmicEvent>,
 }
 
-/// Per-track routing and muting override stored inside `GenerationRecipe`.
+/// Per-track routing, muting, and solo override stored inside `GenerationRecipe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrackOverride {
     pub track_index: u8,
     pub midi_channel: u8,
     pub muted: bool,
+    pub solo: bool,
     #[serde(default)]
     pub custom_label: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Target performer(s) in the Orchestra Roster receiving a [`ScoreDirection`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DirectionTarget {
+    Tutti,
+    DrumSection,
+    TonalSection,
+    Track {
+        /// Canonical sorted stem IDs identifying an unmerged/unsplit track row.
+        stem_ids: Vec<String>,
+        /// Track index at the time of assignment (refreshed when unaffected rows shift on resize).
+        track_index: u8,
+    },
+}
+
+impl DirectionTarget {
+    /// Normalize any internal stem list into sorted deduplicated order for deterministic matching.
+    pub fn normalize(&mut self) {
+        if let Self::Track { stem_ids, .. } = self {
+            stem_ids.sort();
+            stem_ids.dedup();
+        }
+    }
+}
+
+/// Musical span where a [`ScoreDirection`] applies.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DirectionScope {
+    WholeSong,
+    Section { section_id: String },
+    BarRange { start_bar: u32, end_bar: u32 },
+}
+
+/// Articulation and note gate shaping instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArticulationMark {
+    Legato,
+    Portamento,
+    Tenuto,
+    Marcato,
+    Staccato,
+    Staccatissimo,
+    Choked,
+}
+
+/// Terraced musical dynamic marking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamicLevel {
+    Pp,
+    P,
+    Mp,
+    Mf,
+    F,
+    Ff,
+    Sfz,
+}
+
+/// Time-varying velocity envelope across a scoped span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamicContour {
+    Crescendo,
+    Diminuendo,
+    Swell,
+}
+
+/// Damper / sustain pedal directive (`CC 64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PedalMode {
+    ConPedale,
+    SenzaPedale,
+}
+
+/// Microtiming pocket offset directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimingFeel {
+    Straight,
+    LaidBack,
+    Pushed,
+}
+
+/// Rhythmic subdivision / pulse scaling feel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricFeel {
+    HalfTime,
+    DoubleTime,
+}
+
+/// Tonal register shift / unison doubling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OctaveShift {
+    OctaveUp,
+    OctaveDown,
+    OctaveDoubling,
+}
+
+/// Chord voicing distribution for harmony parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoicingStyle {
+    Close,
+    OpenDrop2,
+    PowerFifths,
+}
+
+/// Ensemble presence / activity balance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceRole {
+    Tacet,
+    Sparse,
+    Soli,
+}
+
+/// Note repeat consolidation ("fewer notes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimpliceMode {
+    TieRepeats,
+}
+
+/// Composable musical performance instruction stored in [`GenerationRecipe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoreDirection {
+    pub id: String,
+    pub target: DirectionTarget,
+    pub scope: DirectionScope,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub articulation: Option<ArticulationMark>,
+    #[serde(default)]
+    pub dynamic_level: Option<DynamicLevel>,
+    #[serde(default)]
+    pub dynamic_contour: Option<DynamicContour>,
+    #[serde(default)]
+    pub sustain_pedal: Option<PedalMode>,
+    #[serde(default)]
+    pub timing_feel: Option<TimingFeel>,
+    #[serde(default)]
+    pub metric_feel: Option<MetricFeel>,
+    #[serde(default)]
+    pub octave_shift: Option<OctaveShift>,
+    #[serde(default)]
+    pub voicing: Option<VoicingStyle>,
+    #[serde(default)]
+    pub presence: Option<PresenceRole>,
+    #[serde(default)]
+    pub simplice: Option<SimpliceMode>,
+}
+
+impl ScoreDirection {
+    /// True if at least one musical instruction dimension is set on this rule.
+    #[must_use]
+    pub const fn has_any_directive(&self) -> bool {
+        self.articulation.is_some()
+            || self.dynamic_level.is_some()
+            || self.dynamic_contour.is_some()
+            || self.sustain_pedal.is_some()
+            || self.timing_feel.is_some()
+            || self.metric_feel.is_some()
+            || self.octave_shift.is_some()
+            || self.voicing.is_some()
+            || self.presence.is_some()
+            || self.simplice.is_some()
+    }
+
+    /// Normalize canonical ordering inside this direction (such as sorted target `stem_ids`).
+    pub fn normalize(&mut self) {
+        self.target.normalize();
+    }
 }
 
 /// Deterministic MIDI synthesis parameters paired with a blueprint.
@@ -428,7 +638,11 @@ pub struct GenerationRecipe {
     pub melodic_mutation: f64,
     pub hardware_profile: String,
     #[serde(default)]
+    pub custom_profile: Option<HardwareProfile>,
+    #[serde(default)]
     pub track_overrides: Vec<TrackOverride>,
+    #[serde(default)]
+    pub directions: Vec<ScoreDirection>,
 }
 
 impl Default for GenerationRecipe {
@@ -447,18 +661,54 @@ impl Default for GenerationRecipe {
             harmonic_divergence: 0.65,
             melodic_mutation: 0.80,
             hardware_profile: "roland_mc707_8ch".to_string(),
+            custom_profile: None,
             track_overrides: Vec::new(),
+            directions: Vec::new(),
         }
     }
 }
 
 impl GenerationRecipe {
+    /// Quantize `[0.0, 1.0]` recipe controls to exact `1e-4` steps so host `f32` parameters and JSON match bit-for-bit.
+    #[must_use]
+    pub fn round_unit_control(v: f64) -> f64 {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0
+        } else {
+            v
+        }
+    }
+
+    /// Quantize `target_bpm` to exact `1e-2` BPM steps.
+    #[must_use]
+    pub fn round_bpm(bpm: f64) -> f64 {
+        if bpm.is_finite() {
+            (bpm.clamp(20.0, 300.0) * 100.0).round() / 100.0
+        } else {
+            bpm
+        }
+    }
+
+    /// Normalize float control precision, sort track overrides, and canonicalize score directions.
+    pub fn canonicalize(&mut self) {
+        self.groove_fidelity = Self::round_unit_control(self.groove_fidelity);
+        self.harmonic_divergence = Self::round_unit_control(self.harmonic_divergence);
+        self.melodic_mutation = Self::round_unit_control(self.melodic_mutation);
+        self.target_bpm = Self::round_bpm(self.target_bpm);
+        self.track_overrides.sort_by_key(|o| o.track_index);
+        for dir in &mut self.directions {
+            dir.normalize();
+        }
+    }
+
     /// Deterministic SHA-256 hex digest of the canonical JSON representation of this recipe.
     ///
     /// # Errors
     /// Returns [`IrError::Json`] if serialization fails.
     pub fn deterministic_hash(&self) -> Result<String, IrError> {
-        let json = serde_json::to_vec(self)?;
+        let mut canonical = self.clone();
+        canonical.canonicalize();
+        let json = serde_json::to_vec(&canonical)?;
         Ok(sha256_hex(&json))
     }
 }

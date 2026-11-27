@@ -1,4 +1,4 @@
-"""Pydantic v2 models matching schema/song_blueprint.schema.json (Draft 2020-12)."""
+"""Pydantic v2 models matching schema/song_blueprint.schema.json (v2.0.0)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pydantic import (
     model_validator,
 )
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "2.0.0"
 
 FiniteFloat = Annotated[float, Field()]
 
@@ -29,7 +29,6 @@ class StrictIrModel(BaseModel):
     @field_validator("*", mode="before")
     @classmethod
     def _reject_bool_for_numeric(cls, value: object, info: object) -> object:
-        # Leave boolean fields alone; reject Python bool passed as int/float anywhere else.
         field_name = getattr(info, "field_name", None)
         if field_name is not None and field_name in cls.model_fields:
             ann = cls.model_fields[field_name].annotation
@@ -110,7 +109,18 @@ class ChordQuality(StrEnum):
     DOM7 = "dom7"
     MAJ7 = "maj7"
     MIN7 = "min7"
+    MIN7B5 = "min7b5"
+    DIM7 = "dim7"
+    ADD9 = "add9"
+    SUS4_7 = "sus4_7"
     POWER = "power"
+
+
+class SubdivisionKind(StrEnum):
+    SIXTEENTH = "sixteenth"
+    EIGHTH_TRIPLET = "eighth_triplet"
+    THIRTY_SECOND = "thirty_second"
+    FREE = "free"
 
 
 class StemDomain(StrEnum):
@@ -210,16 +220,24 @@ class ChordEvent(StrictIrModel):
     degree: StrictInt = Field(ge=1, le=7)
     accidental: StrictInt = Field(default=0, ge=-1, le=1)
     quality: ChordQuality
+    bass_degree: StrictInt | None = Field(default=None, ge=1, le=7)
+    bass_accidental: StrictInt = Field(default=0, ge=-1, le=1)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
     tension: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
 
 
 class RhythmicEvent(StrictIrModel):
     bar: StrictInt = Field(ge=1)
     beat_pos: float = Field(ge=1.0, allow_inf_nan=False)
+    tick_in_bar: StrictInt = Field(ge=0, le=15360)
+    subdivision_hint: SubdivisionKind = SubdivisionKind.SIXTEENTH
     microtiming_ratio: float = Field(ge=-0.5, le=0.5, allow_inf_nan=False)
     duration_beats: float = Field(gt=0.0, allow_inf_nan=False)
     velocity: StrictInt = Field(ge=1, le=127)
     accent_weight: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    voice_index: StrictInt = Field(default=0, ge=0, le=15)
+    pitch_bend_cents: StrictInt = Field(default=0, ge=-200, le=200)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
     contour_step: StrictInt | None = Field(default=None, ge=-24, le=24)
     pitch_register_norm: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     poly_group_id: StrictInt | None = Field(default=None, ge=0)
@@ -234,12 +252,22 @@ class Stem(StrictIrModel):
     peak_section_id: str = Field(min_length=1)
     register_midi_low: StrictInt = Field(ge=0, le=127)
     register_midi_high: StrictInt = Field(ge=0, le=127)
+    robust_register_low: StrictInt = Field(ge=0, le=127)
+    robust_register_high: StrictInt = Field(ge=0, le=127)
+    swing_ratio: float = Field(default=0.5, ge=0.33, le=0.75, allow_inf_nan=False)
     events: list[RhythmicEvent]
 
     @model_validator(mode="after")
     def _validate_register_range(self) -> Stem:
         if self.register_midi_high < self.register_midi_low:
             raise ValueError("register_midi_high must be >= register_midi_low")
+        if self.robust_register_high < self.robust_register_low:
+            raise ValueError("robust_register_high must be >= robust_register_low")
+        if (
+            self.robust_register_low < self.register_midi_low
+            or self.robust_register_high > self.register_midi_high
+        ):
+            raise ValueError("robust register bounds must lie within [register_midi_low, register_midi_high]")
         return self
 
 
@@ -247,7 +275,160 @@ class TrackOverride(StrictIrModel):
     track_index: StrictInt = Field(ge=0, le=15)
     midi_channel: StrictInt = Field(ge=1, le=16)
     muted: StrictBool
+    solo: StrictBool
     custom_label: str | None = None
+
+
+class HardwareChannelDefault(StrictIrModel):
+    track_index: StrictInt = Field(ge=0, le=15)
+    role_hint: str = Field(min_length=1)
+    midi_channel: StrictInt = Field(ge=1, le=16)
+    max_polyphony: StrictInt = Field(ge=1, le=32)
+
+
+class HardwareProfile(StrictIrModel):
+    profile_id: str = Field(min_length=1)
+    display_name: str = Field(min_length=1)
+    default_track_count: StrictInt = Field(ge=1, le=16)
+    max_tracks: StrictInt = Field(ge=1, le=16)
+    send_midi_clock: StrictBool
+    energy_cc: StrictInt = Field(ge=0, le=127)
+    drum_note_map: dict[StemRole, Annotated[StrictInt, Field(ge=0, le=127)]]
+    default_channels: list[HardwareChannelDefault] = Field(min_length=1)
+
+
+NonEmptyStr = Annotated[str, Field(min_length=1)]
+
+
+class DirectionTargetTutti(StrictIrModel):
+    kind: Literal["tutti"] = "tutti"
+
+
+class DirectionTargetDrumSection(StrictIrModel):
+    kind: Literal["drum_section"] = "drum_section"
+
+
+class DirectionTargetTonalSection(StrictIrModel):
+    kind: Literal["tonal_section"] = "tonal_section"
+
+
+class DirectionTargetTrack(StrictIrModel):
+    kind: Literal["track"] = "track"
+    stem_ids: list[NonEmptyStr] = Field(min_length=1)
+    track_index: StrictInt = Field(ge=0, le=15)
+
+
+DirectionTarget = (
+    DirectionTargetTutti
+    | DirectionTargetDrumSection
+    | DirectionTargetTonalSection
+    | DirectionTargetTrack
+)
+
+
+class DirectionScopeWholeSong(StrictIrModel):
+    kind: Literal["whole_song"] = "whole_song"
+
+
+class DirectionScopeSection(StrictIrModel):
+    kind: Literal["section"] = "section"
+    section_id: NonEmptyStr
+
+
+class DirectionScopeBarRange(StrictIrModel):
+    kind: Literal["bar_range"] = "bar_range"
+    start_bar: StrictInt = Field(ge=1)
+    end_bar: StrictInt = Field(ge=2)
+
+    @model_validator(mode="after")
+    def _validate_bar_span(self) -> DirectionScopeBarRange:
+        if self.end_bar <= self.start_bar:
+            raise ValueError("direction bar_range end_bar must be strictly greater than start_bar")
+        return self
+
+
+DirectionScope = DirectionScopeWholeSong | DirectionScopeSection | DirectionScopeBarRange
+
+
+class ArticulationMark(StrEnum):
+    LEGATO = "legato"
+    PORTAMENTO = "portamento"
+    TENUTO = "tenuto"
+    MARCATO = "marcato"
+    STACCATO = "staccato"
+    STACCATISSIMO = "staccatissimo"
+    CHOKED = "choked"
+
+
+class DynamicLevel(StrEnum):
+    PP = "pp"
+    P = "p"
+    MP = "mp"
+    MF = "mf"
+    F = "f"
+    FF = "ff"
+    SFZ = "sfz"
+
+
+class DynamicContour(StrEnum):
+    CRESCENDO = "crescendo"
+    DIMINUENDO = "diminuendo"
+    SWELL = "swell"
+
+
+class PedalMode(StrEnum):
+    CON_PEDALE = "con_pedale"
+    SENZA_PEDALE = "senza_pedale"
+
+
+class TimingFeel(StrEnum):
+    STRAIGHT = "straight"
+    LAID_BACK = "laid_back"
+    PUSHED = "pushed"
+
+
+class MetricFeel(StrEnum):
+    HALF_TIME = "half_time"
+    DOUBLE_TIME = "double_time"
+
+
+class OctaveShift(StrEnum):
+    OCTAVE_UP = "octave_up"
+    OCTAVE_DOWN = "octave_down"
+    OCTAVE_DOUBLING = "octave_doubling"
+
+
+class VoicingStyle(StrEnum):
+    CLOSE = "close"
+    OPEN_DROP2 = "open_drop2"
+    POWER_FIFTHS = "power_fifths"
+
+
+class PresenceRole(StrEnum):
+    TACET = "tacet"
+    SPARSE = "sparse"
+    SOLI = "soli"
+
+
+class SimpliceMode(StrEnum):
+    TIE_REPEATS = "tie_repeats"
+
+
+class ScoreDirection(StrictIrModel):
+    id: NonEmptyStr
+    target: DirectionTarget
+    scope: DirectionScope
+    enabled: StrictBool = True
+    articulation: ArticulationMark | None = None
+    dynamic_level: DynamicLevel | None = None
+    dynamic_contour: DynamicContour | None = None
+    sustain_pedal: PedalMode | None = None
+    timing_feel: TimingFeel | None = None
+    metric_feel: MetricFeel | None = None
+    octave_shift: OctaveShift | None = None
+    voicing: VoicingStyle | None = None
+    presence: PresenceRole | None = None
+    simplice: SimpliceMode | None = None
 
 
 class GenerationRecipe(StrictIrModel):
@@ -264,11 +445,13 @@ class GenerationRecipe(StrictIrModel):
     harmonic_divergence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     melodic_mutation: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     hardware_profile: str = Field(min_length=1)
+    custom_profile: HardwareProfile | None = None
     track_overrides: list[TrackOverride] = Field(default_factory=list)
+    directions: list[ScoreDirection] = Field(default_factory=list)
 
 
 class SongBlueprint(StrictIrModel):
-    schema_version: Literal["1.0.0"] = Field(default=SCHEMA_VERSION, pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
+    schema_version: Literal["2.0.0"] = Field(default=SCHEMA_VERSION, pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
     source_meta: SourceMeta
     tempo_map: list[TempoPoint] = Field(min_length=1)
     sections: list[Section] = Field(min_length=1)

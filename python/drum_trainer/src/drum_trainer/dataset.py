@@ -236,17 +236,67 @@ class StemGMD6Dataset(Dataset):
         buf[0, start_sample : start_sample + n] += hit[0, :n] * left_g
         buf[1, start_sample : start_sample + n] += hit[1, :n] * right_g
 
+    def _synth_electronic_kit(self, rng: random.Random, np_rng: np.random.Generator) -> dict[str, list[np.ndarray]]:
+        """Synthesize clean CC0 math-DSP electronic percussion hits to eliminate electronic drum blindspots."""
+        sr = self.sr
+        def stereo(mono: np.ndarray) -> np.ndarray:
+            return np.stack([mono, mono], axis=0).astype(np.float32)
+
+        t_k = np.arange(int(0.32 * sr), dtype=np.float64) / sr
+        f_k = rng.uniform(42.0, 58.0) + rng.uniform(75.0, 140.0) * np.exp(-t_k / rng.uniform(0.015, 0.03))
+        kick = stereo(0.9 * np.sin(2.0 * np.pi * np.cumsum(f_k) / sr) * np.exp(-t_k / rng.uniform(0.08, 0.16)))
+
+        t_s = np.arange(int(0.24 * sr), dtype=np.float64) / sr
+        sn_body = 0.45 * np.sin(2.0 * np.pi * rng.uniform(170.0, 230.0) * t_s) * np.exp(-t_s / 0.045)
+        sn_noise = 0.55 * np_rng.standard_normal(len(t_s)) * np.exp(-t_s / rng.uniform(0.06, 0.11))
+        snare = stereo((sn_body + sn_noise) * np.minimum(1.0, t_s / 0.001))
+
+        t_t = np.arange(int(0.28 * sr), dtype=np.float64) / sr
+        tom_hits = []
+        for f0 in (rng.uniform(68.0, 88.0), rng.uniform(105.0, 130.0), rng.uniform(145.0, 185.0)):
+            ft = f0 * (1.0 + 0.15 * np.exp(-t_t / 0.016))
+            tom_hits.append(stereo(0.8 * np.sin(2.0 * np.pi * np.cumsum(ft) / sr) * np.exp(-t_t / 0.11)))
+
+        t_ch = np.arange(int(0.07 * sr), dtype=np.float64) / sr
+        hh_c = stereo(0.42 * np.diff(np_rng.standard_normal(len(t_ch)), prepend=0.0) * np.exp(-t_ch / 0.018))
+        t_oh = np.arange(int(0.45 * sr), dtype=np.float64) / sr
+        hh_o = stereo(0.42 * np.diff(np_rng.standard_normal(len(t_oh)), prepend=0.0) * np.exp(-t_oh / 0.16))
+
+        t_cy = np.arange(int(0.85 * sr), dtype=np.float64) / sr
+        ride_ping = 0.25 * np.sin(2.0 * np.pi * rng.uniform(2400.0, 3600.0) * t_cy) * np.exp(-t_cy / 0.28)
+        ride_wash = 0.22 * np.diff(np_rng.standard_normal(len(t_cy)), prepend=0.0) * np.exp(-t_cy / 0.42)
+        ride = stereo(ride_ping + ride_wash)
+        crash = stereo(0.45 * np.diff(np_rng.standard_normal(len(t_cy)), prepend=0.0) * np.exp(-t_cy / 0.65))
+        return {
+            "kick": [kick],
+            "snare": [snare],
+            "hi_tom": [tom_hits[2]],
+            "mid_tom": [tom_hits[1]],
+            "low_tom": [tom_hits[0]],
+            "hihat_closed": [hh_c],
+            "hihat_open": [hh_o],
+            "ride": [ride],
+            "crash": [crash],
+        }
+
     def _render_groove_from_hits(self, rng: random.Random, np_rng: np.random.Generator) -> np.ndarray:
-        kit = rng.choice(sorted(self.single_hits.keys()))
-        pieces = self.single_hits[kit]
+        if rng.random() < 0.24 or not self.single_hits:
+            pieces = self._synth_electronic_kit(rng, np_rng)
+        else:
+            kit = rng.choice(sorted(self.single_hits.keys()))
+            pieces = self.single_hits[kit]
         targets = np.zeros((len(DRUM_STEMS_6), 2, self.segment_len), dtype=np.float32)
         stem_idx = {name: i for i, name in enumerate(DRUM_STEMS_6)}
 
-        bpm = rng.uniform(76.0, 162.0)
-        step_sec = (60.0 / bpm) / 4.0  # 16th-note grid
+        bpm = rng.uniform(76.0, 168.0)
+        use_triplet = rng.random() < 0.20
+        sub_div = 3.0 if use_triplet else 4.0
+        swing = rng.uniform(0.50, 0.65) if (not use_triplet and rng.random() < 0.35) else 0.50
+        step_sec = (60.0 / bpm) / sub_div
         step_samples = max(1, int(round(step_sec * self.sr)))
         n_steps = max(8, self.segment_len // step_samples)
-        jitter_max = int(0.012 * self.sr)
+        jitter_max = int(0.011 * self.sr)
+        steps_per_bar = int(sub_div * 4)
 
         def pick(piece_names: Iterable[str]) -> np.ndarray | None:
             avail = [p for p in piece_names if p in pieces]
@@ -264,25 +314,33 @@ class StemGMD6Dataset(Dataset):
         last_open_hh_end = 0
 
         for step in range(n_steps):
-            base_t = step * step_samples + rng.randint(-jitter_max, jitter_max)
+            swing_off = int(round((swing - 0.5) * 2.0 * step_samples)) if (not use_triplet and step % 2 == 1) else 0
+            base_t = step * step_samples + swing_off + rng.randint(-jitter_max, jitter_max)
             base_t = max(0, min(self.segment_len - 1, base_t))
-            beat_phase = step % 16
+            beat_phase = step % steps_per_bar
+            on_beat = (beat_phase % int(sub_div)) == 0
+            half_bar = beat_phase == (steps_per_bar // 2)
+            backbeat_1 = beat_phase == int(sub_div)
+            backbeat_2 = beat_phase == int(sub_div * 3)
 
-            # 1. Kick (four-on-floor / breakbeat syncopations)
-            kick_prob = 0.85 if beat_phase in (0, 8) else (0.55 if beat_phase in (6, 10, 14) else 0.14)
+            # 1. Kick
+            kick_prob = 0.85 if (beat_phase == 0 or half_bar) else (0.45 if on_beat else 0.16)
             if rng.random() < kick_prob:
                 if (w := pick(("kick",))) is not None:
                     self._place_hit(targets[stem_idx["kick"]], w, base_t, rng.uniform(0.65, 1.15))
 
-            # 2. Snare (backbeat + ghost notes)
-            snare_prob = 0.90 if beat_phase in (4, 12) else (0.28 if beat_phase in (7, 9, 15) else 0.08)
+            # 2. Snare (+ occasional 32nd-note flam/drag ghost rolls)
+            snare_prob = 0.90 if (backbeat_1 or backbeat_2) else 0.16
             if rng.random() < snare_prob:
                 if (w := pick(("snare",))) is not None:
-                    g = rng.uniform(0.75, 1.15) if beat_phase in (4, 12) else rng.uniform(0.25, 0.55)
+                    g = rng.uniform(0.75, 1.15) if (backbeat_1 or backbeat_2) else rng.uniform(0.22, 0.55)
                     self._place_hit(targets[stem_idx["snare"]], w, base_t, g)
+                    if rng.random() < 0.14:
+                        drag_t = max(0, base_t - int(rng.uniform(0.018, 0.045) * self.sr))
+                        self._place_hit(targets[stem_idx["snare"]], w, drag_t, g * 0.48)
 
             # 3. Toms (fills & accents)
-            tom_prob = 0.48 if step >= n_steps - 4 else 0.14
+            tom_prob = 0.45 if step >= n_steps - 4 else 0.12
             if rng.random() < tom_prob:
                 if (w := pick(("hi_tom", "mid_tom", "low_tom"))) is not None:
                     self._place_hit(
@@ -295,10 +353,9 @@ class StemGMD6Dataset(Dataset):
 
             # 4. Hi-hats with real acoustic choke envelope when closed_hh hits after open_hh
             if top_mode in ("hihat", "both_overlap", "crash_accent"):
-                is_offbeat_8th = beat_phase % 4 == 2
-                hh_prob = 0.85 if (beat_phase % 2 == 0) else 0.42
+                hh_prob = 0.85 if on_beat else 0.48
                 if rng.random() < hh_prob:
-                    open_hit = is_offbeat_8th and rng.random() < 0.25
+                    open_hit = (not on_beat) and rng.random() < 0.25
                     piece = "hihat_open" if open_hit else "hihat_closed"
                     if (w := pick((piece, "hihat_closed"))) is not None:
                         if not open_hit and base_t < last_open_hh_end:
@@ -312,12 +369,12 @@ class StemGMD6Dataset(Dataset):
                         if open_hit:
                             last_open_hh_end = min(self.segment_len, base_t + w.shape[1])
 
-            # 5. Ride cymbal (steady 8th / quarter groove + skips)
+            # 5. Ride cymbal (steady groove + skips)
             if top_mode in ("ride", "both_overlap"):
-                ride_prob = 0.82 if (beat_phase % 2 == 0) else 0.25
+                ride_prob = 0.82 if on_beat else 0.30
                 if rng.random() < ride_prob:
                     if (w := pick(("ride",))) is not None:
-                        g = rng.uniform(0.55, 1.05) if (beat_phase % 4 == 0) else rng.uniform(0.35, 0.75)
+                        g = rng.uniform(0.55, 1.05) if on_beat else rng.uniform(0.35, 0.75)
                         self._place_hit(
                             targets[stem_idx["ride"]],
                             w,

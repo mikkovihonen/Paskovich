@@ -11,6 +11,7 @@ VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"
 VERIFY_AFTER_BUILD=0
 SKIP_FFMPEG_BUILD=0
 NO_NOTARIZE=1
+INSTALL_SCOPE="ask"
 MODELS_SRC="${HOME}/Library/Application Support/Paskovich/models"
 
 while [[ $# -gt 0 ]]; do
@@ -19,10 +20,25 @@ while [[ $# -gt 0 ]]; do
         --skip-ffmpeg-build) SKIP_FFMPEG_BUILD=1; shift ;;
         --notarize) NO_NOTARIZE=0; shift ;;
         --no-notarize) NO_NOTARIZE=1; shift ;;
+        --ask) INSTALL_SCOPE="ask"; shift ;;
+        --user) INSTALL_SCOPE="user"; shift ;;
+        --system) INSTALL_SCOPE="system"; shift ;;
+        --scope)
+            INSTALL_SCOPE="${2:-}"
+            if [[ "${INSTALL_SCOPE}" != "ask" && "${INSTALL_SCOPE}" != "user" && "${INSTALL_SCOPE}" != "system" ]]; then
+                echo "Invalid --scope '${INSTALL_SCOPE}' (expected ask, user, or system)" >&2
+                exit 2
+            fi
+            shift 2
+            ;;
         --models-dir) MODELS_SRC="$2"; shift 2 ;;
         -h|--help)
             cat << 'EOF'
 Usage: scripts/package_macos.sh [options]
+  --ask                 Allow end user to choose "Install for me only" or system-wide (default)
+  --user                Lock installer to user home only (~ / no admin prompt)
+  --system              Lock installer to system-wide (/Library & /Applications, admin required)
+  --scope <ask|user|system>  Explicit install domain scope (default: ask)
   --verify              Run stripped-PATH clean-environment analysis + .pkg inspection
   --skip-ffmpeg-build   Reuse target/dist/ffmpeg-stage/bin/ffmpeg if already built
   --models-dir <dir>    Override verified offline models source directory
@@ -46,7 +62,11 @@ MODELS_ROOT="${STAGE_DIR}/models_root"
 MODELS_STAGE="${MODELS_ROOT}/Library/Application Support/Paskovich/models"
 PKG_COMPONENTS="${STAGE_DIR}/components"
 PKG_RESOURCES="${STAGE_DIR}/resources"
-OUT_PKG="${DIST_DIR}/Paskovich-${VERSION}-arm64.pkg"
+PKG_SUFFIX=""
+if [[ "${INSTALL_SCOPE}" != "ask" ]]; then
+    PKG_SUFFIX="-${INSTALL_SCOPE}"
+fi
+OUT_PKG="${DIST_DIR}/Paskovich-${VERSION}-arm64${PKG_SUFFIX}.pkg"
 
 rm -rf "${STAGE_DIR}" "${OUT_PKG}"
 mkdir -p "${RUNTIME_STAGE}" "${MODELS_STAGE}" "${PKG_COMPONENTS}" "${PKG_RESOURCES}" "${STAGE_DIR}/wheels"
@@ -59,7 +79,7 @@ fi
 
 echo "== [2/7] Building & Staging Release Plugin Bundles (CLAP, VST3, AUv2, Standalone) =="
 cd "${ROOT_DIR}"
-cargo truce package --formats clap,vst3,au2,standalone --host-only --no-notarize --system
+cargo truce package --formats clap,vst3,au2,standalone --host-only --no-notarize --ask
 
 TRUCE_COMP_DIR="${ROOT_DIR}/target/package/macos/plugin/paskovich/components"
 TRUCE_PLUGIN_DIR="${ROOT_DIR}/target/package/macos/plugin/paskovich"
@@ -188,7 +208,7 @@ cp "${FFMPEG_BIN}" "${RUNTIME_STAGE}/bin/ffmpeg"
 chmod 0755 "${RUNTIME_STAGE}/bin/ffmpeg"
 cp "${ROOT_DIR}/LICENSE" "${RUNTIME_ROOT}/Library/Application Support/Paskovich/LICENSE"
 cp "${ROOT_DIR}/THIRD_PARTY_LICENSES.md" "${RUNTIME_ROOT}/Library/Application Support/Paskovich/THIRD_PARTY_LICENSES.md"
-rm -f "${DIST_DIR}"/groove-plugin-*-macos-*.pkg
+rm -f "${DIST_DIR}"/groove-plugin-*-macos*.pkg
 
 echo "== [4/7] Staging & Verifying Clean-Room Offline Models =="
 if [[ ! -f "${MODELS_SRC}/models_manifest.json" ]]; then
@@ -353,6 +373,7 @@ find "${RUNTIME_ROOT}" "${MODELS_ROOT}" -name '._*' -delete
 
 pkgbuild \
     --root "${RUNTIME_ROOT}" \
+    --install-location "/" \
     --identifier "local.paskovich.pkg.runtime" \
     --version "${VERSION}" \
     --ownership recommended \
@@ -360,17 +381,33 @@ pkgbuild \
 
 pkgbuild \
     --root "${MODELS_ROOT}" \
+    --install-location "/" \
     --identifier "local.paskovich.pkg.models" \
     --version "${VERSION}" \
     --ownership recommended \
     "${PKG_COMPONENTS}/Paskovich-Models.pkg"
 
-"${VENV_PY}" - << PY_DIST
+PASKOVICH_INSTALL_SCOPE="${INSTALL_SCOPE}" "${VENV_PY}" - << PY_DIST
 import html
+import os
 import pathlib
 
 root = pathlib.Path("${ROOT_DIR}")
 res_dir = pathlib.Path("${PKG_RESOURCES}")
+scope = os.environ["PASKOVICH_INSTALL_SCOPE"]
+enable_user = "true" if scope in ("ask", "user") else "false"
+enable_sys = "true" if scope in ("ask", "system") else "false"
+pkg_auth = ' auth="None"' if scope == "user" else ""
+if scope == "user":
+    lib_prefix = "~/Library"
+    app_prefix = "~/Applications"
+elif scope == "system":
+    lib_prefix = "/Library"
+    app_prefix = "/Applications"
+else:
+    lib_prefix = "~/Library or /Library"
+    app_prefix = "~/Applications or /Applications"
+
 mpl_text = (root / "LICENSE").read_text(encoding="utf-8")
 (res_dir / "license.html").write_text(
     "<html><body style='font-family: -apple-system, monospace; font-size: 11px;'>"
@@ -378,11 +415,11 @@ mpl_text = (root / "LICENSE").read_text(encoding="utf-8")
     encoding="utf-8",
 )
 
-dist_xml = """<?xml version="1.0" encoding="utf-8"?>
+dist_xml = f"""<?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
     <title>Paskovich ${VERSION}</title>
     <license file="license.html"/>
-    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <domains enable_anywhere="false" enable_currentUserHome="{enable_user}" enable_localSystem="{enable_sys}"/>
     <options customize="allow" require-scripts="false"/>
 
     <choices-outline>
@@ -397,23 +434,23 @@ dist_xml = """<?xml version="1.0" encoding="utf-8"?>
     </choices-outline>
 
     <choice id="plugins" title="Paskovich Plugins &amp; App" description="VST3, CLAP, AU v2, and Standalone app"/>
-    <choice id="clap" title="CLAP Plugin" description="Install Paskovich.clap to /Library/Audio/Plug-Ins/CLAP/">
-        <pkg-ref id="local.paskovich.paskovich.clap"/>
+    <choice id="clap" title="CLAP Plugin" description="Install Paskovich.clap to {lib_prefix}/Audio/Plug-Ins/CLAP/">
+        <pkg-ref id="local.paskovich.paskovich.clap"{pkg_auth}/>
     </choice>
-    <choice id="vst3" title="VST3 Plugin" description="Install Paskovich.vst3 to /Library/Audio/Plug-Ins/VST3/">
-        <pkg-ref id="local.paskovich.paskovich.vst3"/>
+    <choice id="vst3" title="VST3 Plugin" description="Install Paskovich.vst3 to {lib_prefix}/Audio/Plug-Ins/VST3/">
+        <pkg-ref id="local.paskovich.paskovich.vst3"{pkg_auth}/>
     </choice>
-    <choice id="au2" title="Audio Unit v2" description="Install Paskovich.component to /Library/Audio/Plug-Ins/Components/">
-        <pkg-ref id="local.paskovich.paskovich.au2"/>
+    <choice id="au2" title="Audio Unit v2" description="Install Paskovich.component to {lib_prefix}/Audio/Plug-Ins/Components/">
+        <pkg-ref id="local.paskovich.paskovich.au2"{pkg_auth}/>
     </choice>
-    <choice id="standalone" title="Standalone App" description="Install Paskovich.app to /Applications/">
-        <pkg-ref id="local.paskovich.paskovich.standalone"/>
+    <choice id="standalone" title="Standalone App" description="Install Paskovich.app to {app_prefix}/">
+        <pkg-ref id="local.paskovich.paskovich.standalone"{pkg_auth}/>
     </choice>
-    <choice id="runtime" title="Offline ML Runtime (Required)" enabled="false" selected="true" description="Self-contained Apple Silicon Python 3.14 runtime and LGPL FFmpeg">
-        <pkg-ref id="local.paskovich.pkg.runtime"/>
+    <choice id="runtime" title="Offline ML Runtime (Required)" enabled="false" selected="true" description="Self-contained Apple Silicon Python 3.14 runtime and LGPL FFmpeg ({lib_prefix}/Application Support/Paskovich/runtime)">
+        <pkg-ref id="local.paskovich.pkg.runtime"{pkg_auth}/>
     </choice>
-    <choice id="models" title="Offline ML Models (~750 MB)" enabled="false" selected="true" description="Clean-room StemGMD drum separator, Demucs htdemucs_6s, Beat This!, allin1-mlx, and Basic Pitch">
-        <pkg-ref id="local.paskovich.pkg.models"/>
+    <choice id="models" title="Offline ML Models (~505 MB)" enabled="false" selected="true" description="Clean-room StemGMD EC-CRM drum separator, Demucs htdemucs_ft and htdemucs_6s, Beat This!, allin1-mlx, and Basic Pitch ({lib_prefix}/Application Support/Paskovich/models)">
+        <pkg-ref id="local.paskovich.pkg.models"{pkg_auth}/>
     </choice>
 
     <pkg-ref id="local.paskovich.paskovich.clap" version="${VERSION}">Paskovich-CLAP.pkg</pkg-ref>
@@ -478,7 +515,26 @@ assert any(s.domain.value == "percussive" and len(s.events) > 0 for s in bp.stem
 print(f"Verified hermetic blueprint output: {len(bp.stems)} stems, {len(bp.sections)} sections, {bp.source_meta.median_bpm} BPM")
 PY_BP
 
-    echo "== Inspecting .pkg Payload Manifest =="
+    echo "== Inspecting .pkg Domains & Payload Manifest =="
+    DOMINFO_OUT="$(installer -dominfo -pkg "${OUT_PKG}")"
+    echo "Installer domains (${INSTALL_SCOPE}):"
+    echo "${DOMINFO_OUT}"
+    if [[ "${INSTALL_SCOPE}" == "ask" || "${INSTALL_SCOPE}" == "user" ]]; then
+        echo "${DOMINFO_OUT}" | grep -qx "CurrentUserHomeDirectory" || {
+            echo "ERROR: Expected CurrentUserHomeDirectory in installer -dominfo" >&2
+            exit 1
+        }
+    fi
+    if [[ "${INSTALL_SCOPE}" == "ask" || "${INSTALL_SCOPE}" == "system" ]]; then
+        echo "${DOMINFO_OUT}" | grep -qx "LocalSystem" || {
+            echo "ERROR: Expected LocalSystem in installer -dominfo" >&2
+            exit 1
+        }
+    fi
+    if [[ "${INSTALL_SCOPE}" == "user" ]] && echo "${DOMINFO_OUT}" | grep -qx "LocalSystem"; then
+        echo "ERROR: Unexpected LocalSystem domain for --user installer" >&2
+        exit 1
+    fi
     xar -tf "${OUT_PKG}"
     EXPANDED="${STAGE_DIR}/expanded_pkg"
     rm -rf "${EXPANDED}"

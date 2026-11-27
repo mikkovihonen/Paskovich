@@ -7,11 +7,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crossbeam_queue::ArrayQueue;
 use groove_ir::{
-    DrumLayout, GenerationRecipe, HardwareProfile, PersistedPluginState, PitchClass, ScaleKind,
-    SongBlueprint, TempoMode, TrackOverride, TrackRouteConfig, encode_gbir,
+    ArticulationMark, DirectionScope, DirectionTarget, DrumLayout, DynamicContour, DynamicLevel,
+    GenerationRecipe, HardwareProfile, MetricFeel, OctaveShift, PedalMode, PersistedPluginState,
+    PitchClass, PresenceRole, ScaleKind, ScoreDirection, SimpliceMode, SongBlueprint, TempoMode,
+    TimingFeel, TrackOverride, TrackRouteConfig, VoicingStyle, encode_gbir,
 };
 use groove_midi::{CoreMidiEngine, CoreMidiPortTarget, CoreMidiSender, DEFAULT_VIRTUAL_PORT_NAME};
-use groove_synth::{CompiledArrangement, compile_arrangement};
+use groove_synth::{CompiledArrangement, compile_arrangement, prune_directions_for_blueprint};
 use truce::prelude::*;
 
 /// Drum mapping & MIDI channel layout modes exposed to the DAW and UI.
@@ -255,9 +257,12 @@ impl GrooveParams {
     #[must_use]
     pub fn apply_params_to_recipe(&self, base: &GenerationRecipe) -> GenerationRecipe {
         let mut out = base.clone();
-        out.groove_fidelity = f64::from(self.groove_fidelity.value()).clamp(0.0, 1.0);
-        out.harmonic_divergence = f64::from(self.harmonic_divergence.value()).clamp(0.0, 1.0);
-        out.melodic_mutation = f64::from(self.melodic_mutation.value()).clamp(0.0, 1.0);
+        out.groove_fidelity =
+            GenerationRecipe::round_unit_control(f64::from(self.groove_fidelity.value()));
+        out.harmonic_divergence =
+            GenerationRecipe::round_unit_control(f64::from(self.harmonic_divergence.value()));
+        out.melodic_mutation =
+            GenerationRecipe::round_unit_control(f64::from(self.melodic_mutation.value()));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         {
             out.target_track_count = self.target_track_count.value_i32().clamp(1, 16) as u8;
@@ -265,6 +270,7 @@ impl GrooveParams {
         }
         out.drum_layout = self.drum_layout.value().into();
         out.tempo_mode = self.tempo_mode.value().into();
+        out.canonicalize();
         out
     }
 
@@ -312,15 +318,9 @@ impl GrooveParams {
                 self.apply_params_to_recipe(&blueprint.generation_recipe);
         }
 
-        blueprint.generation_recipe.track_overrides = track_routing
-            .iter()
-            .map(|r| TrackOverride {
-                track_index: r.track_index,
-                midi_channel: r.midi_channel,
-                muted: r.muted,
-                custom_label: r.custom_label.clone(),
-            })
-            .collect();
+        blueprint.generation_recipe.track_overrides = overrides_from_routing(&track_routing);
+
+        prune_directions_for_blueprint(&mut blueprint);
 
         let compiled = Arc::new(
             compile_arrangement(&blueprint, &track_routing).map_err(|e| e.to_string())?,
@@ -522,12 +522,14 @@ impl GrooveParams {
                         let profile = HardwareProfile::roland_mc707();
                         host.recipe.drum_layout = DrumLayout::ConsolidatedMc707;
                         host.recipe.target_track_count = profile.default_track_count;
+                        host.recipe.custom_profile = None;
                         host.track_routing.clear();
                     }
                     "gm_standard_16ch" => {
                         let profile = HardwareProfile::gm_standard();
                         host.recipe.drum_layout = DrumLayout::ConsolidatedGm;
                         host.recipe.target_track_count = profile.default_track_count;
+                        host.recipe.custom_profile = None;
                         host.track_routing.clear();
                     }
                     _ => {}
@@ -555,12 +557,14 @@ impl GrooveParams {
                     let profile = HardwareProfile::roland_mc707();
                     recipe.drum_layout = DrumLayout::ConsolidatedMc707;
                     recipe.target_track_count = profile.default_track_count;
+                    recipe.custom_profile = None;
                     routing.clear();
                 }
                 "gm_standard_16ch" => {
                     let profile = HardwareProfile::gm_standard();
                     recipe.drum_layout = DrumLayout::ConsolidatedGm;
                     recipe.target_track_count = profile.default_track_count;
+                    recipe.custom_profile = None;
                     routing.clear();
                 }
                 _ => {
@@ -642,17 +646,22 @@ impl GrooveParams {
     /// # Errors
     /// Returns an error if no blueprint is loaded, serialization fails, or writing fails.
     pub fn save_blueprint_json(&self, path: &Path) -> Result<(), String> {
-        let mut bp = {
+        let (mut bp, routing) = {
             let host = self
                 .shared
                 .host_state
                 .lock()
                 .map_err(|_| "state lock poisoned".to_string())?;
-            host.blueprint
+            let bp = host
+                .blueprint
                 .clone()
-                .ok_or_else(|| "Load or feed audio before archiving a score.".to_string())?
+                .ok_or_else(|| "Load or feed audio before archiving a score.".to_string())?;
+            (bp, host.track_routing.clone())
         };
         bp.generation_recipe = self.apply_params_to_recipe(&bp.generation_recipe);
+        if !routing.is_empty() {
+            bp.generation_recipe.track_overrides = overrides_from_routing(&routing);
+        }
         let json = bp.to_json_string_pretty().map_err(|e| e.to_string())?;
         std::fs::write(path, json).map_err(|e| e.to_string())
     }
@@ -672,11 +681,208 @@ impl GrooveParams {
                 track_index: ov.track_index,
                 midi_channel: ov.midi_channel,
                 muted: ov.muted,
-                solo: false,
+                solo: ov.solo,
                 custom_label: ov.custom_label.clone(),
             })
             .collect();
         self.load_blueprint_and_compile(bp, routing, true).map(|_| ())
+    }
+
+    /// Set or clear a whole-song [`ArticulationMark`] for a specific Orchestra Roster track row.
+    ///
+    /// # Errors
+    /// Returns an error if no blueprint is loaded or compilation fails.
+    pub fn set_whole_song_track_articulation(
+        &self,
+        stem_ids: Vec<String>,
+        track_index: u8,
+        mark: Option<ArticulationMark>,
+    ) -> Result<(), String> {
+        let target = DirectionTarget::Track {
+            stem_ids,
+            track_index,
+        };
+        self.apply_quick_clip_edit(
+            target,
+            &DirectionScope::WholeSong,
+            QuickClipEdit::SetArticulation(mark),
+        )
+    }
+
+    /// Apply a quick context-menu or pill edit to a specific `(target, scope)` rule and recompile.
+    ///
+    /// # Errors
+    /// Returns an error if no blueprint is loaded or compilation fails.
+    pub fn apply_quick_clip_edit(
+        &self,
+        mut target: DirectionTarget,
+        scope: &DirectionScope,
+        edit: QuickClipEdit,
+    ) -> Result<(), String> {
+        target.normalize();
+        self.update_recipe_and_recompile(|recipe, _| {
+            if matches!(edit, QuickClipEdit::ClearScope) {
+                recipe
+                    .directions
+                    .retain(|d| !(normalized_target(&d.target) == target && &d.scope == scope));
+                return;
+            }
+
+            let existing_idx = recipe
+                .directions
+                .iter()
+                .position(|d| normalized_target(&d.target) == target && &d.scope == scope);
+
+            let idx = if let Some(i) = existing_idx {
+                i
+            } else {
+                let id = next_direction_id(&recipe.directions);
+                recipe.directions.push(empty_score_direction(
+                    id,
+                    target.clone(),
+                    scope.clone(),
+                ));
+                recipe.directions.len() - 1
+            };
+
+            let entry = &mut recipe.directions[idx];
+            entry.enabled = true;
+            apply_edit_slot(entry, edit);
+
+            if !entry.has_any_directive() {
+                recipe.directions.remove(idx);
+            }
+        })
+        .map(|_| ())
+    }
+
+    /// Insert or replace a complete [`ScoreDirection`] rule by `id` and recompile.
+    ///
+    /// # Errors
+    /// Returns an error if no blueprint is loaded or compilation fails.
+    pub fn upsert_score_direction(&self, mut dir: ScoreDirection) -> Result<(), String> {
+        dir.normalize();
+        self.update_recipe_and_recompile(|recipe, _| {
+            if !dir.has_any_directive() {
+                recipe.directions.retain(|d| d.id != dir.id);
+                return;
+            }
+            if dir.id.trim().is_empty() {
+                dir.id = next_direction_id(&recipe.directions);
+            }
+            if let Some(slot) = recipe.directions.iter_mut().find(|d| d.id == dir.id) {
+                *slot = dir;
+            } else {
+                recipe.directions.push(dir);
+            }
+        })
+        .map(|_| ())
+    }
+
+    /// Delete a [`ScoreDirection`] rule by `id` and recompile.
+    ///
+    /// # Errors
+    /// Returns an error if no blueprint is loaded or compilation fails.
+    pub fn delete_score_direction(&self, id: &str) -> Result<(), String> {
+        self.update_recipe_and_recompile(|recipe, _| {
+            recipe.directions.retain(|d| d.id != id);
+        })
+        .map(|_| ())
+    }
+
+    /// Toggle `enabled` on a [`ScoreDirection`] rule by `id` and recompile.
+    ///
+    /// # Errors
+    /// Returns an error if no blueprint is loaded or compilation fails.
+    pub fn toggle_score_direction_enabled(&self, id: &str) -> Result<(), String> {
+        self.update_recipe_and_recompile(|recipe, _| {
+            if let Some(slot) = recipe.directions.iter_mut().find(|d| d.id == id) {
+                slot.enabled = !slot.enabled;
+            }
+        })
+        .map(|_| ())
+    }
+}
+
+/// Discrete quick-edit action triggered from Roster rows or right-click clip context menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickClipEdit {
+    SetArticulation(Option<ArticulationMark>),
+    ToggleSimplice,
+    SetDynamicLevel(Option<DynamicLevel>),
+    SetDynamicContour(Option<DynamicContour>),
+    SetPedal(Option<PedalMode>),
+    SetTimingFeel(Option<TimingFeel>),
+    SetMetricFeel(Option<MetricFeel>),
+    SetOctave(Option<OctaveShift>),
+    SetVoicing(Option<VoicingStyle>),
+    SetPresence(Option<PresenceRole>),
+    ClearScope,
+}
+
+/// Generate a collision-free deterministic rule ID for a new [`ScoreDirection`].
+#[must_use]
+pub fn next_direction_id(existing: &[ScoreDirection]) -> String {
+    let mut n = existing.len() + 1;
+    loop {
+        let cand = format!("dir_{n}");
+        if existing.iter().all(|d| d.id != cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// Construct a blank enabled [`ScoreDirection`].
+#[must_use]
+pub fn empty_score_direction(
+    id: String,
+    target: DirectionTarget,
+    scope: DirectionScope,
+) -> ScoreDirection {
+    ScoreDirection {
+        id,
+        target,
+        scope,
+        enabled: true,
+        articulation: None,
+        dynamic_level: None,
+        dynamic_contour: None,
+        sustain_pedal: None,
+        timing_feel: None,
+        metric_feel: None,
+        octave_shift: None,
+        voicing: None,
+        presence: None,
+        simplice: None,
+    }
+}
+
+fn normalized_target(target: &DirectionTarget) -> DirectionTarget {
+    let mut copy = target.clone();
+    copy.normalize();
+    copy
+}
+
+fn apply_edit_slot(entry: &mut ScoreDirection, edit: QuickClipEdit) {
+    match edit {
+        QuickClipEdit::SetArticulation(v) => entry.articulation = v,
+        QuickClipEdit::ToggleSimplice => {
+            entry.simplice = if entry.simplice == Some(SimpliceMode::TieRepeats) {
+                None
+            } else {
+                Some(SimpliceMode::TieRepeats)
+            };
+        }
+        QuickClipEdit::SetDynamicLevel(v) => entry.dynamic_level = v,
+        QuickClipEdit::SetDynamicContour(v) => entry.dynamic_contour = v,
+        QuickClipEdit::SetPedal(v) => entry.sustain_pedal = v,
+        QuickClipEdit::SetTimingFeel(v) => entry.timing_feel = v,
+        QuickClipEdit::SetMetricFeel(v) => entry.metric_feel = v,
+        QuickClipEdit::SetOctave(v) => entry.octave_shift = v,
+        QuickClipEdit::SetVoicing(v) => entry.voicing = v,
+        QuickClipEdit::SetPresence(v) => entry.presence = v,
+        QuickClipEdit::ClearScope => {}
     }
 }
 
@@ -694,20 +900,26 @@ pub struct UiBlueprintSnapshot {
     pub arrangement: Option<Arc<CompiledArrangement>>,
 }
 
+#[must_use]
+pub(crate) fn overrides_from_routing(routing: &[TrackRouteConfig]) -> Vec<TrackOverride> {
+    routing
+        .iter()
+        .map(|r| TrackOverride {
+            track_index: r.track_index,
+            midi_channel: r.midi_channel,
+            muted: r.muted,
+            solo: r.solo,
+            custom_label: r.custom_label.clone(),
+        })
+        .collect()
+}
+
 fn compiled_recipe_from_params(
     params: &GrooveParams,
     base_recipe: &GenerationRecipe,
     routing: &[TrackRouteConfig],
 ) -> GenerationRecipe {
     let mut recipe = params.apply_params_to_recipe(base_recipe);
-    recipe.track_overrides = routing
-        .iter()
-        .map(|r| TrackOverride {
-            track_index: r.track_index,
-            midi_channel: r.midi_channel,
-            muted: r.muted,
-            custom_label: r.custom_label.clone(),
-        })
-        .collect();
+    recipe.track_overrides = overrides_from_routing(routing);
     recipe
 }

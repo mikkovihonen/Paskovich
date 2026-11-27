@@ -1,8 +1,9 @@
 use thiserror::Error;
 
 use crate::model::{
-    ChordEvent, GenerationRecipe, PersistedPluginState, RhythmicEvent, SCHEMA_VERSION, Section,
-    SongBlueprint, SourceMeta, Stem, TempoPoint, TrackOverride, TrackRouteConfig,
+    ChordEvent, DirectionScope, DirectionTarget, GenerationRecipe, HardwareProfile,
+    PersistedPluginState, RhythmicEvent, SCHEMA_VERSION, ScoreDirection, Section, SongBlueprint,
+    SourceMeta, Stem, TempoPoint, TrackOverride, TrackRouteConfig,
 };
 
 /// Errors produced when validating, serializing, or decoding `Paskovich` IR.
@@ -206,6 +207,26 @@ impl ChordEvent {
                 "must be in -1..=1",
             ));
         }
+        if let Some(bd) = self.bass_degree
+            && !(1..=7).contains(&bd)
+        {
+            return Err(fail(
+                format!("harmonic_grid[{idx}].bass_degree"),
+                "must be in 1..=7",
+            ));
+        }
+        if !(-1..=1).contains(&self.bass_accidental) {
+            return Err(fail(
+                format!("harmonic_grid[{idx}].bass_accidental"),
+                "must be in -1..=1",
+            ));
+        }
+        check_range_inclusive(
+            &format!("harmonic_grid[{idx}].confidence"),
+            self.confidence,
+            0.0,
+            1.0,
+        )?;
         check_range_inclusive(
             &format!("harmonic_grid[{idx}].tension"),
             self.tension,
@@ -230,6 +251,12 @@ impl RhythmicEvent {
         if self.beat_pos < 1.0 {
             return Err(fail(format!("{prefix}.beat_pos"), "must be >= 1.0"));
         }
+        if self.tick_in_bar > 15_360 {
+            return Err(fail(
+                format!("{prefix}.tick_in_bar"),
+                "must be in 0..=15360",
+            ));
+        }
         check_range_inclusive(
             &format!("{prefix}.microtiming_ratio"),
             self.microtiming_ratio,
@@ -246,6 +273,24 @@ impl RhythmicEvent {
         check_range_inclusive(
             &format!("{prefix}.accent_weight"),
             self.accent_weight,
+            0.0,
+            1.0,
+        )?;
+        if self.voice_index > 15 {
+            return Err(fail(
+                format!("{prefix}.voice_index"),
+                "must be in 0..=15",
+            ));
+        }
+        if !(-200..=200).contains(&self.pitch_bend_cents) {
+            return Err(fail(
+                format!("{prefix}.pitch_bend_cents"),
+                "must be in -200..=200",
+            ));
+        }
+        check_range_inclusive(
+            &format!("{prefix}.confidence"),
+            self.confidence,
             0.0,
             1.0,
         )?;
@@ -298,6 +343,22 @@ impl Stem {
                 "must be in register_midi_low..=127",
             ));
         }
+        if self.robust_register_low > 127 || self.robust_register_low < self.register_midi_low {
+            return Err(fail(
+                format!("{prefix}.robust_register_low"),
+                "must be in register_midi_low..=127",
+            ));
+        }
+        if self.robust_register_high > 127
+            || self.robust_register_high < self.robust_register_low
+            || self.robust_register_high > self.register_midi_high
+        {
+            return Err(fail(
+                format!("{prefix}.robust_register_high"),
+                "must be in robust_register_low..=register_midi_high",
+            ));
+        }
+        check_range_inclusive(&format!("{prefix}.swing_ratio"), self.swing_ratio, 0.33, 0.75)?;
         for (ev_idx, event) in self.events.iter().enumerate() {
             event.validate(idx, ev_idx)?;
         }
@@ -322,6 +383,128 @@ impl TrackOverride {
                 format!("generation_recipe.track_overrides[{idx}].midi_channel"),
                 "must be in 1..=16",
             ));
+        }
+        Ok(())
+    }
+}
+
+impl ScoreDirection {
+    /// Validate a [`ScoreDirection`] rule inside `GenerationRecipe.directions`.
+    ///
+    /// # Errors
+    /// Returns [`IrError::Validation`] if ID, target stem/track fields, or scope bounds are invalid.
+    pub fn validate(&self, idx: usize) -> Result<(), IrError> {
+        let prefix = format!("generation_recipe.directions[{idx}]");
+        if self.id.is_empty() {
+            return Err(fail(format!("{prefix}.id"), "must not be empty"));
+        }
+        if let DirectionTarget::Track {
+            stem_ids,
+            track_index,
+        } = &self.target
+        {
+            if stem_ids.is_empty() {
+                return Err(fail(
+                    format!("{prefix}.target.stem_ids"),
+                    "must contain at least 1 stem id",
+                ));
+            }
+            for (stem_idx, stem_id) in stem_ids.iter().enumerate() {
+                if stem_id.is_empty() {
+                    return Err(fail(
+                        format!("{prefix}.target.stem_ids[{stem_idx}]"),
+                        "must not be empty",
+                    ));
+                }
+            }
+            if *track_index > 15 {
+                return Err(fail(
+                    format!("{prefix}.target.track_index"),
+                    "must be in 0..=15",
+                ));
+            }
+        }
+        match &self.scope {
+            DirectionScope::WholeSong => {}
+            DirectionScope::Section { section_id } => {
+                if section_id.is_empty() {
+                    return Err(fail(
+                        format!("{prefix}.scope.section_id"),
+                        "must not be empty",
+                    ));
+                }
+            }
+            DirectionScope::BarRange { start_bar, end_bar } => {
+                if *start_bar < 1 {
+                    return Err(fail(
+                        format!("{prefix}.scope.start_bar"),
+                        "must be >= 1",
+                    ));
+                }
+                if *end_bar < 2 || *end_bar <= *start_bar {
+                    return Err(fail(
+                        format!("{prefix}.scope.end_bar"),
+                        "must be >= 2 and strictly greater than start_bar",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl HardwareProfile {
+    /// Validate a [`HardwareProfile`] used in `GenerationRecipe.custom_profile`.
+    ///
+    /// # Errors
+    /// Returns [`IrError::Validation`] if IDs, bounds, channels, or MIDI notes are out of range.
+    pub fn validate(&self) -> Result<(), IrError> {
+        if self.profile_id.is_empty() {
+            return Err(fail("custom_profile.profile_id", "must not be empty"));
+        }
+        if self.display_name.is_empty() {
+            return Err(fail("custom_profile.display_name", "must not be empty"));
+        }
+        if !(1..=16).contains(&self.default_track_count) {
+            return Err(fail(
+                "custom_profile.default_track_count",
+                "must be in 1..=16",
+            ));
+        }
+        if !(1..=16).contains(&self.max_tracks) {
+            return Err(fail("custom_profile.max_tracks", "must be in 1..=16"));
+        }
+        if self.energy_cc > 127 {
+            return Err(fail("custom_profile.energy_cc", "must be in 0..=127"));
+        }
+        for (role, &note) in &self.drum_note_map {
+            if note > 127 {
+                return Err(fail(
+                    format!("custom_profile.drum_note_map.{role:?}"),
+                    "MIDI note must be in 0..=127",
+                ));
+            }
+        }
+        if self.default_channels.is_empty() {
+            return Err(fail(
+                "custom_profile.default_channels",
+                "must contain at least 1 entry",
+            ));
+        }
+        for (idx, ch) in self.default_channels.iter().enumerate() {
+            let p = format!("custom_profile.default_channels[{idx}]");
+            if ch.track_index > 15 {
+                return Err(fail(format!("{p}.track_index"), "must be in 0..=15"));
+            }
+            if ch.role_hint.is_empty() {
+                return Err(fail(format!("{p}.role_hint"), "must not be empty"));
+            }
+            if !(1..=16).contains(&ch.midi_channel) {
+                return Err(fail(format!("{p}.midi_channel"), "must be in 1..=16"));
+            }
+            if !(1..=32).contains(&ch.max_polyphony) {
+                return Err(fail(format!("{p}.max_polyphony"), "must be in 1..=32"));
+            }
         }
         Ok(())
     }
@@ -372,8 +555,14 @@ impl GenerationRecipe {
                 "must not be empty",
             ));
         }
+        if let Some(custom) = &self.custom_profile {
+            custom.validate()?;
+        }
         for (idx, ov) in self.track_overrides.iter().enumerate() {
             ov.validate(idx)?;
+        }
+        for (idx, dir) in self.directions.iter().enumerate() {
+            dir.validate(idx)?;
         }
         Ok(())
     }

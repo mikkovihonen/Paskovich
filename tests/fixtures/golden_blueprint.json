@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "source_meta": {
     "filename": "electronic_124bpm_fixture.wav",
     "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -67,6 +67,9 @@
       "degree": 1,
       "accidental": 0,
       "quality": "min7",
+      "bass_degree": null,
+      "bass_accidental": 0,
+      "confidence": 0.94,
       "tension": 0.32
     },
     {
@@ -76,6 +79,9 @@
       "degree": 6,
       "accidental": 0,
       "quality": "maj7",
+      "bass_degree": null,
+      "bass_accidental": 0,
+      "confidence": 0.91,
       "tension": 0.45
     },
     {
@@ -85,6 +91,9 @@
       "degree": 4,
       "accidental": 0,
       "quality": "min7",
+      "bass_degree": null,
+      "bass_accidental": 0,
+      "confidence": 0.89,
       "tension": 0.68
     },
     {
@@ -94,6 +103,9 @@
       "degree": 5,
       "accidental": 0,
       "quality": "dom7",
+      "bass_degree": null,
+      "bass_accidental": 0,
+      "confidence": 0.93,
       "tension": 0.81
     }
   ],
@@ -107,14 +119,22 @@
       "peak_section_id": "drop_1",
       "register_midi_low": 36,
       "register_midi_high": 36,
+      "robust_register_low": 36,
+      "robust_register_high": 36,
+      "swing_ratio": 0.5,
       "events": [
         {
           "bar": 1,
           "beat_pos": 1.0,
+          "tick_in_bar": 0,
+          "subdivision_hint": "sixteenth",
           "microtiming_ratio": 0.0,
           "duration_beats": 0.25,
           "velocity": 112,
           "accent_weight": 0.95,
+          "voice_index": 0,
+          "pitch_bend_cents": 0,
+          "confidence": 0.96,
           "contour_step": null,
           "pitch_register_norm": null,
           "poly_group_id": null
@@ -122,10 +142,15 @@
         {
           "bar": 5,
           "beat_pos": 1.0,
+          "tick_in_bar": 0,
+          "subdivision_hint": "sixteenth",
           "microtiming_ratio": 0.012,
           "duration_beats": 0.25,
           "velocity": 122,
           "accent_weight": 1.0,
+          "voice_index": 0,
+          "pitch_bend_cents": 0,
+          "confidence": 0.98,
           "contour_step": null,
           "pitch_register_norm": null,
           "poly_group_id": null
@@ -141,14 +166,22 @@
       "peak_section_id": "drop_1",
       "register_midi_low": 38,
       "register_midi_high": 38,
+      "robust_register_low": 38,
+      "robust_register_high": 38,
+      "swing_ratio": 0.5,
       "events": [
         {
           "bar": 1,
           "beat_pos": 2.0,
+          "tick_in_bar": 960,
+          "subdivision_hint": "sixteenth",
           "microtiming_ratio": 0.018,
           "duration_beats": 0.2,
           "velocity": 98,
           "accent_weight": 0.85,
+          "voice_index": 0,
+          "pitch_bend_cents": 0,
+          "confidence": 0.92,
           "contour_step": null,
           "pitch_register_norm": null,
           "poly_group_id": null
@@ -164,14 +197,22 @@
       "peak_section_id": "drop_1",
       "register_midi_low": 30,
       "register_midi_high": 49,
+      "robust_register_low": 30,
+      "robust_register_high": 49,
+      "swing_ratio": 0.5,
       "events": [
         {
           "bar": 1,
           "beat_pos": 1.0,
+          "tick_in_bar": 0,
+          "subdivision_hint": "sixteenth",
           "microtiming_ratio": -0.01,
           "duration_beats": 0.75,
           "velocity": 106,
           "accent_weight": 0.9,
+          "voice_index": 0,
+          "pitch_bend_cents": 0,
+          "confidence": 0.95,
           "contour_step": 0,
           "pitch_register_norm": 0.25,
           "poly_group_id": 0
@@ -179,10 +220,15 @@
         {
           "bar": 1,
           "beat_pos": 2.5,
+          "tick_in_bar": 1440,
+          "subdivision_hint": "sixteenth",
           "microtiming_ratio": 0.04,
           "duration_beats": 0.5,
           "velocity": 92,
           "accent_weight": 0.55,
+          "voice_index": 0,
+          "pitch_bend_cents": 0,
+          "confidence": 0.89,
           "contour_step": 7,
           "pitch_register_norm": 0.62,
           "poly_group_id": 0
@@ -198,14 +244,22 @@
       "peak_section_id": "drop_1",
       "register_midi_low": 48,
       "register_midi_high": 72,
+      "robust_register_low": 48,
+      "robust_register_high": 72,
+      "swing_ratio": 0.5,
       "events": [
         {
           "bar": 1,
           "beat_pos": 1.0,
+          "tick_in_bar": 0,
+          "subdivision_hint": "sixteenth",
           "microtiming_ratio": 0.0,
           "duration_beats": 4.0,
           "velocity": 82,
           "accent_weight": 0.7,
+          "voice_index": 0,
+          "pitch_bend_cents": 0,
+          "confidence": 0.91,
           "contour_step": 0,
           "pitch_register_norm": 0.5,
           "poly_group_id": 1
@@ -221,14 +275,22 @@
       "peak_section_id": "drop_1",
       "register_midi_low": 60,
       "register_midi_high": 84,
+      "robust_register_low": 60,
+      "robust_register_high": 84,
+      "swing_ratio": 0.5,
       "events": [
         {
           "bar": 5,
           "beat_pos": 1.5,
+          "tick_in_bar": 480,
+          "subdivision_hint": "sixteenth",
           "microtiming_ratio": 0.03,
           "duration_beats": 0.5,
           "velocity": 102,
           "accent_weight": 0.8,
+          "voice_index": 0,
+          "pitch_bend_cents": 0,
+          "confidence": 0.9,
           "contour_step": 3,
           "pitch_register_norm": 0.6,
           "poly_group_id": 0
@@ -236,10 +298,15 @@
         {
           "bar": 5,
           "beat_pos": 2.0,
+          "tick_in_bar": 960,
+          "subdivision_hint": "sixteenth",
           "microtiming_ratio": 0.0,
           "duration_beats": 1.0,
           "velocity": 110,
           "accent_weight": 0.88,
+          "voice_index": 0,
+          "pitch_bend_cents": 0,
+          "confidence": 0.93,
           "contour_step": -2,
           "pitch_register_norm": 0.52,
           "poly_group_id": 0
@@ -261,13 +328,16 @@
     "harmonic_divergence": 0.65,
     "melodic_mutation": 0.8,
     "hardware_profile": "roland_mc707_8ch",
+    "custom_profile": null,
     "track_overrides": [
       {
         "track_index": 0,
         "midi_channel": 1,
         "muted": false,
+        "solo": false,
         "custom_label": "MC707_Drums"
       }
-    ]
+    ],
+    "directions": []
   }
 }

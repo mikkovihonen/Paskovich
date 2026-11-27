@@ -6,22 +6,30 @@ use std::fs;
 use std::path::PathBuf;
 
 use groove_ir::{
-    ChordEvent, ChordQuality, DrumLayout, EnergyTier, GenerationRecipe, PitchClass, PrngAlgo,
-    RhythmicEvent, SCHEMA_VERSION, ScaleKind, Section, SectionLabel, SongBlueprint, SourceMeta,
-    Stem, StemRole, TempoMode, TempoPoint,
+    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DrumLayout,
+    DynamicContour, EnergyTier, GenerationRecipe, PitchClass, PrngAlgo, RhythmicEvent,
+    SCHEMA_VERSION, ScaleKind, ScoreDirection, Section, SectionLabel, SimpliceMode, SongBlueprint,
+    SourceMeta, Stem, StemRole, SubdivisionKind, TempoMode, TempoPoint,
 };
 use groove_plugin::Plugin;
 use truce::core::PluginRuntime as _;
 use truce::prelude::*;
 
 fn ev(bar: u32, beat_pos: f64, vel: u8, accent: f64, contour: Option<i8>) -> RhythmicEvent {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let tick_in_bar = ((beat_pos - 1.0).max(0.0) * 960.0).round() as u32;
     RhythmicEvent {
         bar,
         beat_pos,
+        tick_in_bar,
+        subdivision_hint: SubdivisionKind::Sixteenth,
         microtiming_ratio: 0.015,
         duration_beats: 0.5,
         velocity: vel,
         accent_weight: accent,
+        voice_index: 0,
+        pitch_bend_cents: 0,
+        confidence: 0.95,
         contour_step: contour,
         pitch_register_norm: Some(0.5),
         poly_group_id: Some(0),
@@ -45,6 +53,9 @@ fn stem(
         peak_section_id: "drop_1".to_string(),
         register_midi_low: lo,
         register_midi_high: hi,
+        robust_register_low: lo,
+        robust_register_high: hi,
+        swing_ratio: 0.5,
         events,
     }
 }
@@ -219,6 +230,9 @@ fn mc707_8track_blueprint() -> SongBlueprint {
                 degree: 1,
                 accidental: 0,
                 quality: ChordQuality::Min7,
+                bass_degree: None,
+                bass_accidental: 0,
+                confidence: 0.95,
                 tension: 0.25,
             },
             ChordEvent {
@@ -228,6 +242,9 @@ fn mc707_8track_blueprint() -> SongBlueprint {
                 degree: 5,
                 accidental: 0,
                 quality: ChordQuality::Dom7,
+                bass_degree: None,
+                bass_accidental: 0,
+                confidence: 0.95,
                 tension: 0.74,
             },
             ChordEvent {
@@ -237,6 +254,9 @@ fn mc707_8track_blueprint() -> SongBlueprint {
                 degree: 6,
                 accidental: 0,
                 quality: ChordQuality::Maj7,
+                bass_degree: None,
+                bass_accidental: 0,
+                confidence: 0.95,
                 tension: 0.88,
             },
             ChordEvent {
@@ -246,6 +266,9 @@ fn mc707_8track_blueprint() -> SongBlueprint {
                 degree: 1,
                 accidental: 0,
                 quality: ChordQuality::Min,
+                bass_degree: None,
+                bass_accidental: 0,
+                confidence: 0.95,
                 tension: 0.20,
             },
         ],
@@ -264,7 +287,68 @@ fn mc707_8track_blueprint() -> SongBlueprint {
             harmonic_divergence: 0.65,
             melodic_mutation: 0.80,
             hardware_profile: "roland_mc707_8ch".to_string(),
+            custom_profile: None,
             track_overrides: Vec::new(),
+            directions: vec![
+                ScoreDirection {
+                    id: "demo_bass_stacc".to_string(),
+                    enabled: true,
+                    target: DirectionTarget::Track {
+                        stem_ids: vec!["bass_1".to_string()],
+                        track_index: 1,
+                    },
+                    scope: DirectionScope::WholeSong,
+                    articulation: Some(ArticulationMark::Staccato),
+                    dynamic_level: None,
+                    dynamic_contour: None,
+                    sustain_pedal: None,
+                    timing_feel: None,
+                    metric_feel: None,
+                    octave_shift: None,
+                    voicing: None,
+                    presence: None,
+                    simplice: None,
+                },
+                ScoreDirection {
+                    id: "demo_keys_drop_leg".to_string(),
+                    enabled: true,
+                    target: DirectionTarget::Track {
+                        stem_ids: vec!["keys_1".to_string()],
+                        track_index: 2,
+                    },
+                    scope: DirectionScope::Section {
+                        section_id: "drop_1".to_string(),
+                    },
+                    articulation: Some(ArticulationMark::Legato),
+                    dynamic_level: None,
+                    dynamic_contour: None,
+                    sustain_pedal: None,
+                    timing_feel: None,
+                    metric_feel: None,
+                    octave_shift: None,
+                    voicing: None,
+                    presence: None,
+                    simplice: Some(SimpliceMode::TieRepeats),
+                },
+                ScoreDirection {
+                    id: "demo_tutti_drop_cresc".to_string(),
+                    enabled: true,
+                    target: DirectionTarget::Tutti,
+                    scope: DirectionScope::Section {
+                        section_id: "drop_1".to_string(),
+                    },
+                    articulation: None,
+                    dynamic_level: None,
+                    dynamic_contour: Some(DynamicContour::Crescendo),
+                    sustain_pedal: None,
+                    timing_feel: None,
+                    metric_feel: None,
+                    octave_shift: None,
+                    voicing: None,
+                    presence: None,
+                    simplice: None,
+                },
+            ],
         },
     }
 }
@@ -275,6 +359,7 @@ fn monophonic_1track_blueprint() -> SongBlueprint {
     bp.generation_recipe.seed = 0x3310_0001;
     bp.generation_recipe.target_track_count = 1;
     bp.generation_recipe.hardware_profile = "custom".to_string();
+    bp.generation_recipe.directions.clear();
     bp
 }
 

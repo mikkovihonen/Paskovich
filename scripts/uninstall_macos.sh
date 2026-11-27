@@ -21,6 +21,7 @@ PATHS=(
     "/Library/Audio/Plug-Ins/Components/Paskovich.component"
     "/Applications/Paskovich.app"
     "/Library/Application Support/Paskovich"
+    "$HOME/Applications/Paskovich.app"
     "$HOME/Library/Audio/Plug-Ins/CLAP/Paskovich.clap"
     "$HOME/Library/Audio/Plug-Ins/VST3/Paskovich.vst3"
     "$HOME/Library/Audio/Plug-Ins/Components/Paskovich.component"
@@ -37,6 +38,7 @@ done
 
 for id in "${PKG_IDS[@]}"; do
     pkgutil --forget "$id" >/dev/null 2>&1 || true
+    pkgutil --volume "$HOME" --forget "$id" >/dev/null 2>&1 || true
 done
 
 echo "Done. If removing /Library paths installed by root, re-run with sudo."

@@ -111,11 +111,12 @@ impl AnalyzerConfig {
     /// Priority order for runtime:
     /// 1. `PASKOVICH_PYTHON` env override (`DirectPython`)
     /// 2. `PASKOVICH_ANALYZER_DIR` / `GROOVE_ANALYZER_DIR` env override (`.venv` `DirectPython` or `Uv`)
-    /// 3. User runtime: `~/Library/Application Support/Paskovich/runtime/bin/python3.14`
-    /// 4. Bundle resources runtime: `<bundle_resources>/runtime/bin/python3.14`
-    /// 5. System shared runtime: `/Library/Application Support/Paskovich/runtime/bin/python3.14`
-    /// 6. Developer workspace checkouts (`workspace_analyzer_hint` or `./python/analyzer`,
-    ///    preferring `.venv/bin/python3` when present before `uv`)
+    /// 3. When running unbundled (`bundle_resources` is `None`, e.g. `cargo test` / CLI dev),
+    ///    prefer workspace checkouts (`workspace_analyzer_hint` or `./python/analyzer`) before installed runtimes
+    /// 4. User runtime: `~/Library/Application Support/Paskovich/runtime/bin/python3.14`
+    /// 5. Bundle resources runtime: `<bundle_resources>/runtime/bin/python3.14`
+    /// 6. Developer workspace checkouts (`workspace_analyzer_hint`) for bundled dev installs
+    /// 7. System shared runtime: `/Library/Application Support/Paskovich/runtime/bin/python3.14`
     #[must_use]
     pub fn resolve_for_plugin(
         workspace_analyzer_hint: Option<&Path>,
@@ -140,45 +141,74 @@ impl AnalyzerConfig {
             }
         }
 
-        let mut packaged_python_candidates = Vec::new();
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            packaged_python_candidates.push(
+        if bundle_resources.is_none()
+            && let Some(cfg) = resolve_dev_candidates(workspace_analyzer_hint, None, &models_dir)
+        {
+            return Some(cfg);
+        }
+
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && let Some(cfg) = try_packaged_runtime(
                 home.join("Library/Application Support/Paskovich/runtime/bin/python3.14"),
-            );
+                bundle_resources,
+                &models_dir,
+            )
+        {
+            return Some(cfg);
         }
-        if let Some(res) = bundle_resources {
-            packaged_python_candidates.push(res.join("runtime/bin/python3.14"));
-        }
-        packaged_python_candidates.push(PathBuf::from(
-            "/Library/Application Support/Paskovich/runtime/bin/python3.14",
-        ));
-
-        for candidate in packaged_python_candidates {
-            if candidate.is_file() {
-                let mut cfg = Self::direct_python(candidate);
-                if cfg.ffmpeg_executable.is_none() {
-                    cfg.ffmpeg_executable = resolve_packaged_ffmpeg_from_resources(bundle_resources);
-                }
-                cfg.models_dir = models_dir;
-                return Some(cfg);
-            }
-        }
-
-        if let Some(dev_dir) = workspace_analyzer_hint
-            && let Some(cfg) =
-                resolve_workspace_analyzer_config(dev_dir, bundle_resources, models_dir.clone())
+        if let Some(res) = bundle_resources
+            && let Some(cfg) = try_packaged_runtime(
+                res.join("runtime/bin/python3.14"),
+                bundle_resources,
+                &models_dir,
+            )
         {
             return Some(cfg);
         }
 
-        let cwd_rel = PathBuf::from("python/analyzer");
-        if let Some(cfg) = resolve_workspace_analyzer_config(&cwd_rel, bundle_resources, models_dir)
+        if let Some(cfg) =
+            resolve_dev_candidates(workspace_analyzer_hint, bundle_resources, &models_dir)
         {
             return Some(cfg);
         }
 
-        None
+        try_packaged_runtime(
+            PathBuf::from("/Library/Application Support/Paskovich/runtime/bin/python3.14"),
+            bundle_resources,
+            &models_dir,
+        )
     }
+}
+
+fn try_packaged_runtime(
+    candidate: PathBuf,
+    bundle_resources: Option<&Path>,
+    models_dir: &Path,
+) -> Option<AnalyzerConfig> {
+    if !candidate.is_file() {
+        return None;
+    }
+    let mut cfg = AnalyzerConfig::direct_python(candidate);
+    if cfg.ffmpeg_executable.is_none() {
+        cfg.ffmpeg_executable = resolve_packaged_ffmpeg_from_resources(bundle_resources);
+    }
+    cfg.models_dir = models_dir.to_path_buf();
+    Some(cfg)
+}
+
+fn resolve_dev_candidates(
+    workspace_analyzer_hint: Option<&Path>,
+    bundle_resources: Option<&Path>,
+    models_dir: &Path,
+) -> Option<AnalyzerConfig> {
+    if let Some(dev_dir) = workspace_analyzer_hint
+        && let Some(cfg) =
+            resolve_workspace_analyzer_config(dev_dir, bundle_resources, models_dir.to_path_buf())
+    {
+        return Some(cfg);
+    }
+    let cwd_rel = PathBuf::from("python/analyzer");
+    resolve_workspace_analyzer_config(&cwd_rel, bundle_resources, models_dir.to_path_buf())
 }
 
 fn resolve_packaged_ffmpeg(python_executable: &Path) -> Option<PathBuf> {
@@ -236,6 +266,13 @@ fn resolve_dev_ffmpeg(
                 }
             }
         }
+    }
+    if let Some(home_ff) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join("Library/Application Support/Paskovich/runtime/bin/ffmpeg"))
+        .filter(|p| p.is_file())
+    {
+        return Some(home_ff);
     }
     for sys_cand in [
         "/Library/Application Support/Paskovich/runtime/bin/ffmpeg",

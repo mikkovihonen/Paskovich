@@ -5,7 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::Pos2;
-use groove_ir::SongBlueprint;
+use groove_ir::{
+    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DrumLayout,
+    EnergyTier, GenerationRecipe, PitchClass, PrngAlgo, RhythmicEvent, SCHEMA_VERSION, ScaleKind,
+    Section, SectionLabel, SimpliceMode, SongBlueprint, SourceMeta, Stem, StemRole, TempoMode,
+    TempoPoint, VoicingStyle,
+};
 use groove_midi::{ExportScope, export_smf_bytes, validate_smf_bytes};
 use groove_plugin::editor::{DialogHooks, GrooveUi, concert_hall_noir_visuals};
 use groove_plugin::{GrooveParams, OutputModeParam, Plugin};
@@ -143,6 +148,54 @@ impl TestHostHarness {
         );
         self.click_pos(hits[idx]);
     }
+
+    fn right_click_pos(&mut self, pos: Pos2) {
+        self.step(vec![egui::Event::PointerMoved(pos)]);
+        self.step(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        self.step(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        self.step(Vec::new());
+    }
+
+    fn wheel_at(&mut self, pos: Pos2, delta: egui::Vec2, modifiers: egui::Modifiers) {
+        self.step(vec![egui::Event::PointerMoved(pos)]);
+        self.step(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers,
+            phase: egui::TouchPhase::Move,
+        }]);
+        self.step(Vec::new());
+    }
+
+    fn drag_pos(&mut self, from: Pos2, to: Pos2) {
+        self.step(vec![egui::Event::PointerMoved(from)]);
+        self.step(vec![egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let mid = from.lerp(to, 0.5);
+        self.step(vec![egui::Event::PointerMoved(mid)]);
+        self.step(vec![egui::Event::PointerMoved(to)]);
+        self.step(vec![egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        self.step(Vec::new());
+    }
 }
 
 fn scan_shape(
@@ -198,6 +251,7 @@ fn open_score_button_loads_valid_pasko_json_and_rejects_invalid_json() {
         track_index: 0,
         midi_channel: 12,
         muted: false,
+        solo: false,
         custom_label: Some("CustomDrums".to_string()),
     }];
     fs::write(
@@ -470,6 +524,7 @@ fn async_dialog_guard_blocks_duplicate_open_and_applies_completion_on_next_frame
         track_index: 0,
         midi_channel: 11,
         muted: false,
+        solo: false,
         custom_label: Some("AsyncRack".to_string()),
     }];
     fs::write(
@@ -523,4 +578,463 @@ fn async_dialog_guard_blocks_duplicate_open_and_applies_completion_on_next_frame
     }
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn stem_energy_section(
+    id: &str,
+    label: SectionLabel,
+    start_bar: u32,
+    end_bar: u32,
+    energy_score: f64,
+    stems: &[(&str, StemRole, f64, u8, u8)],
+    scale: f64,
+) -> Section {
+    let per_stem_energy = stems
+        .iter()
+        .map(|(stem_id, _, e, _, _)| ((*stem_id).to_string(), e * scale))
+        .collect();
+    Section {
+        id: id.to_string(),
+        label,
+        start_bar,
+        end_bar,
+        energy_score,
+        energy_tier: EnergyTier::from_score(energy_score),
+        per_stem_energy,
+    }
+}
+
+fn twelve_stem_harmonic_grid() -> Vec<ChordEvent> {
+    let specs = [
+        (1, 8.0, 1, ChordQuality::Min7, 0.25),
+        (3, 8.0, 5, ChordQuality::Dom7, 0.72),
+        (5, 16.0, 6, ChordQuality::Maj7, 0.88),
+        (9, 8.0, 1, ChordQuality::Min, 0.20),
+    ];
+    specs
+        .into_iter()
+        .map(|(bar, duration_beats, degree, quality, tension)| ChordEvent {
+            bar,
+            beat: 1.0,
+            duration_beats,
+            degree,
+            accidental: 0,
+            quality,
+            bass_degree: None,
+            bass_accidental: 0,
+            confidence: 0.95,
+            tension,
+        })
+        .collect()
+}
+
+fn build_test_stem(idx: usize, id: &str, role: StemRole, energy: f64, lo: u8, hi: u8) -> Stem {
+    let beat_offset = f64::from(u8::try_from(idx % 4).unwrap_or(0)) * 0.5;
+    let events = [1u32, 3, 5, 9]
+        .into_iter()
+        .map(|bar| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let tick_in_bar = (beat_offset * 960.0).round() as u32;
+            RhythmicEvent {
+                bar,
+                beat_pos: 1.0 + beat_offset,
+                tick_in_bar,
+                subdivision_hint: groove_ir::SubdivisionKind::Sixteenth,
+                microtiming_ratio: 0.0,
+                duration_beats: 0.5,
+                velocity: 96,
+                accent_weight: 0.7,
+                voice_index: 0,
+                pitch_bend_cents: 0,
+                confidence: 0.95,
+                contour_step: Some(1),
+                pitch_register_norm: Some(0.5),
+                poly_group_id: Some(0),
+            }
+        })
+        .collect();
+    Stem {
+        id: id.to_string(),
+        role,
+        domain: role.expected_domain(),
+        overall_energy: energy,
+        energy_tier: EnergyTier::from_score(energy),
+        peak_section_id: "drop_1".to_string(),
+        register_midi_low: lo,
+        register_midi_high: hi,
+        robust_register_low: lo,
+        robust_register_high: hi,
+        swing_ratio: 0.5,
+        events,
+    }
+}
+
+fn twelve_stem_blueprint() -> SongBlueprint {
+    let roles = [
+        ("kick_1", StemRole::DrumKick, 0.85, 36, 36),
+        ("bass_1", StemRole::Bass, 0.78, 36, 55),
+        ("keys_1", StemRole::HarmonyKeys, 0.64, 48, 74),
+        ("pad_1", StemRole::HarmonyPad, 0.50, 48, 76),
+        ("guitar_1", StemRole::HarmonyGuitar, 0.58, 50, 76),
+        ("lead_1", StemRole::LeadMelody, 0.82, 60, 84),
+        ("vocal_1", StemRole::VocalMelody, 0.70, 58, 82),
+        ("other_1", StemRole::Other, 0.45, 52, 72),
+        ("other_2", StemRole::Other, 0.44, 54, 74),
+        ("other_3", StemRole::Other, 0.43, 55, 76),
+        ("other_4", StemRole::Other, 0.42, 57, 78),
+        ("other_5", StemRole::Other, 0.41, 59, 80),
+    ];
+    let sections = vec![
+        stem_energy_section("verse_1", SectionLabel::Verse, 1, 3, 0.35, &roles, 0.4),
+        stem_energy_section("pre_1", SectionLabel::PreChorus, 3, 5, 0.65, &roles, 0.7),
+        stem_energy_section("drop_1", SectionLabel::Drop, 5, 9, 0.92, &roles, 1.0),
+        stem_energy_section("outro_1", SectionLabel::Outro, 9, 11, 0.30, &roles, 0.35),
+    ];
+    let stems = roles
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (id, role, e, lo, hi))| build_test_stem(idx, id, role, e, lo, hi))
+        .collect();
+
+    SongBlueprint {
+        schema_version: SCHEMA_VERSION.to_string(),
+        source_meta: SourceMeta {
+            filename: "twelve_stem_suite.wav".to_string(),
+            sha256: "d".repeat(64),
+            duration_sec: 20.0,
+            sample_rate: 44_100,
+            detected_key: PitchClass::FSharp,
+            detected_scale: ScaleKind::Minor,
+            median_bpm: 120.0,
+            tempo_stability: 0.99,
+            integrated_lufs: Some(-10.0),
+        },
+        tempo_map: vec![TempoPoint {
+            bar: 1,
+            beat: 1.0,
+            time_sec: 0.0,
+            bpm: 120.0,
+            time_sig: [4, 4],
+        }],
+        sections,
+        harmonic_grid: twelve_stem_harmonic_grid(),
+        stems,
+        generation_recipe: GenerationRecipe {
+            prng_algo: PrngAlgo::ChaCha8,
+            seed: 0x0012_1212,
+            seed_slot: 0,
+            target_track_count: 12,
+            drum_layout: DrumLayout::ConsolidatedMc707,
+            tempo_mode: TempoMode::HostSync,
+            target_bpm: 120.0,
+            target_key: PitchClass::FSharp,
+            target_scale: ScaleKind::Minor,
+            groove_fidelity: 0.90,
+            harmonic_divergence: 0.50,
+            melodic_mutation: 0.60,
+            hardware_profile: "custom".to_string(),
+            custom_profile: None,
+            track_overrides: Vec::new(),
+            directions: Vec::new(),
+        },
+    }
+}
+
+fn assert_portamento_smf_track(arr: &groove_synth::CompiledArrangement, track_idx: usize) {
+    let smf_bytes = export_smf_bytes(arr, &ExportScope::FullSong).expect("export full smf");
+    let parsed = midly::Smf::parse(&smf_bytes).expect("parse full smf");
+    let smf_track = &parsed.tracks[track_idx];
+    let has_cc65 = smf_track.iter().any(|e| {
+        matches!(
+            e.kind,
+            midly::TrackEventKind::Midi {
+                message: midly::MidiMessage::Controller { controller, value },
+                ..
+            } if controller.as_int() == 65 && value.as_int() == 127
+        )
+    });
+    assert!(has_cc65, "SMF track must emit CC 65=127 for Portamento");
+    let has_dir_text = smf_track.iter().any(|e| match e.kind {
+        midly::TrackEventKind::Meta(midly::MetaMessage::Text(txt)) => {
+            String::from_utf8_lossy(txt).contains("Porta")
+        }
+        _ => false,
+    });
+    assert!(has_dir_text, "SMF track must embed Meta Text `Porta`");
+}
+
+#[test]
+fn score_directions_roster_controls_modal_context_menu_smf_and_resize() {
+    let tmp = temp_test_dir("score_dirs");
+    let archived_path = tmp.join("directed_score.pasko.json");
+    let archive_target = archived_path.clone();
+
+    let params = Plugin::create().params_arc();
+    params
+        .load_analyzed_blueprint(golden_blueprint())
+        .expect("load golden blueprint");
+
+    let mut h = TestHostHarness::new(
+        Arc::clone(&params),
+        DialogHooks::from_sync(|| None, || None, move || Some(archive_target.clone())),
+    );
+    assert!(!h.text_centers("Score Cues...", true).is_empty());
+    assert_eq!(h.text_centers("Art: Auto", true).len(), 4);
+
+    // 1. Whole-song articulation via Orchestra Roster ComboBox (track 1 = Bass -> Portamento).
+    h.click_text_nth("Art: Auto", true, 1);
+    h.click_text_nth("Portamento", true, 0);
+    let snap = params.ui_snapshot().expect("snapshot after Portamento");
+    assert_eq!(snap.recipe.directions.len(), 1);
+    assert_eq!(
+        snap.recipe.directions[0].target,
+        DirectionTarget::Track {
+            stem_ids: vec!["bass_1".to_string()],
+            track_index: 1,
+        }
+    );
+    assert_eq!(snap.recipe.directions[0].scope, DirectionScope::WholeSong);
+    assert_eq!(
+        snap.recipe.directions[0].articulation,
+        Some(ArticulationMark::Portamento)
+    );
+    assert!(!h.text_centers("Score Cues (1)", true).is_empty());
+    assert!(!h.text_centers("Cue (1)", true).is_empty());
+
+    // Verify exported SMF embeds CC 65 (Portamento) + MetaMessage::Text direction cue on Bass track.
+    let arr = snap.arrangement.expect("arrangement with portamento");
+    assert_portamento_smf_track(&arr, 2);
+
+    // 2. Right-click matrix clip `Lead_Melody (2)` in Drop_1 -> apply Simplice (Tie Repeats).
+    let lead_clip_pos = h.text_centers("Lead_Melody (2)", true)[0];
+    h.right_click_pos(lead_clip_pos);
+    assert!(
+        !h.text_centers("Simplice (Tie Repeats)", true).is_empty(),
+        "right-click context menu must expose Simplice (Tie Repeats)"
+    );
+    h.click_text_nth("Simplice (Tie Repeats)", true, 0);
+    let snap_simp = params.ui_snapshot().expect("snapshot after Simplice");
+    assert!(snap_simp.recipe.directions.iter().any(|d| {
+        d.scope
+            == DirectionScope::Section {
+                section_id: "drop_1".to_string(),
+            }
+            && d.target
+                == DirectionTarget::Track {
+                    stem_ids: vec!["lead_1".to_string()],
+                    track_index: 3,
+                }
+            && d.simplice == Some(SimpliceMode::TieRepeats)
+    }));
+    assert!(
+        !h.text_centers("Simplice", true).is_empty(),
+        "matrix clip must render `Simplice` badge pill"
+    );
+
+    // 3. Left-click matrix clip `Harmony_Pad (3)` in Verse_1 -> edit in Conductor's Score modal & Apply.
+    let pad_clip_pos = h.text_centers("Harmony_Pad (3)", true)[0];
+    h.click_pos(pad_clip_pos);
+    h.step(Vec::new());
+    assert!(
+        !h.text_centers("CONDUCTOR'S SCORE DIRECTIONS", true)
+            .is_empty(),
+        "clicking clip must open Conductor's Score modal"
+    );
+    h.click_text_nth("Simplice (Tie Rapid Repeats)", true, 0);
+    h.click_text_nth("Apply Cue", true, 0);
+    assert!(
+        h.text_centers("CONDUCTOR'S SCORE DIRECTIONS", true)
+            .is_empty(),
+        "Apply Cue must close Conductor's Score modal"
+    );
+    let snap_modal = params.ui_snapshot().expect("snapshot after modal apply");
+    assert_eq!(snap_modal.recipe.directions.len(), 3);
+    assert_right_click_voicing(&mut h, &params);
+    assert_archive_open_and_resize_pruning(&mut h, &params, &archived_path);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn assert_right_click_voicing(h: &mut TestHostHarness, params: &Arc<GrooveParams>) {
+    let pad_clip_pos = h.text_centers("Harmony_Pad (", false)[0];
+    h.right_click_pos(pad_clip_pos);
+    h.click_text_nth("Voicing", true, 0);
+    h.step(Vec::new());
+    h.click_text_nth("Power 5ths", true, 0);
+    let snap = params.ui_snapshot().expect("snapshot after Voicing edit");
+    assert_eq!(snap.recipe.directions.len(), 3);
+    assert!(
+        snap.recipe
+            .directions
+            .iter()
+            .any(|d| d.voicing == Some(VoicingStyle::PowerFifths)),
+        "right-click Voicing -> Power 5ths must update clip rule"
+    );
+}
+
+fn assert_archive_open_and_resize_pruning(
+    h: &mut TestHostHarness,
+    params: &Arc<GrooveParams>,
+    archived_path: &std::path::Path,
+) {
+    let snap_modal = params.ui_snapshot().expect("snapshot after modal apply");
+
+    // 4. Archive Score -> reload via Open Score in a fresh Plugin harness -> byte-identical SMF.
+    h.click_text_nth("Archive Score", true, 0);
+    assert!(archived_path.is_file());
+    let reloaded_json = fs::read_to_string(archived_path).expect("read archived score");
+    let reloaded_bp = SongBlueprint::from_json_str(&reloaded_json).expect("valid archived score");
+    assert_eq!(reloaded_bp.generation_recipe.directions.len(), 3);
+
+    let before_bytes = export_smf_bytes(
+        &snap_modal.arrangement.expect("arr before"),
+        &ExportScope::FullSong,
+    )
+    .expect("smf before");
+
+    let open_path = archived_path.to_path_buf();
+    let params2 = Plugin::create().params_arc();
+    let mut h2 = TestHostHarness::new(
+        Arc::clone(&params2),
+        DialogHooks::from_sync(|| None, move || Some(open_path.clone()), || None),
+    );
+    h2.click_text_nth("Open Score", true, 0);
+    let snap2 = params2.ui_snapshot().expect("reloaded snapshot");
+    assert_eq!(snap2.recipe.directions, snap_modal.recipe.directions);
+    let after_bytes = export_smf_bytes(
+        &snap2.arrangement.expect("arr after"),
+        &ExportScope::FullSong,
+    )
+    .expect("smf after");
+    assert_eq!(before_bytes, after_bytes);
+
+    // 5. Orchestra Resize (8 -> 3 merges pad_1 + lead_1 while leaving bass_1 untouched):
+    //    Bass keeps Portamento; merged Harmony_Pad + Lead_Melody directions are permanently pruned.
+    let resized_arr = params
+        .update_recipe_and_recompile(|r, _| r.target_track_count = 3)
+        .expect("resize 8 -> 3");
+    assert_eq!(resized_arr.tracks.len(), 3);
+    let snap_resized = params.ui_snapshot().expect("snapshot after resize");
+    assert_eq!(snap_resized.recipe.directions.len(), 1);
+    assert_eq!(
+        snap_resized.recipe.directions[0].articulation,
+        Some(ArticulationMark::Portamento)
+    );
+    let restored_arr = params
+        .update_recipe_and_recompile(|r, _| r.target_track_count = 8)
+        .expect("resize 3 -> 8");
+    assert_eq!(restored_arr.tracks.len(), 4);
+    assert_eq!(
+        params.ui_snapshot().expect("snap").recipe.directions.len(),
+        1,
+        "lost directions on merged tracks must stay pruned after resizing back up"
+    );
+}
+
+#[test]
+fn movements_matrix_zoom_scroll_all_16_tracks_and_clip_drag() {
+    let params = Plugin::create().params_arc();
+    params
+        .load_blueprint_and_compile(twelve_stem_blueprint(), Vec::new(), true)
+        .expect("load 12-stem blueprint");
+
+    let mut h = TestHostHarness::new(Arc::clone(&params), DialogHooks::default());
+    let arr = params.latest_arrangement().expect("12-track arrangement");
+    assert_eq!(arr.tracks.len(), 12);
+    let last_track_clip_prefix = format!("{} (", arr.tracks[11].role_label);
+
+    // 1. Vertical scroll in Movements & Dynamics reveals tracks beyond row 8 (no .min(8) cap).
+    let top_clip_pos = h.text_centers("Drums_Kit (", false)[0];
+    h.wheel_at(
+        top_clip_pos,
+        egui::vec2(0.0, -450.0),
+        egui::Modifiers::NONE,
+    );
+    assert!(
+        !h.text_centers(&last_track_clip_prefix, false).is_empty(),
+        "vertical scrolling must reveal track 12 `{last_track_clip_prefix}` inside matrix"
+    );
+
+    // 2. Zoom controls (`+` / `Fit`) widen headers/clips & horizontal scroll shifts Drop_1 left.
+    assert!(!h.text_centers("1.0x", true).is_empty());
+    let pre_x0 = h.text_centers("PreChorus_1", true)[0].x;
+    let drop_x0 = h.text_centers("Drop_1", true)[0].x;
+    h.click_text_nth("+", true, 0);
+    h.click_text_nth("+", true, 0);
+    assert!(
+        h.text_centers("1.0x", true).is_empty(),
+        "clicking + must update timeline zoom above 1.0x"
+    );
+    let pre_x_zoomed = h.text_centers("PreChorus_1", true)[0].x;
+    let drop_x_zoomed = h.text_centers("Drop_1", true)[0].x;
+    assert!(
+        (drop_x_zoomed - pre_x_zoomed) > (drop_x0 - pre_x0) + 10.0,
+        "zooming in must widen horizontal distance between PreChorus_1 and Drop_1"
+    );
+
+    let matrix_mid = h.text_centers("Drop_1", true)[0] + egui::vec2(0.0, 40.0);
+    h.wheel_at(matrix_mid, egui::vec2(-260.0, 0.0), egui::Modifiers::NONE);
+    let drop_x_scrolled = h.text_centers("Drop_1", true)[0].x;
+    assert!(
+        drop_x_scrolled < drop_x_zoomed - 5.0,
+        "horizontal scroll must move zoomed timeline left ({drop_x_scrolled} vs {drop_x_zoomed})"
+    );
+
+    h.click_text_nth("Fit", true, 0);
+    assert!(
+        !h.text_centers("1.0x", true).is_empty(),
+        "Fit must reset zoom back to 1.0x"
+    );
+    assert!(!h.text_centers("Outro_1", true).is_empty());
+
+    assert_zoom_gestures_and_minus(&mut h, &last_track_clip_prefix);
+
+    // 3. Dragging a scrolled-to clip initiates `.mid` drag (not swallowed by ScrollArea).
+    assert_eq!(h.ui.status_override(), None);
+    let drag_start = h.text_centers(&last_track_clip_prefix, false)[0];
+    h.drag_pos(drag_start, drag_start + egui::vec2(26.0, 0.0));
+    assert!(
+        h.ui.status_override().is_some(),
+        "dragging a clip must reach trigger_drag_midi instead of ScrollArea drag"
+    );
+}
+
+fn assert_zoom_gestures_and_minus(h: &mut TestHostHarness, last_track_clip_prefix: &str) {
+    assert!((h.ui.timeline_zoom() - 1.0).abs() < 1e-4);
+    let gesture_hover = h.text_centers(last_track_clip_prefix, false)[0];
+    let cmd_mods = egui::Modifiers {
+        command: true,
+        mac_cmd: true,
+        ..egui::Modifiers::NONE
+    };
+    h.wheel_at(gesture_hover, egui::vec2(0.0, 120.0), cmd_mods);
+    let zoom_after_cmd = h.ui.timeline_zoom();
+    assert!(
+        zoom_after_cmd > 1.05,
+        "Cmd+Scroll over scrollable 12-track matrix must zoom above 1.0x (got {zoom_after_cmd})"
+    );
+    assert!(
+        !h.text_centers(last_track_clip_prefix, false).is_empty(),
+        "Cmd+Scroll must not scroll tracks vertically off-screen"
+    );
+
+    h.step(vec![egui::Event::PointerMoved(gesture_hover)]);
+    h.step(vec![egui::Event::Zoom(1.25)]);
+    h.step(Vec::new());
+    let zoom_after_pinch = h.ui.timeline_zoom();
+    assert!(
+        zoom_after_pinch > zoom_after_cmd + 0.05,
+        "trackpad pinch Event::Zoom must zoom further ({zoom_after_pinch} vs {zoom_after_cmd})"
+    );
+
+    h.click_text_nth("-", true, 0);
+    let zoom_after_minus = h.ui.timeline_zoom();
+    assert!(
+        zoom_after_minus < zoom_after_pinch - 0.05,
+        "clicking `-` must zoom timeline back out ({zoom_after_minus} vs {zoom_after_pinch})"
+    );
+
+    h.click_text_nth("Fit", true, 0);
+    assert!((h.ui.timeline_zoom() - 1.0).abs() < 1e-4);
+    assert!(!h.text_centers("1.0x", true).is_empty());
 }

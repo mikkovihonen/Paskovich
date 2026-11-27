@@ -9,9 +9,12 @@ pub use codec::{
     GBIR_MAGIC, GBIR_VERSION, decode_gbir, encode_gbir, sha256_hex,
 };
 pub use model::{
-    ChordEvent, ChordQuality, DrumLayout, EnergyTier, GenerationRecipe, HardwareChannelDefault,
-    HardwareProfile, PersistedPluginState, PitchClass, PrngAlgo, RhythmicEvent, SCHEMA_VERSION,
-    ScaleKind, Section, SectionLabel, SongBlueprint, SourceMeta, Stem, StemDomain, StemRole,
-    TempoMode, TempoPoint, TrackOverride, TrackRouteConfig,
+    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DrumLayout,
+    DynamicContour, DynamicLevel, EnergyTier, GenerationRecipe, HardwareChannelDefault,
+    HardwareProfile, MetricFeel, OctaveShift, PedalMode, PersistedPluginState, PitchClass,
+    PresenceRole, PrngAlgo, RhythmicEvent, SCHEMA_VERSION, ScaleKind, ScoreDirection, Section,
+    SectionLabel, SimpliceMode, SongBlueprint, SourceMeta, Stem, StemDomain, StemRole,
+    SubdivisionKind, TempoMode, TempoPoint, TimingFeel, TrackOverride, TrackRouteConfig,
+    VoicingStyle,
 };
 pub use validation::IrError;

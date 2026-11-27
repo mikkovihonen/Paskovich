@@ -2,6 +2,7 @@
 //! `BackgroundTask` arrangement compiler, `GBIR` state persistence, and lock-free
 //! host MIDI + live `CoreMIDI` output).
 
+pub mod directions_ui;
 pub mod editor;
 mod emblem;
 pub mod params;
@@ -10,9 +11,11 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use groove_ir::{PersistedPluginState, TrackOverride, decode_gbir, encode_gbir};
+use groove_ir::{PersistedPluginState, decode_gbir, encode_gbir};
 use groove_midi::{ActiveNoteTracker, CoreMidiSender, MidiClockGenerator};
-use groove_synth::{CompiledArrangement, CompiledTempoPoint, MidiEventKind, PPQN, compile_arrangement};
+use groove_synth::{
+    CompiledArrangement, MidiEventKind, PPQN, compile_arrangement, prune_directions_for_blueprint,
+};
 use truce::prelude::*;
 
 pub use crate::params::{
@@ -42,19 +45,16 @@ impl BackgroundTask for CompileArrangementTask {
             };
 
             let mut updated_recipe = params.apply_params_to_recipe(&blueprint.generation_recipe);
-            updated_recipe.track_overrides = host
-                .track_routing
-                .iter()
-                .map(|r| TrackOverride {
-                    track_index: r.track_index,
-                    midi_channel: r.midi_channel,
-                    muted: r.muted,
-                    custom_label: r.custom_label.clone(),
-                })
-                .collect();
+            let layout_changed = updated_recipe.target_track_count
+                != blueprint.generation_recipe.target_track_count
+                || updated_recipe.drum_layout != blueprint.generation_recipe.drum_layout;
+            updated_recipe.track_overrides = params::overrides_from_routing(&host.track_routing);
 
-            blueprint.generation_recipe = updated_recipe.clone();
-            host.recipe = updated_recipe;
+            blueprint.generation_recipe = updated_recipe;
+            if layout_changed {
+                prune_directions_for_blueprint(blueprint);
+            }
+            host.recipe = blueprint.generation_recipe.clone();
 
             let Ok(compiled) = compile_arrangement(blueprint, &host.track_routing) else {
                 params.shared.drain_retired();
@@ -84,6 +84,10 @@ pub struct GrooveDspState {
     snapshot_generation: u64,
     last_scheduled_key: Option<ParamRecipeKey>,
     active_notes: ActiveNoteTracker,
+    active_pedal_channels: u16,
+    active_porta_channels: u16,
+    active_expr_channels: u16,
+    active_pitch_bend_channels: u16,
     clock_gen: MidiClockGenerator,
     coremidi_sender: Option<CoreMidiSender>,
     was_playing: bool,
@@ -108,7 +112,11 @@ impl GrooveDspState {
         sample_rate_hz: f64,
         coremidi_started: &Cell<bool>,
     ) {
-        if self.active_notes.is_empty() {
+        let has_controllers = self.active_pedal_channels != 0
+            || self.active_porta_channels != 0
+            || self.active_expr_channels != 0
+            || self.active_pitch_bend_channels != 0;
+        if self.active_notes.is_empty() && !has_controllers {
             return;
         }
         let sender = self.coremidi_sender.as_ref();
@@ -125,6 +133,58 @@ impl GrooveDspState {
                 ));
             }
         });
+        if has_controllers {
+            for ch in 0..16u8 {
+                let bit = 1u16 << ch;
+                if (self.active_pedal_channels & bit) != 0 && emit_host {
+                    output_events.push(Event::new(
+                        0,
+                        EventBody::ControlChange {
+                            group: 0,
+                            channel: ch,
+                            cc: 64,
+                            value: 0,
+                        },
+                    ));
+                }
+                if (self.active_porta_channels & bit) != 0 && emit_host {
+                    output_events.push(Event::new(
+                        0,
+                        EventBody::ControlChange {
+                            group: 0,
+                            channel: ch,
+                            cc: 65,
+                            value: 0,
+                        },
+                    ));
+                }
+                if (self.active_expr_channels & bit) != 0 && emit_host {
+                    output_events.push(Event::new(
+                        0,
+                        EventBody::ControlChange {
+                            group: 0,
+                            channel: ch,
+                            cc: 11,
+                            value: 127,
+                        },
+                    ));
+                }
+                if (self.active_pitch_bend_channels & bit) != 0 && emit_host {
+                    output_events.push(Event::new(
+                        0,
+                        EventBody::PitchBend {
+                            group: 0,
+                            channel: ch,
+                            value: 8192,
+                        },
+                    ));
+                }
+            }
+            self.active_pedal_channels = 0;
+            self.active_porta_channels = 0;
+            self.active_expr_channels = 0;
+            self.active_pitch_bend_channels = 0;
+        }
         if emit_coremidi && let Some(s) = sender {
             if !coremidi_started.get() {
                 s.begin_block(sample_rate_hz);
@@ -170,6 +230,10 @@ impl PluginLogic for PaskovichPlugin {
 
     fn reset(state: &mut Self::DspState, params: &Self::Params, _config: &AudioConfig) {
         state.active_notes = ActiveNoteTracker::new();
+        state.active_pedal_channels = 0;
+        state.active_porta_channels = 0;
+        state.active_expr_channels = 0;
+        state.active_pitch_bend_channels = 0;
         state.clock_gen.reset();
         state.was_playing = false;
         state.last_block_end_tick_fp = 0.0;
@@ -306,13 +370,12 @@ impl PluginLogic for PaskovichPlugin {
                 let host_jumped = !state.was_playing
                     || (host_start_tick_fp - state.expected_host_tick_fp).abs() > 8.0;
                 if host_jumped {
-                    state.source_tick_fp = host_start_tick_fp;
+                    let host_pos_sec = (context.transport.position_beats.max(0.0) * 60.0) / host_bpm;
+                    state.source_tick_fp = arr.source_tick_at_sec(host_pos_sec);
                 }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let cur_tick = state.source_tick_fp.max(0.0).floor() as u64;
-                let source_bpm = bpm_at_tick(&arr.tempo_events, cur_tick, host_bpm);
-                let end_fp = state.source_tick_fp + block_seconds * (source_bpm / 60.0) * ppqn_f;
                 let start_fp = state.source_tick_fp;
+                let sec_start = arr.source_sec_at_tick(start_fp);
+                let end_fp = arr.source_tick_at_sec(sec_start + block_seconds);
                 state.source_tick_fp = end_fp;
                 state.expected_host_tick_fp = host_end_tick_fp;
                 (start_fp, end_fp)
@@ -437,7 +500,27 @@ impl PluginLogic for PaskovichPlugin {
                             s.note_off(sample_offset, ev.channel, note, velocity);
                         }
                     }
-                    MidiEventKind::EnergyCc { cc, value } => {
+                    MidiEventKind::ControlChange { cc, value } => {
+                        let bit = 1u16 << (ev.channel & 0x0F);
+                        if cc == 64 {
+                            if value > 0 {
+                                state.active_pedal_channels |= bit;
+                            } else {
+                                state.active_pedal_channels &= !bit;
+                            }
+                        } else if cc == 65 {
+                            if value > 0 {
+                                state.active_porta_channels |= bit;
+                            } else {
+                                state.active_porta_channels &= !bit;
+                            }
+                        } else if cc == 11 {
+                            if value < 127 {
+                                state.active_expr_channels |= bit;
+                            } else {
+                                state.active_expr_channels &= !bit;
+                            }
+                        }
                         if emit_host {
                             context.output_events.push(Event::new(
                                 sample_offset,
@@ -455,6 +538,31 @@ impl PluginLogic for PaskovichPlugin {
                                 coremidi_started.set(true);
                             }
                             s.control_change(sample_offset, ev.channel, cc, value);
+                        }
+                    }
+                    MidiEventKind::PitchBend { value } => {
+                        let bit = 1u16 << (ev.channel & 0x0F);
+                        if value == 8192 {
+                            state.active_pitch_bend_channels &= !bit;
+                        } else {
+                            state.active_pitch_bend_channels |= bit;
+                        }
+                        if emit_host {
+                            context.output_events.push(Event::new(
+                                sample_offset,
+                                EventBody::PitchBend {
+                                    group: 0,
+                                    channel: ev.channel,
+                                    value,
+                                },
+                            ));
+                        }
+                        if emit_coremidi && let Some(ref s) = state.coremidi_sender {
+                            if !coremidi_started.get() {
+                                s.begin_block(sample_rate);
+                                coremidi_started.set(true);
+                            }
+                            s.pitch_bend(sample_offset, ev.channel, value);
                         }
                     }
                 }
@@ -512,16 +620,8 @@ impl PluginLogic for PaskovichPlugin {
         if let Some(ref bp) = persisted.blueprint {
             let mut effective_bp = bp.clone();
             effective_bp.generation_recipe = params.apply_params_to_recipe(&bp.generation_recipe);
-            effective_bp.generation_recipe.track_overrides = persisted
-                .track_routing
-                .iter()
-                .map(|r| TrackOverride {
-                    track_index: r.track_index,
-                    midi_channel: r.midi_channel,
-                    muted: r.muted,
-                    custom_label: r.custom_label.clone(),
-                })
-                .collect();
+            effective_bp.generation_recipe.track_overrides =
+                params::overrides_from_routing(&persisted.track_routing);
 
             if let Ok(arr) = compile_arrangement(&effective_bp, &persisted.track_routing) {
                 compiled_arc = Some(Arc::new(arr));
@@ -562,19 +662,6 @@ impl PluginLogic for PaskovichPlugin {
     fn editor(params: Arc<Self::Params>) -> Box<dyn Editor> {
         crate::editor::GrooveEditor::build(params)
     }
-}
-
-#[inline]
-fn bpm_at_tick(tempo_events: &[CompiledTempoPoint], tick: u64, fallback_bpm: f64) -> f64 {
-    let mut active = fallback_bpm;
-    for tp in tempo_events {
-        if tp.tick <= tick {
-            active = tp.bpm;
-        } else {
-            break;
-        }
-    }
-    active.clamp(20.0, 400.0)
 }
 
 truce::plugin! {

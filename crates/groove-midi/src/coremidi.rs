@@ -242,6 +242,12 @@ pub enum CoreMidiCommand {
         cc: u8,
         value: u8,
     },
+    /// Sample-offset 14-bit Pitch Bend (`0xEn`, `8192` center).
+    PitchBend {
+        sample_offset: u32,
+        channel: u8,
+        value: u16,
+    },
     /// System Real-Time MIDI Clock (`0xF8`) at 24 PPQN.
     ClockTick { sample_offset: u32 },
     /// System Real-Time Transport Start (`0xFA`), Continue (`0xFB`), or Stop (`0xFC`).
@@ -274,6 +280,7 @@ struct SharedState {
     port_target: Mutex<CoreMidiPortTarget>,
     port_epoch: AtomicU64,
     shutdown: AtomicBool,
+    panic_epoch: AtomicU64,
     dropped_commands: AtomicUsize,
     sent_messages: AtomicU64,
     sent_clock_ticks: AtomicU64,
@@ -337,6 +344,15 @@ impl CoreMidiSender {
     }
 
     #[inline]
+    pub fn pitch_bend(&self, sample_offset: u32, channel: u8, value: u16) {
+        self.push(CoreMidiCommand::PitchBend {
+            sample_offset,
+            channel: channel & 0x0F,
+            value: value.min(16_383),
+        });
+    }
+
+    #[inline]
     pub fn clock_tick(&self, sample_offset: u32) {
         self.push(CoreMidiCommand::ClockTick { sample_offset });
     }
@@ -351,6 +367,7 @@ impl CoreMidiSender {
 
     #[inline]
     pub fn panic_all_notes_off(&self) {
+        self.shared.panic_epoch.fetch_add(1, Ordering::Release);
         self.push(CoreMidiCommand::PanicAllNotesOff);
     }
 
@@ -413,6 +430,7 @@ impl CoreMidiEngine {
             port_target: Mutex::new(CoreMidiPortTarget::VirtualDefault),
             port_epoch: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
+            panic_epoch: AtomicU64::new(0),
             dropped_commands: AtomicUsize::new(0),
             sent_messages: AtomicU64::new(0),
             sent_clock_ticks: AtomicU64::new(0),
@@ -611,23 +629,39 @@ fn emit_wire(conn: Option<&mut MidiOutputConnection>, shared: &SharedState, byte
     shared.sent_messages.fetch_add(1, Ordering::Relaxed);
 }
 
-fn flush_panic(
-    tracker: &mut ActiveNoteTracker,
-    mut conn: Option<&mut MidiOutputConnection>,
-    shared: &SharedState,
-) {
+fn flush_panic(st: &mut DispatchState, shared: &SharedState) {
     let mut had_channels = [false; 16];
+    let tracker = &mut st.tracker;
+    let conn = &mut st.conn;
     tracker.drain_all(|ch, pitch| {
         had_channels[ch as usize] = true;
-        emit_wire(conn.as_deref_mut(), shared, &[0x80 | (ch & 0x0F), pitch & 0x7F, 0]);
+        emit_wire(conn.as_mut(), shared, &[0x80 | (ch & 0x0F), pitch & 0x7F, 0]);
     });
     for (ch, had_active) in had_channels.into_iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let ch_u8 = (ch as u8) & 0x0F;
+        let bit = 1u16 << ch_u8;
+        let status = 0xB0 | ch_u8;
+        if (st.pedal_channels & bit) != 0 {
+            emit_wire(conn.as_mut(), shared, &[status, 64, 0]);
+        }
+        if (st.porta_channels & bit) != 0 {
+            emit_wire(conn.as_mut(), shared, &[status, 65, 0]);
+        }
+        if (st.expr_channels & bit) != 0 {
+            emit_wire(conn.as_mut(), shared, &[status, 11, 127]);
+        }
+        if (st.pitch_bent_channels & bit) != 0 {
+            emit_wire(conn.as_mut(), shared, &[0xE0 | ch_u8, 0x00, 0x40]);
+        }
         if had_active {
-            #[allow(clippy::cast_possible_truncation)]
-            let status = 0xB0 | ((ch as u8) & 0x0F);
-            emit_wire(conn.as_deref_mut(), shared, &[status, 123, 0]);
+            emit_wire(conn.as_mut(), shared, &[status, 123, 0]);
         }
     }
+    st.pedal_channels = 0;
+    st.porta_channels = 0;
+    st.expr_channels = 0;
+    st.pitch_bent_channels = 0;
     shared.active_notes_count.store(0, Ordering::Relaxed);
     shared.panic_flushes.fetch_add(1, Ordering::Relaxed);
 }
@@ -635,9 +669,57 @@ fn flush_panic(
 struct DispatchState {
     conn: Option<MidiOutputConnection>,
     tracker: ActiveNoteTracker,
+    pedal_channels: u16,
+    porta_channels: u16,
+    expr_channels: u16,
+    pitch_bent_channels: u16,
+    seen_panic_epoch: u64,
     sample_rate_millihz: u32,
     block_base_ticks: u64,
     timebase: Timebase,
+}
+
+fn update_controller_masks(st: &mut DispatchState, channel: u8, cc: u8, value: u8) {
+    let bit = 1u16 << (channel & 0x0F);
+    let val7 = value & 0x7F;
+    let set = val7 > 0;
+    if cc == 64 {
+        if set {
+            st.pedal_channels |= bit;
+        } else {
+            st.pedal_channels &= !bit;
+        }
+    } else if cc == 65 {
+        if set {
+            st.porta_channels |= bit;
+        } else {
+            st.porta_channels &= !bit;
+        }
+    } else if cc == 11 {
+        if val7 < 127 {
+            st.expr_channels |= bit;
+        } else {
+            st.expr_channels &= !bit;
+        }
+    }
+}
+
+#[inline]
+fn dispatch_pitch_bend(shared: &SharedState, st: &mut DispatchState, channel: u8, value: u16) {
+    let ch = channel & 0x0F;
+    let raw = value.min(16_383);
+    let bit = 1u16 << ch;
+    if raw == 8192 {
+        st.pitch_bent_channels &= !bit;
+    } else {
+        st.pitch_bent_channels |= bit;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    emit_wire(
+        st.conn.as_mut(),
+        shared,
+        &[0xE0 | ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8],
+    );
 }
 
 fn dispatch_one_command(shared: &SharedState, st: &mut DispatchState, cmd: CoreMidiCommand) {
@@ -649,7 +731,8 @@ fn dispatch_one_command(shared: &SharedState, st: &mut DispatchState, cmd: CoreM
             st.block_base_ticks = Timebase::now_ticks();
         }
         CoreMidiCommand::PanicAllNotesOff => {
-            flush_panic(&mut st.tracker, st.conn.as_mut(), shared);
+            st.seen_panic_epoch = shared.panic_epoch.load(Ordering::Acquire);
+            flush_panic(st, shared);
         }
         CoreMidiCommand::NoteOn {
             sample_offset,
@@ -657,12 +740,9 @@ fn dispatch_one_command(shared: &SharedState, st: &mut DispatchState, cmd: CoreM
             note,
             velocity,
         } => {
-            wait_for_offset(
-                &st.timebase,
-                st.block_base_ticks,
-                sample_offset,
-                st.sample_rate_millihz,
-            );
+            if !wait_for_offset(shared, st, sample_offset) {
+                return;
+            }
             st.tracker.note_on(channel, note);
             shared
                 .active_notes_count
@@ -679,12 +759,9 @@ fn dispatch_one_command(shared: &SharedState, st: &mut DispatchState, cmd: CoreM
             note,
             velocity,
         } => {
-            wait_for_offset(
-                &st.timebase,
-                st.block_base_ticks,
-                sample_offset,
-                st.sample_rate_millihz,
-            );
+            if !wait_for_offset(shared, st, sample_offset) {
+                return;
+            }
             st.tracker.note_off(channel, note);
             shared
                 .active_notes_count
@@ -701,25 +778,29 @@ fn dispatch_one_command(shared: &SharedState, st: &mut DispatchState, cmd: CoreM
             cc,
             value,
         } => {
-            wait_for_offset(
-                &st.timebase,
-                st.block_base_ticks,
-                sample_offset,
-                st.sample_rate_millihz,
-            );
-            emit_wire(
-                st.conn.as_mut(),
-                shared,
-                &[0xB0 | (channel & 0x0F), cc & 0x7F, value & 0x7F],
-            );
+            if !wait_for_offset(shared, st, sample_offset) {
+                return;
+            }
+            let ch = channel & 0x0F;
+            let cc_num = cc & 0x7F;
+            let val = value & 0x7F;
+            update_controller_masks(st, ch, cc_num, val);
+            emit_wire(st.conn.as_mut(), shared, &[0xB0 | ch, cc_num, val]);
+        }
+        CoreMidiCommand::PitchBend {
+            sample_offset,
+            channel,
+            value,
+        } => {
+            if !wait_for_offset(shared, st, sample_offset) {
+                return;
+            }
+            dispatch_pitch_bend(shared, st, channel, value);
         }
         CoreMidiCommand::ClockTick { sample_offset } => {
-            wait_for_offset(
-                &st.timebase,
-                st.block_base_ticks,
-                sample_offset,
-                st.sample_rate_millihz,
-            );
+            if !wait_for_offset(shared, st, sample_offset) {
+                return;
+            }
             emit_wire(st.conn.as_mut(), shared, &[0xF8]);
             shared.sent_clock_ticks.fetch_add(1, Ordering::Relaxed);
         }
@@ -727,12 +808,9 @@ fn dispatch_one_command(shared: &SharedState, st: &mut DispatchState, cmd: CoreM
             sample_offset,
             status,
         } => {
-            wait_for_offset(
-                &st.timebase,
-                st.block_base_ticks,
-                sample_offset,
-                st.sample_rate_millihz,
-            );
+            if !wait_for_offset(shared, st, sample_offset) {
+                return;
+            }
             emit_wire(st.conn.as_mut(), shared, &[status]);
         }
     }
@@ -742,6 +820,11 @@ fn dispatcher_loop(shared: &SharedState, virtual_name: &str, enable_coremidi: bo
     let mut st = DispatchState {
         conn: None,
         tracker: ActiveNoteTracker::new(),
+        pedal_channels: 0,
+        porta_channels: 0,
+        expr_channels: 0,
+        pitch_bent_channels: 0,
+        seen_panic_epoch: shared.panic_epoch.load(Ordering::Acquire),
         sample_rate_millihz: 48_000_000,
         block_base_ticks: Timebase::now_ticks(),
         timebase: Timebase::current(),
@@ -757,8 +840,10 @@ fn dispatcher_loop(shared: &SharedState, virtual_name: &str, enable_coremidi: bo
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
-                if let Some(mut old_conn) = st.conn.take() {
-                    flush_panic(&mut st.tracker, Some(&mut old_conn), shared);
+                if let Some(old_conn) = st.conn.take() {
+                    st.conn = Some(old_conn);
+                    flush_panic(&mut st, shared);
+                    st.conn = None;
                 }
                 let (new_conn, resolved_name) = open_connection(&target, virtual_name);
                 st.conn = new_conn;
@@ -776,7 +861,7 @@ fn dispatcher_loop(shared: &SharedState, virtual_name: &str, enable_coremidi: bo
         }
 
         if shared.shutdown.load(Ordering::Acquire) {
-            flush_panic(&mut st.tracker, st.conn.as_mut(), shared);
+            flush_panic(&mut st, shared);
             break;
         }
 
@@ -787,19 +872,27 @@ fn dispatcher_loop(shared: &SharedState, virtual_name: &str, enable_coremidi: bo
 }
 
 #[inline]
-fn wait_for_offset(
-    timebase: &Timebase,
-    block_base_ticks: u64,
-    sample_offset: u32,
-    sample_rate_millihz: u32,
-) {
+fn wait_for_offset(shared: &SharedState, st: &mut DispatchState, sample_offset: u32) -> bool {
+    const STEP_NS: u64 = 15_000_000;
     if sample_offset == 0 {
-        return;
+        return true;
     }
-    // Cap sleep per event at 40ms to prevent stalling shutdown or catching up across paused blocks.
     let offset_ns = (u128::from(sample_offset) * 1_000_000_000_000u128)
-        / u128::from(sample_rate_millihz.max(1));
-    let capped_ns = u64::try_from(offset_ns).unwrap_or(40_000_000).min(40_000_000);
-    let deadline = block_base_ticks.saturating_add(timebase.ns_to_mach_ticks(capped_ns));
-    Timebase::sleep_until_mach_ticks(deadline);
+        / u128::from(st.sample_rate_millihz.max(1));
+    let total_ns = u64::try_from(offset_ns).unwrap_or(500_000_000).min(500_000_000);
+
+    let mut waited_ns = 0u64;
+    while waited_ns < total_ns {
+        if shared.shutdown.load(Ordering::Acquire)
+            || shared.panic_epoch.load(Ordering::Acquire) != st.seen_panic_epoch
+        {
+            return false;
+        }
+        let next_ns = total_ns.min(waited_ns.saturating_add(STEP_NS));
+        let deadline = st.block_base_ticks.saturating_add(st.timebase.ns_to_mach_ticks(next_ns));
+        Timebase::sleep_until_mach_ticks(deadline);
+        waited_ns = next_ns;
+    }
+    !(shared.shutdown.load(Ordering::Acquire)
+        || shared.panic_epoch.load(Ordering::Acquire) != st.seen_panic_epoch)
 }

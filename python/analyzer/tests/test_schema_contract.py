@@ -13,25 +13,42 @@ import pytest
 from pydantic import ValidationError
 
 from groove_analyzer import (
+    ArticulationMark,
     ChordEvent,
     ChordQuality,
+    DirectionScopeBarRange,
+    DirectionScopeSection,
+    DirectionScopeWholeSong,
+    DirectionTargetTrack,
+    DirectionTargetTutti,
     DrumLayout,
+    DynamicContour,
+    DynamicLevel,
     EnergyTier,
     GenerationRecipe,
+    MetricFeel,
+    OctaveShift,
+    PedalMode,
     PitchClass,
+    PresenceRole,
     PrngAlgo,
     RhythmicEvent,
     ScaleKind,
+    ScoreDirection,
     Section,
     SectionLabel,
+    SimpliceMode,
     SongBlueprint,
     SourceMeta,
     Stem,
     StemDomain,
     StemRole,
+    SubdivisionKind,
     TempoMode,
     TempoPoint,
+    TimingFeel,
     TrackOverride,
+    VoicingStyle,
     energy_tier_from_score,
 )
 
@@ -97,7 +114,10 @@ def _sample_blueprint() -> SongBlueprint:
                 duration_beats=4.0,
                 degree=1,
                 accidental=0,
-                quality=ChordQuality.MIN7,
+                quality=ChordQuality.MIN7B5,
+                bass_degree=1,
+                bass_accidental=0,
+                confidence=0.92,
                 tension=0.35,
             ),
             ChordEvent(
@@ -106,7 +126,10 @@ def _sample_blueprint() -> SongBlueprint:
                 duration_beats=4.0,
                 degree=4,
                 accidental=0,
-                quality=ChordQuality.DOM7,
+                quality=ChordQuality.ADD9,
+                bass_degree=None,
+                bass_accidental=0,
+                confidence=0.88,
                 tension=0.72,
             ),
         ],
@@ -120,22 +143,35 @@ def _sample_blueprint() -> SongBlueprint:
                 peak_section_id="chorus_1",
                 register_midi_low=36,
                 register_midi_high=36,
+                robust_register_low=36,
+                robust_register_high=36,
+                swing_ratio=0.5,
                 events=[
                     RhythmicEvent(
                         bar=1,
                         beat_pos=1.0,
+                        tick_in_bar=0,
+                        subdivision_hint=SubdivisionKind.SIXTEENTH,
                         microtiming_ratio=-0.015,
                         duration_beats=0.25,
                         velocity=108,
                         accent_weight=0.95,
+                        voice_index=0,
+                        pitch_bend_cents=0,
+                        confidence=0.95,
                     ),
                     RhythmicEvent(
                         bar=3,
                         beat_pos=1.0,
+                        tick_in_bar=0,
+                        subdivision_hint=SubdivisionKind.SIXTEENTH,
                         microtiming_ratio=0.02,
                         duration_beats=0.25,
                         velocity=120,
                         accent_weight=1.0,
+                        voice_index=0,
+                        pitch_bend_cents=0,
+                        confidence=0.98,
                     ),
                 ],
             ),
@@ -148,14 +184,22 @@ def _sample_blueprint() -> SongBlueprint:
                 peak_section_id="chorus_1",
                 register_midi_low=28,
                 register_midi_high=48,
+                robust_register_low=30,
+                robust_register_high=46,
+                swing_ratio=0.54,
                 events=[
                     RhythmicEvent(
                         bar=1,
                         beat_pos=1.0,
+                        tick_in_bar=0,
+                        subdivision_hint=SubdivisionKind.EIGHTH_TRIPLET,
                         microtiming_ratio=0.0,
                         duration_beats=1.5,
                         velocity=100,
                         accent_weight=0.9,
+                        voice_index=0,
+                        pitch_bend_cents=-18,
+                        confidence=0.91,
                         contour_step=0,
                         pitch_register_norm=0.2,
                         poly_group_id=0,
@@ -177,8 +221,39 @@ def _sample_blueprint() -> SongBlueprint:
             harmonic_divergence=0.45,
             melodic_mutation=0.72,
             hardware_profile="roland_mc707_8ch",
+            custom_profile=None,
             track_overrides=[
-                TrackOverride(track_index=0, midi_channel=1, muted=False, custom_label="Kick"),
+                TrackOverride(track_index=0, midi_channel=1, muted=False, solo=True, custom_label="Kick"),
+            ],
+            directions=[
+                ScoreDirection(
+                    id="dir_1",
+                    target=DirectionTargetTrack(stem_ids=["bass_1"], track_index=1),
+                    scope=DirectionScopeSection(section_id="chorus_1"),
+                    enabled=True,
+                    articulation=ArticulationMark.PORTAMENTO,
+                    dynamic_level=DynamicLevel.F,
+                    simplice=SimpliceMode.TIE_REPEATS,
+                ),
+                ScoreDirection(
+                    id="dir_2",
+                    target=DirectionTargetTutti(),
+                    scope=DirectionScopeBarRange(start_bar=1, end_bar=3),
+                    enabled=True,
+                    dynamic_contour=DynamicContour.CRESCENDO,
+                    sustain_pedal=PedalMode.CON_PEDALE,
+                    timing_feel=TimingFeel.STRAIGHT,
+                    metric_feel=MetricFeel.HALF_TIME,
+                    octave_shift=OctaveShift.OCTAVE_DOWN,
+                    voicing=VoicingStyle.POWER_FIFTHS,
+                    presence=PresenceRole.SPARSE,
+                ),
+                ScoreDirection(
+                    id="dir_3",
+                    target=DirectionTargetTutti(),
+                    scope=DirectionScopeWholeSong(),
+                    enabled=False,
+                ),
             ],
         ),
     )
@@ -238,6 +313,7 @@ def test_bidirectional_python_rust_gbir_parity(
 @pytest.mark.parametrize(
     "mutator",
     [
+        lambda d: d.__setitem__("schema_version", "1.0.0"),
         lambda d: d.__setitem__("unexpected_root_field", 123),
         lambda d: d["source_meta"].__setitem__("sha256", "not-a-sha"),
         lambda d: d["source_meta"].__setitem__("median_bpm", 400.0),
@@ -247,6 +323,37 @@ def test_bidirectional_python_rust_gbir_parity(
         lambda d: d["stems"][0]["events"][0].__setitem__("velocity", True),
         lambda d: d["generation_recipe"].__setitem__("target_track_count", 17),
         lambda d: d["generation_recipe"].__setitem__("drum_layout", "invalid_layout"),
+        lambda d: d["generation_recipe"].__setitem__(
+            "directions",
+            [
+                {
+                    "id": "bad_range",
+                    "target": {"kind": "tutti"},
+                    "scope": {"kind": "bar_range", "start_bar": 0, "end_bar": 2},
+                }
+            ],
+        ),
+        lambda d: d["generation_recipe"].__setitem__(
+            "directions",
+            [
+                {
+                    "id": "bad_empty_stems",
+                    "target": {"kind": "track", "stem_ids": [], "track_index": 0},
+                    "scope": {"kind": "whole_song"},
+                }
+            ],
+        ),
+        lambda d: d["generation_recipe"].__setitem__(
+            "directions",
+            [
+                {
+                    "id": "bad_art",
+                    "target": {"kind": "tutti"},
+                    "scope": {"kind": "whole_song"},
+                    "articulation": "rubato_not_v1",
+                }
+            ],
+        ),
     ],
 )
 def test_invalid_documents_rejected_by_schema_and_pydantic(
@@ -273,3 +380,8 @@ def test_energy_tier_thresholds() -> None:
     assert energy_tier_from_score(0.819) == EnergyTier.HIGH
     assert energy_tier_from_score(0.82) == EnergyTier.PEAK
     assert energy_tier_from_score(1.0) == EnergyTier.PEAK
+
+
+def test_bar_range_direction_rejects_non_positive_span_in_pydantic() -> None:
+    with pytest.raises(ValidationError):
+        DirectionScopeBarRange(start_bar=4, end_bar=4)

@@ -230,3 +230,90 @@ fn coremidi_engine_loopback_delivers_wire_midi_clock_and_panic_bytes() {
 
     assert_eq!(sender.stats().dropped_commands, 0);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn coremidi_loopback_delivers_large_offset_and_resets_pitch_bend_and_cc11_on_panic() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use midir::MidiInput;
+    use midir::ext::VirtualInput;
+
+    let port_name = format!("PaskovichPhase4Loopback-{}", std::process::id());
+    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let midi_in = MidiInput::new("paskovich-coremidi-phase4-rx").expect("create MidiInput");
+    let _rx_conn = midi_in
+        .create_virtual(
+            &port_name,
+            move |_ts, bytes, state| {
+                if let Ok(mut guard) = state.lock() {
+                    guard.push(bytes.to_vec());
+                }
+            },
+            Arc::clone(&received),
+        )
+        .expect("create virtual CoreMIDI receiver");
+
+    let engine = CoreMidiEngine::start("Paskovich Phase4 Test Out");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        engine.select_output_target(CoreMidiPortTarget::HardwareNameContains(port_name.clone()));
+        if engine.connected_port_name().contains(&port_name) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Phase4 virtual receiver `{port_name}`"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    thread::sleep(Duration::from_millis(25));
+    received.lock().expect("lock rx").clear();
+
+    // 3072 samples @ 44.1 kHz ~= 69.7 ms (> previous 40 ms wait_for_offset cap)
+    let sender = engine.sender();
+    sender.begin_block(44_100.0);
+    sender.control_change(0, 1, 11, 72);
+    sender.pitch_bend(3072, 1, 0x18CD);
+
+    let pb_lo_byte = (0x18CD_u16 & 0x7F) as u8;
+    let pb_hi_byte = ((0x18CD_u16 >> 7) & 0x7F) as u8;
+    let msg_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let msgs = received.lock().expect("lock rx");
+        let saw_cc11 = msgs.iter().any(|m| m.as_slice() == [0xB1, 11, 72]);
+        let saw_pb = msgs.iter().any(|m| m.as_slice() == [0xE1, pb_lo_byte, pb_hi_byte]);
+        if saw_cc11 && saw_pb {
+            break;
+        }
+        assert!(
+            Instant::now() < msg_deadline,
+            "timed out waiting for >40ms offset CC11 + PitchBend; got={:?}",
+            *msgs
+        );
+        drop(msgs);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    received.lock().expect("lock rx").clear();
+    sender.panic_all_notes_off();
+
+    let panic_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let msgs = received.lock().expect("lock rx");
+        let saw_expr_reset = msgs.iter().any(|m| m.as_slice() == [0xB1, 11, 127]);
+        let saw_pb_reset = msgs.iter().any(|m| m.as_slice() == [0xE1, 0x00, 0x40]);
+        if saw_expr_reset && saw_pb_reset {
+            break;
+        }
+        assert!(
+            Instant::now() < panic_deadline,
+            "timed out waiting for panic CC11=127 & PitchBend=8192 resets; got={:?}",
+            *msgs
+        );
+        drop(msgs);
+        thread::sleep(Duration::from_millis(10));
+    }
+}

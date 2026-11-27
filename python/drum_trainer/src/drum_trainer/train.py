@@ -1,4 +1,4 @@
-"""Clean-room Apple Silicon MPS/CPU trainer for DrumMaskNet6 (`safetensors`)."""
+"""Clean-room Apple Silicon MPS/CPU trainer for EC-CRM `DrumMaskNet6` (`safetensors`)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ from groove_analyzer.drum_separator import (
     DRUM_STEMS_6,
     DrumMaskNet6,
     DrumSeparatorConfig,
+    compute_istft_ri,
+    compute_stft_ri,
     save_model_safetensors,
 )
 
@@ -31,24 +33,12 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _stft_mag_phase(
+def _stft_ri_and_mag(
     wav: torch.Tensor, n_fft: int, hop: int, window: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # wav: (..., 2, N) -> mag, phase: (..., 2, F, T)
-    lead = wav.shape[:-2]
-    flat = wav.reshape(-1, wav.shape[-1])
-    spec = torch.stft(
-        flat,
-        n_fft=n_fft,
-        hop_length=hop,
-        win_length=n_fft,
-        window=window,
-        center=True,
-        return_complex=True,
-    )
-    mag = spec.abs().reshape(*lead, 2, spec.shape[-2], spec.shape[-1])
-    phase = spec.angle().reshape(*lead, 2, spec.shape[-2], spec.shape[-1])
-    return mag, phase
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    spec_re, spec_im, trim_len = compute_stft_ri(wav, n_fft, hop, window)
+    mag = torch.sqrt(spec_re.pow(2) + spec_im.pow(2) + 1e-12)
+    return spec_re, spec_im, mag, trim_len
 
 
 def _compute_loss(
@@ -59,48 +49,39 @@ def _compute_loss(
     windows_mr: list[tuple[int, int, torch.Tensor]],
 ) -> torch.Tensor:
     cfg = model.config
-    # Compute mix STFT & target stem STFTs directly on target device
-    mix_mag, mix_phase = _stft_mag_phase(mix, cfg.n_fft, cfg.hop_length, window_main)
-    est_mag, masks = model(mix_mag)  # (B, 6, 2, F, T)
+    mix_re, mix_im, _, trim_len = _stft_ri_and_mag(mix, cfg.n_fft, cfg.hop_length, window_main)
+    est_re, est_im, _, _ = model.apply_masks(mix_re, mix_im)  # (B, 6, 2, F, T)
+    est_mag = torch.sqrt(est_re.pow(2) + est_im.pow(2) + 1e-12)
 
-    tgt_flat = targets.reshape(-1, 2, targets.shape[-1])
-    tgt_mag, _ = _stft_mag_phase(tgt_flat, cfg.n_fft, cfg.hop_length, window_main)
-    tgt_mag = tgt_mag.reshape_as(est_mag)
+    tgt_re, tgt_im, tgt_mag, _ = _stft_ri_and_mag(targets, cfg.n_fft, cfg.hop_length, window_main)
 
-    # 1. Log-magnitude STFT loss captures quiet tails + crisp transients accurately
-    stft_loss = F.l1_loss(torch.log1p(est_mag), torch.log1p(tgt_mag)) + 0.5 * F.l1_loss(
+    # 1. Complex RI + compressed magnitude STFT loss
+    ri_loss = F.l1_loss(est_re, tgt_re) + F.l1_loss(est_im, tgt_im)
+    mag_loss = F.l1_loss(torch.log1p(est_mag), torch.log1p(tgt_mag)) + 0.5 * F.l1_loss(
         est_mag, tgt_mag
     )
+    stft_loss = 0.6 * ri_loss + mag_loss
 
-    # 2. Bleed suppression on silent target stems (crucial for hihat vs ride vs crash)
+    # 2. Bleed suppression on silent target stems (crucial for hihat vs ride vs crash and kick vs toms)
     stem_rms = targets.pow(2).mean(dim=(-2, -1)).sqrt()  # (B, 6)
     silent_mask = (stem_rms < 1e-4).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-    bleed_loss = (est_mag * silent_mask).mean() * 2.0
+    bleed_loss = (est_mag * silent_mask).mean() * 3.0
 
-    # 3. Reconstruct waveform loss with multi-resolution STFT loss
-    b, s, _, freq_b, frames_t = est_mag.shape
-    phase_exp = mix_phase.unsqueeze(1).expand_as(est_mag).reshape(b * s * 2, freq_b, frames_t)
-    est_spec = torch.polar(est_mag.reshape(b * s * 2, freq_b, frames_t), phase_exp)
-    est_wav = torch.istft(
-        est_spec,
-        n_fft=cfg.n_fft,
-        hop_length=cfg.hop_length,
-        win_length=cfg.n_fft,
-        window=window_main,
-        center=True,
-        length=targets.shape[-1],
-    ).reshape(b * s, 2, targets.shape[-1])
-    tgt_wav = targets.reshape(b * s, 2, targets.shape[-1])
+    # 3. Direct waveform reconstruction loss + multi-resolution STFT loss
+    est_wav = compute_istft_ri(
+        est_re, est_im, cfg.n_fft, cfg.hop_length, window_main, trim_len
+    ).reshape(-1, 2, targets.shape[-1])
+    tgt_wav = targets.reshape(-1, 2, targets.shape[-1])
 
     wav_loss = F.l1_loss(est_wav, tgt_wav)
     mr_loss = est_wav.new_tensor(0.0)
     for n_f, h_l, w in windows_mr:
-        em, _ = _stft_mag_phase(est_wav, n_f, h_l, w)
-        tm, _ = _stft_mag_phase(tgt_wav, n_f, h_l, w)
+        _, _, em, _ = _stft_ri_and_mag(est_wav, n_f, h_l, w)
+        _, _, tm, _ = _stft_ri_and_mag(tgt_wav, n_f, h_l, w)
         mr_loss = mr_loss + F.l1_loss(torch.log1p(em), torch.log1p(tm))
     mr_loss = mr_loss / max(1, len(windows_mr))
 
-    return stft_loss + bleed_loss + 1.5 * wav_loss + 0.5 * mr_loss
+    return stft_loss + bleed_loss + 1.5 * wav_loss + 0.6 * mr_loss
 
 
 @torch.no_grad()
@@ -118,21 +99,11 @@ def evaluate_validation_sdr(
     for mix, targets in val_loader:
         mix = mix.to(device)
         targets = targets.to(device)
-        mix_mag, mix_phase = _stft_mag_phase(mix, cfg.n_fft, cfg.hop_length, window_main)
-        est_mag, _ = model(mix_mag)
-        b, s, _, freq_b, frames_t = est_mag.shape
-        phase_exp = mix_phase.unsqueeze(1).expand_as(est_mag).reshape(b * s * 2, freq_b, frames_t)
-        est_spec = torch.polar(est_mag.reshape(b * s * 2, freq_b, frames_t), phase_exp)
-        est_wav = torch.istft(
-            est_spec,
-            n_fft=cfg.n_fft,
-            hop_length=cfg.hop_length,
-            win_length=cfg.n_fft,
-            window=window_main,
-            center=True,
-            length=targets.shape[-1],
-        ).reshape(b, s, 2, targets.shape[-1])
+        mix_re, mix_im, _, trim_len = _stft_ri_and_mag(mix, cfg.n_fft, cfg.hop_length, window_main)
+        est_re, est_im, _, _ = model.apply_masks(mix_re, mix_im)
+        est_wav = compute_istft_ri(est_re, est_im, cfg.n_fft, cfg.hop_length, window_main, trim_len)
 
+        b = mix.size(0)
         for bi in range(b):
             for si, name in enumerate(DRUM_STEMS_6):
                 ref = targets[bi, si]
@@ -160,9 +131,9 @@ def train_model(
     batch_size: int = 4,
     train_samples: int = 640,
     val_samples: int = 96,
-    segment_sec: float = 2.5,
+    segment_sec: float = 2.2,
     lr: float = 8e-4,
-    base_channels: int = 32,
+    base_channels: int = 40,
     seed: int = 42,
     init_ckpt: Path | None = None,
     session_ratio: float = 0.80,
@@ -303,9 +274,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--train-samples", type=int, default=640)
     parser.add_argument("--val-samples", type=int, default=96)
-    parser.add_argument("--segment-sec", type=float, default=2.5)
+    parser.add_argument("--segment-sec", type=float, default=2.2)
     parser.add_argument("--lr", type=float, default=8e-4)
-    parser.add_argument("--base-channels", type=int, default=32)
+    parser.add_argument("--base-channels", type=int, default=40)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument("--session-ratio", type=float, default=0.80)

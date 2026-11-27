@@ -356,3 +356,268 @@ fn rt_paranoid_zero_alloc_dealloc_lock_in_steady_state_automation_jumps_and_load
         );
     });
 }
+
+#[test]
+fn directions_pedal_and_portamento_flush_cleanly_on_transport_stop_rt_clean() {
+    let mut bp = golden_blueprint();
+    bp.generation_recipe.directions = vec![
+        groove_ir::ScoreDirection {
+            id: "d_pad_ped".to_string(),
+            target: groove_ir::DirectionTarget::Track {
+                stem_ids: vec!["pad_1".to_string()],
+                track_index: 2,
+            },
+            scope: groove_ir::DirectionScope::WholeSong,
+            enabled: true,
+            articulation: Some(groove_ir::ArticulationMark::Legato),
+            dynamic_level: None,
+            dynamic_contour: None,
+            sustain_pedal: Some(groove_ir::PedalMode::ConPedale),
+            timing_feel: None,
+            metric_feel: None,
+            octave_shift: None,
+            voicing: None,
+            presence: None,
+            simplice: None,
+        },
+        groove_ir::ScoreDirection {
+            id: "d_bass_porta".to_string(),
+            target: groove_ir::DirectionTarget::Track {
+                stem_ids: vec!["bass_1".to_string()],
+                track_index: 1,
+            },
+            scope: groove_ir::DirectionScope::WholeSong,
+            enabled: true,
+            articulation: Some(groove_ir::ArticulationMark::Portamento),
+            dynamic_level: None,
+            dynamic_contour: None,
+            sustain_pedal: None,
+            timing_feel: None,
+            metric_feel: None,
+            octave_shift: None,
+            voicing: None,
+            presence: None,
+            simplice: Some(groove_ir::SimpliceMode::TieRepeats),
+        },
+    ];
+
+    assert_realtime_clean(|| {
+        let params = GrooveParams::default();
+        params
+            .load_blueprint_and_compile(bp, Vec::new(), true)
+            .unwrap();
+        let empty = EventList::with_capacity(0);
+        let mut out_events = EventList::with_capacity(1024);
+        let mut state = PaskovichPlugin::init(
+            &params,
+            &truce::core::tasks::InitContext::new(None),
+        );
+
+        let transport = TransportInfo {
+            playing: true,
+            tempo: 124.0,
+            position_beats: 0.0,
+            ..Default::default()
+        };
+        let mut buffer = unsafe { AudioBuffer::from_slices(&[], &mut [], 512) };
+        let mut ctx = ProcessContext::new(&transport, 48_000.0, 512, &mut out_events);
+        {
+            let _rt = truce::core::RtSection::enter();
+            let _ = PaskovichPlugin::process(&mut state, &params, &mut buffer, &empty, &mut ctx);
+        }
+        assert!(out_events.iter().any(|e| matches!(
+            e.body,
+            EventBody::ControlChange { cc: 64, value: 127, .. }
+                | EventBody::ControlChange { cc: 65, value: 127, .. }
+        )));
+
+        out_events.clear();
+        let stop = TransportInfo {
+            playing: false,
+            tempo: 124.0,
+            position_beats: 0.1,
+            ..Default::default()
+        };
+        let mut buffer = unsafe { AudioBuffer::from_slices(&[], &mut [], 512) };
+        let mut ctx = ProcessContext::new(&stop, 48_000.0, 512, &mut out_events);
+        {
+            let _rt = truce::core::RtSection::enter();
+            let _ = PaskovichPlugin::process(&mut state, &params, &mut buffer, &empty, &mut ctx);
+        }
+        assert!(
+            out_events.iter().any(|e| matches!(
+                e.body,
+                EventBody::ControlChange { cc: 64, value: 0, .. }
+            )),
+            "transport stop must reset active sustain pedal CC 64 = 0"
+        );
+        assert!(
+            out_events.iter().any(|e| matches!(
+                e.body,
+                EventBody::ControlChange { cc: 65, value: 0, .. }
+            )),
+            "transport stop must reset active portamento CC 65 = 0"
+        );
+    });
+}
+
+fn build_source_tempo_pitch_bend_bp() -> SongBlueprint {
+    let mut bp = golden_blueprint();
+    bp.tempo_map.truncate(1);
+    bp.tempo_map[0] = groove_ir::TempoPoint {
+        bar: 1,
+        beat: 1.0,
+        time_sec: 0.0,
+        bpm: 90.0,
+        time_sig: [4, 4],
+    };
+    bp.source_meta.median_bpm = 90.0;
+    bp.generation_recipe.tempo_mode = groove_ir::TempoMode::SourceTempoMap;
+
+    {
+        let lead_stem = bp
+            .stems
+            .iter_mut()
+            .find(|s| s.domain == groove_ir::StemDomain::Tonal)
+            .expect("golden blueprint has tonal stem");
+        lead_stem.role = groove_ir::StemRole::LeadMelody;
+        lead_stem.events.truncate(2);
+        lead_stem.events[0] = groove_ir::RhythmicEvent {
+            bar: 1,
+            beat_pos: 1.0,
+            tick_in_bar: 0,
+            subdivision_hint: groove_ir::SubdivisionKind::Sixteenth,
+            microtiming_ratio: 0.0,
+            duration_beats: 0.45,
+            velocity: 110,
+            accent_weight: 0.95,
+            voice_index: 0,
+            pitch_bend_cents: -50,
+            confidence: 0.95,
+            contour_step: Some(0),
+            pitch_register_norm: Some(0.5),
+            poly_group_id: Some(0),
+        };
+        let second = groove_ir::RhythmicEvent {
+            bar: 1,
+            beat_pos: 1.610_417,
+            tick_in_bar: 586,
+            subdivision_hint: groove_ir::SubdivisionKind::Sixteenth,
+            microtiming_ratio: 0.0,
+            duration_beats: 2.0,
+            velocity: 112,
+            accent_weight: 0.90,
+            voice_index: 0,
+            pitch_bend_cents: -45,
+            confidence: 0.95,
+            contour_step: Some(2),
+            pitch_register_norm: Some(0.6),
+            poly_group_id: Some(1),
+        };
+        if lead_stem.events.len() > 1 {
+            lead_stem.events[1] = second;
+        } else {
+            lead_stem.events.push(second);
+        }
+    }
+
+    bp.generation_recipe.directions = vec![groove_ir::ScoreDirection {
+        id: "d_tonal_cresc".to_string(),
+        target: groove_ir::DirectionTarget::TonalSection,
+        scope: groove_ir::DirectionScope::WholeSong,
+        enabled: true,
+        articulation: None,
+        dynamic_level: None,
+        dynamic_contour: Some(groove_ir::DynamicContour::Crescendo),
+        sustain_pedal: None,
+        timing_feel: None,
+        metric_feel: None,
+        octave_shift: None,
+        voicing: None,
+        presence: None,
+        simplice: None,
+    }];
+    bp
+}
+
+fn run_rt_block(
+    state: &mut groove_plugin::GrooveDspState,
+    params: &GrooveParams,
+    empty: &EventList,
+    out_events: &mut EventList,
+    tempo: f64,
+    position_beats: f64,
+    playing: bool,
+) {
+    out_events.clear();
+    let transport = TransportInfo {
+        playing,
+        tempo,
+        position_beats,
+        ..Default::default()
+    };
+    let mut buffer = unsafe { AudioBuffer::from_slices(&[], &mut [], 1024) };
+    let mut ctx = ProcessContext::new(&transport, 48_000.0, 1024, out_events);
+    let _rt = truce::core::RtSection::enter();
+    let _ = PaskovichPlugin::process(state, params, &mut buffer, empty, &mut ctx);
+}
+
+#[test]
+fn source_tempo_map_seek_and_pitch_bend_stop_flush_rt_clean() {
+    let bp = build_source_tempo_pitch_bend_bp();
+
+    assert_realtime_clean(|| {
+        let params = GrooveParams::default();
+        params.load_blueprint_and_compile(bp, Vec::new(), true).unwrap();
+        let empty = EventList::with_capacity(0);
+        let mut out_events = EventList::with_capacity(1024);
+        let mut state = PaskovichPlugin::init(&params, &truce::core::tasks::InitContext::new(None));
+
+        let host_bpm = 150.0;
+        let block_beats_host = (1024.0 / 48_000.0) * (host_bpm / 60.0);
+        let mut saw_non_center_pb = false;
+        let mut saw_crescendo_cc11 = false;
+
+        for idx in 0..8usize {
+            let pos = f64::from(u32::try_from(idx).unwrap_or(0)) * block_beats_host;
+            run_rt_block(&mut state, &params, &empty, &mut out_events, host_bpm, pos, true);
+            for ev in out_events.iter() {
+                match ev.body {
+                    EventBody::PitchBend { value, .. } if value < 8192 => saw_non_center_pb = true,
+                    EventBody::ControlChange { cc: 11, value, .. } if value < 127 => saw_crescendo_cc11 = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_non_center_pb, "expected PitchBend < 8192 during playback");
+        assert!(saw_crescendo_cc11, "expected CC 11 < 127 crescendo during playback");
+
+        // Jump host playhead to beat 1.0 @ 150 BPM (0.4s -> source beat 0.6 @ 90 BPM = tick 576..606).
+        let (mut saw_seek_flush_pb, mut saw_seek_flush_cc11, mut saw_source_mapped_pb) = (false, false, false);
+        for step in 0..6usize {
+            let pos = 1.0 + f64::from(u32::try_from(step).unwrap_or(0)) * block_beats_host;
+            run_rt_block(&mut state, &params, &empty, &mut out_events, host_bpm, pos, true);
+            for ev in out_events.iter() {
+                match ev.body {
+                    EventBody::PitchBend { value: 8192, .. } if step == 0 => saw_seek_flush_pb = true,
+                    EventBody::ControlChange { cc: 11, value: 127, .. } if step == 0 => saw_seek_flush_cc11 = true,
+                    EventBody::PitchBend { value, .. } if value < 8192 => saw_source_mapped_pb = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_seek_flush_pb, "forward seek must flush active PitchBend = 8192");
+        assert!(saw_seek_flush_cc11, "forward seek must flush active Expression CC 11 = 127");
+        assert!(saw_source_mapped_pb, "SourceTempoMap jump to 0.4s must align to source beat 0.6 (tick 586)");
+
+        run_rt_block(&mut state, &params, &empty, &mut out_events, host_bpm, 1.35, false);
+        assert!(
+            out_events.iter().any(|e| matches!(e.body, EventBody::PitchBend { value: 8192, .. })),
+            "transport stop must reset active PitchBend to center 8192"
+        );
+        assert!(
+            out_events.iter().any(|e| matches!(e.body, EventBody::ControlChange { cc: 11, value: 127, .. })),
+            "transport stop must reset active Expression CC 11 = 127"
+        );
+    });
+}

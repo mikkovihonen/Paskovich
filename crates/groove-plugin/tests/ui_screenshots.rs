@@ -66,10 +66,12 @@ fn ui_workflow_profile_switch_track_routing_and_pasko_json_roundtrip() {
         .params()
         .load_blueprint_json(&tmp_pasko)
         .expect("load .pasko.json");
-    assert_eq!(
-        plugin2.params().latest_arrangement().unwrap().tracks.len(),
-        arr2.tracks.len()
-    );
+    let reloaded = plugin2.params().latest_arrangement().unwrap();
+    assert_eq!(reloaded.tracks.len(), arr2.tracks.len());
+    assert!(!reloaded.tracks[1].muted, "soloed track 1 must stay unmuted after .pasko.json reload");
+    if reloaded.tracks.len() > 2 {
+        assert!(reloaded.tracks[2].muted, "solo=true on track 1 must mute non-solo track 2 after .pasko.json reload");
+    }
 
     let _ = fs::remove_file(&tmp_pasko);
 }

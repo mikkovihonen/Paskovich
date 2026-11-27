@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use egui::scroll_area::ScrollSource;
 use egui::text::LayoutJob;
 use egui::{
     Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind,
@@ -17,18 +18,22 @@ use egui::{
 use groove_analyzer_bridge::{
     AnalyzerConfig, AnalyzerEvent, AnalyzerJobHandle, resolve_bundle_resources_dir, spawn_analysis,
 };
-use groove_ir::{EnergyTier, PitchClass, ScaleKind};
+use groove_ir::{DirectionScope, DirectionTarget, EnergyTier, PitchClass, ScaleKind};
 use groove_macos_drag::{is_supported_audio_path, materialize_drag_midi};
 use groove_midi::{
     CoreMidiEngine, CoreMidiPortInfo, CoreMidiPortTarget, DEFAULT_VIRTUAL_PORT_NAME, ExportScope,
 };
-use groove_synth::{CompiledArrangement, CompiledTrack, PPQN};
+use groove_synth::{CompiledArrangement, CompiledTrack, PPQN, articulation_label};
 use truce::core::cast::discrete_norm;
 use truce::core::editor::{PluginContextReadF32, RawWindowHandle};
 use truce::prelude::*;
 use truce_egui::widgets::{param_knob, param_slider};
 use truce_egui::{EditorUi, EguiEditor};
 
+use crate::directions_ui::{
+    ALL_ARTICULATIONS, ClipMenuCtx, DirectionModalState, draw_clip_context_menu,
+    draw_conductor_modal, draw_in_clip_badges, sorted_track_stem_ids,
+};
 use crate::params::{GrooveParams, GrooveParamsParamId as P, UiBlueprintSnapshot};
 
 // --- Concert Hall Noir & Tarnished Brass Palette ---
@@ -626,6 +631,9 @@ pub struct GrooveUi {
     selected_midi_port: Option<String>,
     show_about_modal: bool,
     emblem_texture: Option<egui::TextureHandle>,
+    timeline_zoom: f32,
+    timeline_scroll_x: f32,
+    direction_modal: DirectionModalState,
 }
 
 impl GrooveUi {
@@ -666,6 +674,9 @@ impl GrooveUi {
             selected_midi_port: None,
             show_about_modal: false,
             emblem_texture: None,
+            timeline_zoom: 1.0,
+            timeline_scroll_x: 0.0,
+            direction_modal: DirectionModalState::default(),
         }
     }
 
@@ -699,6 +710,12 @@ impl GrooveUi {
     #[must_use]
     pub fn is_analyzing(&self) -> bool {
         self.active_job.is_some()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn timeline_zoom(&self) -> f32 {
+        self.timeline_zoom
     }
 
     fn effective_status_line(
@@ -1386,6 +1403,19 @@ impl GrooveUi {
         );
     }
 
+    fn apply_timeline_zoom(&mut self, factor: f32, anchor_local_x: f32, viewport_w: f32) {
+        let old_zoom = self.timeline_zoom;
+        let new_zoom = (old_zoom * factor).clamp(1.0, 12.0);
+        if (new_zoom - old_zoom).abs() < 1e-4 {
+            return;
+        }
+        let max_scroll = (viewport_w * new_zoom - viewport_w).max(0.0);
+        let content_x = self.timeline_scroll_x + anchor_local_x.clamp(0.0, viewport_w);
+        self.timeline_scroll_x =
+            (content_x * (new_zoom / old_zoom) - anchor_local_x).clamp(0.0, max_scroll);
+        self.timeline_zoom = new_zoom;
+    }
+
     #[allow(clippy::too_many_lines)]
     fn draw_timeline_and_matrix(
         &mut self,
@@ -1394,6 +1424,7 @@ impl GrooveUi {
         snapshot: &UiBlueprintSnapshot,
         arr: &CompiledArrangement,
     ) {
+        let viewport_w = ui.available_width().max(240.0);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("Movements & Dynamics")
@@ -1401,166 +1432,416 @@ impl GrooveUi {
                     .color(TEXT_PRIMARY),
             );
             ui.label(
-                egui::RichText::new("· Drag any movement or (Movement × Part) cell out as .mid")
-                    .size(11.5)
+                egui::RichText::new("· Drag to export .mid · Click or right-click clips for cues")
+                    .size(11.0)
                     .color(TEXT_MUTED),
             );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .small_button("Fit")
+                    .on_hover_text("Reset timeline zoom to fit window (1.0x)")
+                    .clicked()
+                {
+                    self.timeline_zoom = 1.0;
+                    self.timeline_scroll_x = 0.0;
+                }
+                if ui.small_button("+").on_hover_text("Zoom in Movements & Dynamics").clicked() {
+                    self.apply_timeline_zoom(1.35, viewport_w * 0.5, viewport_w);
+                }
+                ui.label(
+                    egui::RichText::new(format!("{:.1}x", self.timeline_zoom))
+                        .monospace()
+                        .size(10.5)
+                        .color(if self.timeline_zoom > 1.01 {
+                            BRASS_WORDMARK
+                        } else {
+                            TEXT_MUTED
+                        }),
+                );
+                if ui.small_button("-").on_hover_text("Zoom out Movements & Dynamics").clicked() {
+                    self.apply_timeline_zoom(1.0 / 1.35, viewport_w * 0.5, viewport_w);
+                }
+            });
         });
         ui.add_space(4.0);
 
         #[allow(clippy::cast_precision_loss)]
         let total_ticks = arr.total_ticks.max(1) as f32;
-        let width = ui.available_width().max(240.0);
-
-        // 1. Horizontal Movement Energy Strip
-        let header_h = 44.0;
-        let (header_rect, _) = ui.allocate_exact_size(Vec2::new(width, header_h), Sense::hover());
-
-        for sec in &arr.section_markers {
-            #[allow(clippy::cast_precision_loss)]
-            let x0 = header_rect.left() + (sec.start_tick as f32 / total_ticks) * width;
-            #[allow(clippy::cast_precision_loss)]
-            let x1 = header_rect.left() + (sec.end_tick as f32 / total_ticks) * width;
-            let cell_rect = Rect::from_min_max(
-                Pos2::new(x0 + 1.0, header_rect.top()),
-                Pos2::new((x1 - 1.0).max(x0 + 18.0), header_rect.bottom()),
-            );
-
-            let resp = ui.interact(
-                cell_rect,
-                ui.make_persistent_id(("sec_header", &sec.section_id)),
-                Sense::click_and_drag(),
-            );
-            let base = tier_color(sec.energy_tier);
-            let fill = if resp.hovered() {
-                base.linear_multiply(1.18)
-            } else {
-                base
-            };
-            let p = ui.painter_at(cell_rect);
-            p.rect_filled(cell_rect, CornerRadius::same(4), fill);
-            p.rect_stroke(
-                cell_rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(236, 230, 218, 42)),
-                StrokeKind::Inside,
-            );
-            p.text(
-                cell_rect.center() - Vec2::new(0.0, 7.0),
-                egui::Align2::CENTER_CENTER,
-                &sec.short_name,
-                FontId::proportional(11.5),
-                TEXT_PRIMARY,
-            );
-            p.text(
-                cell_rect.center() + Vec2::new(0.0, 8.0),
-                egui::Align2::CENTER_CENTER,
-                format!("[E:{}]", sec.energy_tier),
-                FontId::monospace(10.0),
-                TEXT_PRIMARY.linear_multiply(0.92),
-            );
-
-            if resp.drag_started() {
-                self.trigger_drag_midi(
-                    snapshot,
-                    &ExportScope::SectionClip {
-                        section_id: sec.section_id.clone(),
-                        track_index: None,
-                    },
-                    &sec.short_name,
-                );
-            }
-            resp.on_hover_text(format!("Drag full movement {} (.mid)", sec.marker_text));
-        }
-
-        ui.add_space(4.0);
-
-        // 2. Draggable (Movement x Part) Clip Matrix
-        let max_matrix_rows = arr.tracks.len().min(8);
-        let row_h = 20.0;
+        let canvas_w = (viewport_w * self.timeline_zoom).max(viewport_w);
+        let row_h = 22.0;
+        let row_pitch = row_h + 2.0;
         #[allow(clippy::cast_precision_loss)]
-        let matrix_h = (max_matrix_rows as f32) * (row_h + 2.0);
-        let (matrix_rect, _) =
-            ui.allocate_exact_size(Vec2::new(width, matrix_h.max(24.0)), Sense::hover());
+        let all_rows_h = (arr.tracks.len() as f32) * row_pitch;
+        let matrix_viewport_h = all_rows_h.clamp(row_pitch, 8.0 * row_pitch);
 
-        for (row_idx, track) in arr.tracks.iter().take(max_matrix_rows).enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let y0 = matrix_rect.top() + (row_idx as f32) * (row_h + 2.0);
-            for sec in &arr.section_markers {
-                #[allow(clippy::cast_precision_loss)]
-                let x0 = matrix_rect.left() + (sec.start_tick as f32 / total_ticks) * width;
-                #[allow(clippy::cast_precision_loss)]
-                let x1 = matrix_rect.left() + (sec.end_tick as f32 / total_ticks) * width;
-                let cell_rect = Rect::from_min_max(
-                    Pos2::new(x0 + 1.0, y0),
-                    Pos2::new((x1 - 1.0).max(x0 + 14.0), y0 + row_h),
-                );
-                let note_count = track
-                    .notes
-                    .iter()
-                    .filter(|n| n.start_tick >= sec.start_tick && n.start_tick < sec.end_tick)
-                    .count();
+        let mut header_rect_out = Rect::NOTHING;
+        let mut matrix_viewport_rect = Rect::NOTHING;
+        let zoom_mods_active = ui.input(|i| {
+            i.modifiers.command
+                || i.modifiers.ctrl
+                || (i.zoom_delta() - 1.0_f32).abs() > 1e-3_f32
+        });
 
-                let resp = ui.interact(
-                    cell_rect,
-                    ui.make_persistent_id(("clip_cell", &sec.section_id, track.track_index)),
-                    Sense::click_and_drag(),
-                );
-                let tint = tier_color(track.energy_tier);
-                let bg = if track.muted || note_count == 0 {
-                    CARD_BG
-                } else if resp.hovered() {
-                    tint.linear_multiply(0.96)
-                } else {
-                    tint.linear_multiply(0.70)
-                };
-                let p = ui.painter_at(cell_rect);
-                p.rect_filled(cell_rect, CornerRadius::same(3), bg);
-                p.text(
-                    cell_rect.left_center() + Vec2::new(5.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{} ({})", track.role_label, note_count),
-                    FontId::monospace(9.5),
-                    if note_count == 0 {
-                        TEXT_MUTED
-                    } else {
-                        TEXT_PRIMARY
-                    },
-                );
+        let hscroll_out = ui
+            .scope(|ui| {
+                ui.style_mut().always_scroll_the_only_direction = false;
+                egui::ScrollArea::horizontal()
+                    .id_salt("paskovich_movements_hscroll")
+                    .auto_shrink([false, true])
+                    .scroll_source(ScrollSource {
+                        drag: false,
+                        scroll_bar: true,
+                        mouse_wheel: !zoom_mods_active,
+                    })
+                    .horizontal_scroll_offset(self.timeline_scroll_x)
+                    .show(ui, |ui| {
+                // 1. Sticky Movement Header Strip spanning full zoomed width
+                let header_h = 44.0;
+                let (header_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(canvas_w, header_h), Sense::hover());
+                header_rect_out = header_rect;
+                let header_clip = ui.clip_rect();
 
-                if resp.drag_started() {
-                    let clip_label = format!("{}_{}", sec.short_name, track.role_label);
-                    self.trigger_drag_midi(
-                        snapshot,
-                        &ExportScope::SectionClip {
-                            section_id: sec.section_id.clone(),
-                            track_index: Some(track.track_index),
-                        },
-                        &clip_label,
+                for sec in &arr.section_markers {
+                    #[allow(clippy::cast_precision_loss)]
+                    let x0 = header_rect.left() + (sec.start_tick as f32 / total_ticks) * canvas_w;
+                    #[allow(clippy::cast_precision_loss)]
+                    let x1 = header_rect.left() + (sec.end_tick as f32 / total_ticks) * canvas_w;
+                    let cell_rect = Rect::from_min_max(
+                        Pos2::new(x0 + 1.0, header_rect.top()),
+                        Pos2::new((x1 - 1.0).max(x0 + 18.0), header_rect.bottom()),
                     );
+
+                    let resp = ui.interact(
+                        cell_rect,
+                        ui.make_persistent_id(("sec_header", &sec.section_id)),
+                        Sense::click_and_drag(),
+                    );
+                    let base = tier_color(sec.energy_tier);
+                    let fill = if resp.hovered() {
+                        base.linear_multiply(1.18)
+                    } else {
+                        base
+                    };
+                    let stroke = if sec.has_explicit_tutti {
+                        Stroke::new(1.5_f32, BRASS_WORDMARK)
+                    } else {
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(236, 230, 218, 42))
+                    };
+                    let vis_header = cell_rect.intersect(header_clip);
+                    if vis_header.is_positive() {
+                        let p = ui.painter_at(vis_header);
+                        p.rect_filled(cell_rect, CornerRadius::same(4), fill);
+                        p.rect_stroke(cell_rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+
+                        let vis_center = vis_header.center();
+                        p.text(
+                            Pos2::new(vis_center.x, cell_rect.center().y - 7.0),
+                            egui::Align2::CENTER_CENTER,
+                            &sec.short_name,
+                            FontId::proportional(11.5),
+                            TEXT_PRIMARY,
+                        );
+                        let sub_line = if sec.cue_tokens.is_empty() {
+                            format!("[E:{}]", sec.energy_tier)
+                        } else {
+                            format!("[E:{}] · {}", sec.energy_tier, sec.cue_tokens.join(" · "))
+                        };
+                        p.text(
+                            Pos2::new(vis_center.x, cell_rect.center().y + 8.0),
+                            egui::Align2::CENTER_CENTER,
+                            sub_line,
+                            FontId::monospace(9.5),
+                            if sec.cue_tokens.is_empty() {
+                                TEXT_PRIMARY.linear_multiply(0.92)
+                            } else {
+                                BRASS_WORDMARK
+                            },
+                        );
+                    }
+
+                    if resp.drag_started() {
+                        self.trigger_drag_midi(
+                            snapshot,
+                            &ExportScope::SectionClip {
+                                section_id: sec.section_id.clone(),
+                                track_index: None,
+                            },
+                            &sec.short_name,
+                        );
+                    }
+                    let sec_target = DirectionTarget::Tutti;
+                    let sec_scope = DirectionScope::Section {
+                        section_id: sec.section_id.clone(),
+                    };
+                    if resp.clicked() {
+                        self.direction_modal.open_for(
+                            sec_target.clone(),
+                            sec_scope.clone(),
+                            &snapshot.recipe.directions,
+                            arr,
+                        );
+                    }
+                    resp.context_menu(|ui| {
+                        draw_clip_context_menu(
+                            ui,
+                            &mut ClipMenuCtx {
+                                params: state.params(),
+                                target: &sec_target,
+                                scope: &sec_scope,
+                                modal: &mut self.direction_modal,
+                                existing: &snapshot.recipe.directions,
+                                arr,
+                                status_override: &mut self.status_override,
+                            },
+                        );
+                    });
+
+                    let mut tip = format!(
+                        "Drag {} movement (.mid) · Click/Right-click for ensemble directions",
+                        sec.marker_text
+                    );
+                    if !sec.detail_lines.is_empty() {
+                        tip.push('\n');
+                        tip.push_str(&sec.detail_lines.join("\n"));
+                    }
+                    resp.on_hover_text(tip);
                 }
-                resp.on_hover_text(format!(
-                    "Drag {} · {} clip ({} notes)",
-                    sec.short_name, track.role_label, note_count
-                ));
+
+                ui.add_space(4.0);
+
+                // 2. Vertically Scrollable Matrix Covering ALL 1..=16 Tracks
+                let vscroll_out = egui::ScrollArea::vertical()
+                    .id_salt("paskovich_matrix_vscroll")
+                    .min_scrolled_height(matrix_viewport_h)
+                    .max_height(matrix_viewport_h)
+                    .auto_shrink([false, true])
+                    .scroll_source(ScrollSource {
+                        drag: false,
+                        scroll_bar: true,
+                        mouse_wheel: !zoom_mods_active,
+                    })
+                    .show(ui, |ui| {
+                        let (matrix_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(canvas_w, all_rows_h.max(row_h)),
+                            Sense::hover(),
+                        );
+                        let matrix_clip = ui.clip_rect();
+
+                        for (row_idx, track) in arr.tracks.iter().enumerate() {
+                            #[allow(clippy::cast_precision_loss)]
+                            let y0 = matrix_rect.top() + (row_idx as f32) * row_pitch;
+                            let track_stems = sorted_track_stem_ids(track);
+
+                            for sec in &arr.section_markers {
+                                #[allow(clippy::cast_precision_loss)]
+                                let x0 = matrix_rect.left()
+                                    + (sec.start_tick as f32 / total_ticks) * canvas_w;
+                                #[allow(clippy::cast_precision_loss)]
+                                let x1 = matrix_rect.left()
+                                    + (sec.end_tick as f32 / total_ticks) * canvas_w;
+                                let cell_rect = Rect::from_min_max(
+                                    Pos2::new(x0 + 1.0, y0),
+                                    Pos2::new((x1 - 1.0).max(x0 + 14.0), y0 + row_h),
+                                );
+                                let note_count = track
+                                    .notes
+                                    .iter()
+                                    .filter(|n| {
+                                        n.start_tick >= sec.start_tick
+                                            && n.start_tick < sec.end_tick
+                                    })
+                                    .count();
+                                let clip_cue = track
+                                    .clip_cues
+                                    .iter()
+                                    .find(|c| c.section_id == sec.section_id);
+                                let is_tacet = clip_cue.is_some_and(|c| c.is_tacet);
+                                let has_override =
+                                    clip_cue.is_some_and(|c| c.has_explicit_override);
+                                let has_inherited =
+                                    clip_cue.is_some_and(|c| c.has_inherited_rule);
+
+                                let resp = ui.interact(
+                                    cell_rect,
+                                    ui.make_persistent_id((
+                                        "clip_cell",
+                                        &sec.section_id,
+                                        track.track_index,
+                                    )),
+                                    Sense::click_and_drag(),
+                                );
+                                let tint = tier_color(track.energy_tier);
+                                let bg = if track.muted || note_count == 0 || is_tacet {
+                                    CARD_BG
+                                } else if resp.hovered() {
+                                    tint.linear_multiply(0.96)
+                                } else {
+                                    tint.linear_multiply(0.70)
+                                };
+
+                                let vis_cell = cell_rect.intersect(matrix_clip);
+                                if vis_cell.is_positive() {
+                                    let p = ui.painter_at(vis_cell);
+                                    p.rect_filled(cell_rect, CornerRadius::same(3), bg);
+                                    if has_override {
+                                        p.rect_stroke(
+                                            cell_rect,
+                                            CornerRadius::same(3),
+                                            Stroke::new(1.2_f32, BRASS_ACCENT),
+                                            StrokeKind::Inside,
+                                        );
+                                    } else if has_inherited {
+                                        p.rect_stroke(
+                                            cell_rect,
+                                            CornerRadius::same(3),
+                                            Stroke::new(
+                                                1.0_f32,
+                                                BRASS_ACCENT.linear_multiply(0.45),
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+
+                                    let sticky_left = vis_cell.left().max(cell_rect.left()) + 5.0;
+                                    let label_txt = if is_tacet {
+                                        format!("{} (Tacet)", track.role_label)
+                                    } else {
+                                        format!("{} ({})", track.role_label, note_count)
+                                    };
+                                    let label_color = if note_count == 0 || is_tacet {
+                                        TEXT_MUTED
+                                    } else {
+                                        TEXT_PRIMARY
+                                    };
+                                    let label_galley = p.layout_no_wrap(
+                                        label_txt,
+                                        FontId::monospace(9.5),
+                                        label_color,
+                                    );
+                                    let label_pos = Pos2::new(
+                                        sticky_left,
+                                        cell_rect.center().y - label_galley.size().y * 0.5,
+                                    );
+                                    let mut cursor_x = sticky_left + label_galley.size().x + 6.0;
+                                    p.galley(label_pos, label_galley, label_color);
+
+                                    if let Some(cue) = clip_cue {
+                                        draw_in_clip_badges(
+                                            &p,
+                                            &cue.badge_tokens,
+                                            &mut cursor_x,
+                                            cell_rect.center().y,
+                                            vis_cell.right().min(cell_rect.right()) - 4.0,
+                                        );
+                                    }
+                                }
+
+                                if resp.drag_started() {
+                                    let clip_label =
+                                        format!("{}_{}", sec.short_name, track.role_label);
+                                    self.trigger_drag_midi(
+                                        snapshot,
+                                        &ExportScope::SectionClip {
+                                            section_id: sec.section_id.clone(),
+                                            track_index: Some(track.track_index),
+                                        },
+                                        &clip_label,
+                                    );
+                                }
+                                let clip_target = DirectionTarget::Track {
+                                    stem_ids: track_stems.clone(),
+                                    track_index: track.track_index,
+                                };
+                                let clip_scope = DirectionScope::Section {
+                                    section_id: sec.section_id.clone(),
+                                };
+                                if resp.clicked() {
+                                    self.direction_modal.open_for(
+                                        clip_target.clone(),
+                                        clip_scope.clone(),
+                                        &snapshot.recipe.directions,
+                                        arr,
+                                    );
+                                }
+                                resp.context_menu(|ui| {
+                                    draw_clip_context_menu(
+                                        ui,
+                                        &mut ClipMenuCtx {
+                                            params: state.params(),
+                                            target: &clip_target,
+                                            scope: &clip_scope,
+                                            modal: &mut self.direction_modal,
+                                            existing: &snapshot.recipe.directions,
+                                            arr,
+                                            status_override: &mut self.status_override,
+                                        },
+                                    );
+                                });
+
+                                let mut tip = format!(
+                                    "{} · {} ({} notes)\nClick: Score Cues · Right-click: Quick Menu · Drag: .mid",
+                                    sec.short_name, track.role_label, note_count
+                                );
+                                if let Some(cue) = clip_cue
+                                    && !cue.detail_lines.is_empty()
+                                {
+                                    tip.push('\n');
+                                    tip.push_str(&cue.detail_lines.join("\n"));
+                                }
+                                resp.on_hover_text(tip);
+                            }
+                        }
+                    });
+                matrix_viewport_rect = vscroll_out.inner_rect;
+                    })
+            })
+            .inner;
+
+        self.timeline_scroll_x = hscroll_out.state.offset.x.max(0.0);
+
+        // Pointer pinch or Cmd/Ctrl + Scroll zoom centered around pointer X
+        let outer_rect = hscroll_out.inner_rect;
+        let (hover_pos, zoom_delta, smooth_scroll_y, zoom_mods) = ui.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.zoom_delta(),
+                i.smooth_scroll_delta.y,
+                i.modifiers.command || i.modifiers.ctrl,
+            )
+        });
+        if let Some(pos) = hover_pos
+            && outer_rect.contains(pos)
+        {
+            let factor: f32 = if (zoom_delta - 1.0_f32).abs() > 1e-3_f32 {
+                zoom_delta
+            } else if zoom_mods && smooth_scroll_y.abs() > 0.5_f32 {
+                (1.0_f32 + smooth_scroll_y * 0.004_f32).clamp(0.75, 1.35)
+            } else {
+                1.0_f32
+            };
+            if (factor - 1.0_f32).abs() > 1e-3_f32 {
+                self.apply_timeline_zoom(factor, pos.x - outer_rect.left(), viewport_w);
             }
         }
 
-        // 3. Live transport playhead indicator spanning header + clip matrix
+        // 3. Synchronized Playhead Overlay across Movement Header + Matrix Viewport
         if let Some(transport) = state.transport() {
             #[allow(clippy::cast_possible_truncation)]
             let playhead_ticks =
                 (transport.position_beats.max(0.0) * f64::from(PPQN)) as f32;
             let frac = (playhead_ticks / total_ticks).clamp(0.0, 1.0);
-            let px = header_rect.left() + frac * width;
-            let line_painter = ui.painter();
-            line_painter.line_segment(
-                [
-                    Pos2::new(px, header_rect.top()),
-                    Pos2::new(px, matrix_rect.bottom()),
-                ],
-                Stroke::new(2.0_f32, BRASS_WORDMARK),
-            );
+            let px = header_rect_out.left() + frac * canvas_w;
+            if px >= outer_rect.left() && px <= outer_rect.right() {
+                let top_y = header_rect_out.top();
+                let bot_y = (matrix_viewport_rect.top() + all_rows_h)
+                    .min(matrix_viewport_rect.bottom())
+                    .max(header_rect_out.bottom());
+                ui.painter().line_segment(
+                    [Pos2::new(px, top_y), Pos2::new(px, bot_y)],
+                    Stroke::new(2.0_f32, BRASS_WORDMARK),
+                );
+            }
             if transport.playing {
                 ui.ctx().request_repaint();
             }
@@ -1572,20 +1853,47 @@ impl GrooveUi {
         ui: &mut egui::Ui,
         params: &GrooveParams,
         snapshot: &UiBlueprintSnapshot,
-        tracks: &[CompiledTrack],
+        arr: &CompiledArrangement,
     ) {
-        ui.label(
-            egui::RichText::new("Orchestra Roster")
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Orchestra Roster")
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let n = snapshot.recipe.directions.len();
+                let label = if n == 0 {
+                    "Score Cues...".to_string()
+                } else {
+                    format!("Score Cues ({n})")
+                };
+                if ui
+                    .small_button(egui::RichText::new(label).color(if n > 0 {
+                        BRASS_WORDMARK
+                    } else {
+                        TEXT_PRIMARY
+                    }))
+                    .on_hover_text("Edit Tutti, Movement, Bar Range, and Roster instructions")
+                    .clicked()
+                {
+                    self.direction_modal.open_for(
+                        DirectionTarget::Tutti,
+                        DirectionScope::WholeSong,
+                        &snapshot.recipe.directions,
+                        arr,
+                    );
+                }
+            });
+        });
         ui.add_space(4.0);
 
         egui::ScrollArea::vertical()
+            .id_salt("paskovich_roster_vscroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for track in tracks {
-                    self.draw_track_row(ui, params, snapshot, track);
+                for track in &arr.tracks {
+                    self.draw_track_row(ui, params, snapshot, arr, track);
                 }
             });
     }
@@ -1595,6 +1903,7 @@ impl GrooveUi {
         ui: &mut egui::Ui,
         params: &GrooveParams,
         snapshot: &UiBlueprintSnapshot,
+        arr: &CompiledArrangement,
         track: &CompiledTrack,
     ) {
         let route = snapshot
@@ -1615,45 +1924,161 @@ impl GrooveUi {
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(4))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let drag_chip = egui::Button::new("Drag .mid")
-                        .sense(Sense::click_and_drag());
-                    let drag_resp = ui.add(drag_chip);
-                    if drag_resp.drag_started() {
-                        self.trigger_drag_midi(
-                            snapshot,
-                            &ExportScope::SingleTrack {
-                                track_index: track.track_index,
+                let total_w = ui.available_width();
+                let row_h = ui.spacing().interact_size.y.max(22.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(total_w, row_h),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        self.draw_track_row_controls(ui, params, snapshot, arr, track, is_solo);
+                        let row_w = ui.available_width().max(1.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(row_w, row_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                            let drag_chip = egui::Button::new("Drag .mid")
+                                .sense(Sense::click_and_drag());
+                            let drag_resp = ui.add(drag_chip);
+                            if drag_resp.drag_started() {
+                                self.trigger_drag_midi(
+                                    snapshot,
+                                    &ExportScope::SingleTrack {
+                                        track_index: track.track_index,
+                                    },
+                                    &track.role_label,
+                                );
+                            }
+                            drag_resp.on_hover_text("Drag track SMF (.mid) to DAW or Finder");
+
+                            let dot_color = tier_color(track.energy_tier);
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
+
+                            ui.label(
+                                egui::RichText::new(&track.midi_track_name)
+                                    .strong()
+                                    .size(12.5)
+                                    .color(if is_muted { TEXT_MUTED } else { TEXT_PRIMARY }),
+                            )
+                            .on_hover_text(&stems_tooltip);
+
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(track.source_stem_ids.join("+"))
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&stems_tooltip);
                             },
-                            &track.role_label,
                         );
+                    },
+                );
+            });
+    }
+
+    fn draw_track_direction_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        params: &GrooveParams,
+        snapshot: &UiBlueprintSnapshot,
+        arr: &CompiledArrangement,
+        track: &CompiledTrack,
+    ) {
+        let stem_ids = sorted_track_stem_ids(track);
+        let track_target = DirectionTarget::Track {
+            stem_ids: stem_ids.clone(),
+            track_index: track.track_index,
+        };
+        let track_rule_count = snapshot
+            .recipe
+            .directions
+            .iter()
+            .filter(|d| {
+                let mut t = d.target.clone();
+                t.normalize();
+                t == track_target
+            })
+            .count();
+        let cue_btn_lbl = if track_rule_count > 0 {
+            format!("Cue ({track_rule_count})")
+        } else {
+            "+ Cue".to_string()
+        };
+        let cue_btn = egui::Button::new(
+            egui::RichText::new(cue_btn_lbl)
+                .size(10.5)
+                .color(if track_rule_count > 0 {
+                    BRASS_WORDMARK
+                } else {
+                    TEXT_PRIMARY
+                }),
+        )
+        .fill(WIDGET_FILL)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if track_rule_count > 0 {
+                BRASS_ACCENT
+            } else {
+                BORDER_SUBTLE
+            },
+        ));
+        if ui
+            .add(cue_btn)
+            .on_hover_text("Give whole-song or section/bar instructions to this track")
+            .clicked()
+        {
+            self.direction_modal.open_for(
+                track_target.clone(),
+                DirectionScope::WholeSong,
+                &snapshot.recipe.directions,
+                arr,
+            );
+        }
+
+        let song_art = snapshot
+            .recipe
+            .directions
+            .iter()
+            .find(|d| {
+                if !d.enabled || d.scope != DirectionScope::WholeSong {
+                    return false;
+                }
+                let mut t = d.target.clone();
+                t.normalize();
+                t == track_target
+            })
+            .and_then(|d| d.articulation);
+        let art_text = song_art.map_or("Art: Auto", articulation_label);
+        egui::ComboBox::from_id_salt(("paskovich_track_art", track.track_index))
+            .selected_text(art_text)
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(song_art.is_none(), "Auto").clicked()
+                    && let Err(e) = params.set_whole_song_track_articulation(
+                        stem_ids.clone(),
+                        track.track_index,
+                        None,
+                    )
+                {
+                    self.status_override = Some(e);
+                }
+                for art in ALL_ARTICULATIONS {
+                    if ui
+                        .selectable_label(song_art == Some(art), articulation_label(art))
+                        .clicked()
+                        && let Err(e) = params.set_whole_song_track_articulation(
+                            stem_ids.clone(),
+                            track.track_index,
+                            Some(art),
+                        )
+                    {
+                        self.status_override = Some(e);
                     }
-                    drag_resp.on_hover_text("Drag track SMF (.mid) to DAW or Finder");
-
-                    let dot_color = tier_color(track.energy_tier);
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
-
-                    ui.label(
-                        egui::RichText::new(&track.midi_track_name)
-                            .strong()
-                            .size(12.5)
-                            .color(if is_muted { TEXT_MUTED } else { TEXT_PRIMARY }),
-                    )
-                    .on_hover_text(&stems_tooltip);
-
-                    ui.label(
-                        egui::RichText::new(track.source_stem_ids.join("+"))
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    )
-                    .on_hover_text(&stems_tooltip);
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.draw_track_row_controls(ui, params, track, is_solo, is_muted);
-                    });
-                });
+                }
             });
     }
 
@@ -1661,10 +2086,12 @@ impl GrooveUi {
         &mut self,
         ui: &mut egui::Ui,
         params: &GrooveParams,
+        snapshot: &UiBlueprintSnapshot,
+        arr: &CompiledArrangement,
         track: &CompiledTrack,
         is_solo: bool,
-        is_muted: bool,
     ) {
+        let is_muted = track.muted;
         let solo_btn = if is_solo {
             egui::Button::new(egui::RichText::new("S").strong().color(CANVAS_BG))
                 .fill(Color32::from_rgb(0xC9, 0x82, 0x2B))
@@ -1716,6 +2143,26 @@ impl GrooveUi {
             )
         {
             self.status_override = Some(e);
+        }
+
+        self.draw_track_direction_controls(ui, params, snapshot, arr, track);
+    }
+
+    fn draw_center_workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &PluginContext<GrooveParams>,
+        snapshot: Option<&UiBlueprintSnapshot>,
+    ) {
+        if let Some(snap) = snapshot
+            && let Some(ref arr) = snap.arrangement
+        {
+            self.draw_timeline_and_matrix(ui, state, snap, arr);
+            ui.add_space(8.0);
+            ui.separator();
+            self.draw_track_rack(ui, state.params(), snap, arr);
+        } else {
+            self.draw_empty_drop_zone(ui);
         }
     }
 }
@@ -1796,6 +2243,18 @@ impl EditorUi<GrooveParams> for GrooveUi {
 
         if self.show_about_modal {
             self.draw_about_modal(ui.ctx());
+        } else if self.direction_modal.open
+            && let Some(ref snap) = snapshot
+            && let Some(ref arr) = snap.arrangement
+        {
+            draw_conductor_modal(
+                ui.ctx(),
+                state.params(),
+                snap,
+                arr,
+                &mut self.direction_modal,
+                &mut self.status_override,
+            );
         }
 
         egui::Panel::right("paskovich_right_controls")
@@ -1809,16 +2268,7 @@ impl EditorUi<GrooveParams> for GrooveUi {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CANVAS_BG).inner_margin(10.0))
             .show_inside(ui, |ui| {
-                if let Some(ref snap) = snapshot
-                    && let Some(ref arr) = snap.arrangement
-                {
-                    self.draw_timeline_and_matrix(ui, state, snap, arr);
-                    ui.add_space(8.0);
-                    ui.separator();
-                    self.draw_track_rack(ui, state.params(), snap, &arr.tracks);
-                } else {
-                    self.draw_empty_drop_zone(ui);
-                }
+                self.draw_center_workspace(ui, state, snapshot.as_ref());
             });
     }
 }

@@ -1,7 +1,8 @@
 """Offline model downloader and SHA-256 verification manager for groove-analyzer.
 
 Bundles strictly license-clean open checkpoints (`MIT`, `Apache-2.0`, `MPL-2.0`):
-  - `htdemucs_6s` (`MIT`, 6-stem full-mix separation)
+  - `htdemucs_ft` (`MIT`, 4-stem fine-tuned BagOfModels full-mix separator, default)
+  - `htdemucs_6s` (`MIT`, 6-stem full-mix separation / residual guitar & piano projection)
   - `drum_separator_6s.safetensors` (`MPL-2.0`, clean-room trained on StemGMD `CC-BY 4.0`)
   - `Beat This!` `final0.ckpt` (`MIT`)
   - `allin1-mlx` Harmonix fold weights (`MIT` repository)
@@ -134,13 +135,18 @@ def fetch_all_models(
         if progress_cb is not None:
             progress_cb(stage, p, msg)
 
-    # 1. Demucs htdemucs_6s (MIT) stored inside models_dir/hf_cache
-    report("fetch_demucs", 0.15, "Fetching MIT htdemucs_6s 6-stem checkpoint")
+    # 1. Demucs htdemucs_ft (MIT, default 4-stem BagOfModels) + htdemucs_6s (MIT, 6-stem / residual guitar+piano)
+    report("fetch_demucs", 0.15, "Fetching MIT htdemucs_ft + htdemucs_6s checkpoints")
     hf_cache = models_dir / "hf_cache"
     _populate_torch_hub_demucs_cache(hf_cache)
     from demucs.pretrained import get_model as demucs_get_model
 
+    demucs_get_model("htdemucs_ft")
     demucs_get_model("htdemucs_6s")
+    manifest["demucs_ft"] = {
+        "hf_cache": _to_manifest_path(hf_cache, models_dir),
+        "model": "htdemucs_ft",
+    }
     manifest["demucs_fast"] = {
         "hf_cache": _to_manifest_path(hf_cache, models_dir),
         "model": "htdemucs_6s",
@@ -238,15 +244,16 @@ def verify_local_models(models_dir: Path) -> dict[str, dict[str, str]]:
         )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    # Demucs htdemucs_6s cache (MIT)
-    dm = manifest.get("demucs_fast", {})
-    if not dm.get("hf_cache"):
-        raise RuntimeError("Missing demucs htdemucs_6s cache path in models_manifest.json")
-    hf_cache_p = _resolve_manifest_path(dm["hf_cache"], models_dir)
-    if not hf_cache_p.is_dir():
-        raise RuntimeError(f"Missing demucs cache directory: {hf_cache_p}")
-    dm["hf_cache"] = str(hf_cache_p)
-    _populate_torch_hub_demucs_cache(hf_cache_p)
+    # Demucs htdemucs_ft + htdemucs_6s cache (MIT)
+    for key_name in ("demucs_ft", "demucs_fast"):
+        dm = manifest.get(key_name, {})
+        if not dm.get("hf_cache"):
+            raise RuntimeError(f"Missing {key_name} cache path in models_manifest.json")
+        hf_cache_p = _resolve_manifest_path(dm["hf_cache"], models_dir)
+        if not hf_cache_p.is_dir():
+            raise RuntimeError(f"Missing demucs cache directory for {key_name}: {hf_cache_p}")
+        dm["hf_cache"] = str(hf_cache_p)
+        _populate_torch_hub_demucs_cache(hf_cache_p)
 
     # Clean-room 6-stem drum separator (.safetensors)
     ds = manifest.get("drum_separator", {})
