@@ -281,6 +281,10 @@ fn rt_paranoid_zero_alloc_dealloc_lock_in_steady_state_automation_jumps_and_load
                     s.wait_ms(60);
                     s.set_param(P::SeedSlot, 0.25);
                     s.wait_ms(60);
+                    s.set_param(P::DisciplineMode, 1.0); // switch Conservatory -> TotalPaskovich
+                    s.wait_ms(60);
+                    s.set_param(P::DisciplineMode, 0.5); // switch TotalPaskovich -> SlightlyPaskovich
+                    s.wait_ms(60);
                     s.set_param(P::TempoMode, 1.0); // switch HostSync -> SourceTempoMap
                 })
                 .run()
@@ -620,4 +624,103 @@ fn source_tempo_map_seek_and_pitch_bend_stop_flush_rt_clean() {
             "transport stop must reset active Expression CC 11 = 127"
         );
     });
+}
+
+#[test]
+fn discipline_mode_automation_updates_recipe_and_persists_across_state_roundtrip() {
+    let mut bp = golden_blueprint();
+    bp.generation_recipe.harmonic_divergence = 0.70;
+    bp.generation_recipe.melodic_mutation = 0.75;
+    bp.generation_recipe.discipline_mode = groove_ir::DisciplineMode::Conservatory;
+
+    let res_cons = assert_realtime_clean(|| {
+        driver!(Plugin)
+            .sample_rate(48_000.0)
+            .block_size(512)
+            .bpm(124.0)
+            .playing(true)
+            .duration(Duration::from_secs(4))
+            .capture_audio(false)
+            .capture_output_events(true)
+            .set_param(P::HarmonicDivergence, 0.85)
+            .set_param(P::MelodicMutation, 0.85)
+            .set_param(P::DisciplineMode, 0.0)
+            .setup({
+                let bp = bp.clone();
+                move |plugin, _| {
+                    plugin
+                        .params()
+                        .load_blueprint_and_compile(bp, Vec::new(), false)
+                        .unwrap();
+                }
+            })
+            .run()
+    });
+    let sig_cons = event_signature(&res_cons.output_events);
+
+    let res_raw = assert_realtime_clean(|| {
+        driver!(Plugin)
+            .sample_rate(48_000.0)
+            .block_size(512)
+            .bpm(124.0)
+            .playing(true)
+            .duration(Duration::from_secs(4))
+            .capture_audio(false)
+            .capture_output_events(true)
+            .set_param(P::HarmonicDivergence, 0.85)
+            .set_param(P::MelodicMutation, 0.85)
+            .set_param(P::DisciplineMode, 1.0)
+            .setup({
+                let bp = bp.clone();
+                move |plugin, _| {
+                    // Preserve live host param override (TotalPaskovich) across blueprint load
+                    plugin
+                        .params()
+                        .load_blueprint_and_compile(bp, Vec::new(), false)
+                        .unwrap();
+                }
+            })
+            .run()
+    });
+    assert_eq!(
+        groove_ir::DisciplineMode::from(res_raw.plugin.params().discipline_mode.value()),
+        groove_ir::DisciplineMode::TotalPaskovich
+    );
+    let recipe_after = res_raw
+        .plugin
+        .params()
+        .apply_params_to_recipe(&bp.generation_recipe);
+    assert_eq!(
+        recipe_after.discipline_mode,
+        groove_ir::DisciplineMode::TotalPaskovich
+    );
+
+    let saved = truce::core::state::snapshot_plugin(&res_raw.plugin);
+    let restored = assert_realtime_clean(|| {
+        driver!(Plugin)
+            .sample_rate(48_000.0)
+            .block_size(512)
+            .bpm(124.0)
+            .playing(true)
+            .duration(Duration::from_secs(4))
+            .capture_audio(false)
+            .capture_output_events(true)
+            .state_blob(saved)
+            .run()
+    });
+    assert_eq!(
+        groove_ir::DisciplineMode::from(restored.plugin.params().discipline_mode.value()),
+        groove_ir::DisciplineMode::TotalPaskovich
+    );
+    let sig_a = event_signature(&res_raw.output_events);
+    let sig_b = event_signature(&restored.output_events);
+    assert!(!sig_a.is_empty());
+    assert_ne!(
+        sig_cons, sig_a,
+        "Conservatory and TotalPaskovich must emit different MIDI streams under high divergence/mutation"
+    );
+    assert_eq!(
+        sig_a, sig_b,
+        "DisciplineMode = TotalPaskovich must persist identically across state save/reload"
+    );
 }

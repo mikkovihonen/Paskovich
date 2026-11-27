@@ -359,6 +359,7 @@ dependencies = [
     { name = "safetensors" },
     { name = "setuptools" },
     { name = "soundfile" },
+    { name = "swift-f0" },
     { name = "torch" },
     { name = "torchaudio" },
 ]
@@ -373,7 +374,7 @@ requires-dist = [
     { name = "all-in-one-mlx", specifier = ">=1.0.14" },
     { name = "basic-pitch", specifier = "==0.4.0" },
     { name = "beat-this", specifier = ">=1.1.0" },
-    { name = "bs-roformer", specifier = ">=1.4.0" },
+    { name = "bs-roformer", specifier = ">=1.4.1" },
     { name = "demucs", specifier = ">=4.1.0" },
     { name = "huggingface-hub", specifier = ">=0.25" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
@@ -385,6 +386,7 @@ requires-dist = [
     { name = "safetensors", specifier = ">=0.4" },
     { name = "setuptools", specifier = ">=70,<81" },
     { name = "soundfile", specifier = ">=0.13" },
+    { name = "swift-f0", specifier = ">=0.3.0" },
     { name = "torch", specifier = ">=2.6" },
     { name = "torchaudio", specifier = ">=2.6" },
 ]
@@ -1218,6 +1220,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/b7/94/0957f866030d6071bcfd285977ff3652bacf85e663a634d3172cf47055a7/sphn-0.2.1.tar.gz", hash = "sha256:3b19b1fece67d979d84080458bed545d1f55ddc5abac6ca5deae2672a184c7fe", size = 33477, upload-time = "2026-01-07T12:00:32.277Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ba/32/8b02902e52184526b666584eea85575acc12840ddd4d4f95ffca246c23b3/sphn-0.2.1-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:051458b6ab24a0c39d53b3ffe2ea83f675ae9fcc443591570caad3552fae4a78", size = 1752795, upload-time = "2026-01-07T12:00:31.04Z" },
+]
+
+[[package]]
+name = "swift-f0"
+version = "0.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "onnxruntime" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ee/9d/bd55c39bb34c5c2bb1277e7ec6f4a969eabbf02488fa3c1f756623fa76f4/swift_f0-0.3.0.tar.gz", hash = "sha256:e3abfc52cad6a7bb738660f8e93831f9084c22301ed59d541c2d16dac7a2c1ce", size = 119608, upload-time = "2026-09-25T15:36:27.153Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/21/ac6c76119a776e4281da61e22828f992bb2e34b74edfcd3987dca97a6180/swift_f0-0.3.0-py3-none-any.whl", hash = "sha256:d7240c7c94b1d3e8f0e0cd2701b79be89a0f23a19cd5f944895a6518ecad72f3", size = 116429, upload-time = "2026-09-25T15:36:25.761Z" },
 ]
 
 [[package]]

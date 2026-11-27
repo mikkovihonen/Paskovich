@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use groove_ir::{
-    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DrumLayout,
-    DynamicContour, DynamicLevel, EnergyTier, GenerationRecipe, MetricFeel, OctaveShift,
+    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DisciplineMode,
+    DrumLayout, DynamicContour, DynamicLevel, EnergyTier, GenerationRecipe, MetricFeel, OctaveShift,
     PedalMode, PitchClass, PresenceRole, PrngAlgo, RhythmicEvent, SCHEMA_VERSION, ScaleKind,
     ScoreDirection, Section, SectionLabel, SimpliceMode, SongBlueprint, SourceMeta, Stem,
     StemRole, SubdivisionKind, TempoMode, TempoPoint, TimingFeel, VoicingStyle,
@@ -163,6 +163,7 @@ fn rich_12_stem_blueprint(target_tracks: u8, layout: DrumLayout) -> SongBlueprin
             groove_fidelity: 0.9,
             harmonic_divergence: 0.65,
             melodic_mutation: 0.8,
+            discipline_mode: DisciplineMode::Conservatory,
             hardware_profile: "roland_mc707_8ch".to_string(),
             custom_profile: None,
             track_overrides: Vec::new(),
@@ -626,4 +627,37 @@ fn portamento_pedal_voicing_soli_and_tacet_work_deterministically() {
         .unwrap();
     assert!(lead_full.notes.len() > 4);
     assert_ne!(arr_full.content_hash(), baseline.content_hash());
+}
+
+#[test]
+fn discipline_mode_switch_is_deterministic_and_anchors_bass_under_conservatory() {
+    let modes = [
+        DisciplineMode::Conservatory,
+        DisciplineMode::SlightlyPaskovich,
+        DisciplineMode::TotalPaskovich,
+    ];
+    let mut mode_hashes = Vec::new();
+    for mode in modes {
+        let mut bp = rich_12_stem_blueprint(8, DrumLayout::ConsolidatedMc707);
+        bp.generation_recipe.harmonic_divergence = 0.75;
+        bp.generation_recipe.melodic_mutation = 0.85;
+        bp.generation_recipe.discipline_mode = mode;
+
+        let arr_a = compile_arrangement(&bp, &[]).expect("first compile");
+        let arr_b = compile_arrangement(&bp, &[]).expect("second compile");
+        assert_eq!(arr_a.content_hash(), arr_b.content_hash());
+        mode_hashes.push(arr_a.content_hash());
+
+        if mode == DisciplineMode::Conservatory {
+            let bass = arr_a.tracks.iter().find(|t| t.role_label == "Bass").unwrap();
+            assert!(!bass.notes.is_empty());
+            assert_eq!(
+                bass.notes[0].pitch % 12,
+                2,
+                "downbeat Bass under Conservatory D-dorian target_key must anchor on tonic D (2)"
+            );
+        }
+    }
+    let unique: BTreeSet<String> = mode_hashes.into_iter().collect();
+    assert_eq!(unique.len(), 3, "each DisciplineMode must produce a distinct deterministic arrangement");
 }

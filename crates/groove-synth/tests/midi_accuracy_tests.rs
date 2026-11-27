@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use groove_ir::{
-    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DrumLayout,
-    DynamicContour, EnergyTier, GenerationRecipe, PitchClass, PrngAlgo, RhythmicEvent,
+    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DisciplineMode,
+    DrumLayout, DynamicContour, EnergyTier, GenerationRecipe, PitchClass, PrngAlgo, RhythmicEvent,
     SCHEMA_VERSION, ScaleKind, ScoreDirection, Section, SectionLabel, SongBlueprint, SourceMeta,
     Stem, StemDomain, StemRole, SubdivisionKind, TempoMode, TempoPoint,
 };
@@ -139,6 +139,7 @@ fn base_arp_blueprint(guitar_events: Vec<RhythmicEvent>, bass_events: Vec<Rhythm
             groove_fidelity: 1.0,
             harmonic_divergence: 0.0,
             melodic_mutation: 0.0,
+            discipline_mode: DisciplineMode::Conservatory,
             hardware_profile: "roland_mc707_8ch".to_string(),
             custom_profile: None,
             track_overrides: Vec::new(),
@@ -552,5 +553,423 @@ fn source_tempo_curve_roundtrips_and_slash_chord_bass_degree_guides_root() {
         4,
         "accented downbeat under C/E slash chord must play E (pc 4), got midi {}",
         bass_tr.notes[0].pitch
+    );
+}
+
+#[test]
+fn drum_hihat_chokes_open_before_closed_and_suppresses_poly_bends() {
+    let open_ev = make_test_ev(1, 1.0, 2.0, 108, 0.9, None, None, Some(0));
+    let closed_ev = make_test_ev(1, 2.0, 0.25, 96, 0.7, None, None, Some(1));
+    let mut chord_ev1 = make_test_ev(1, 1.0, 1.0, 90, 0.8, Some(0), Some(0.4), Some(0));
+    chord_ev1.pitch_bend_cents = 33;
+    chord_ev1.voice_index = 0;
+    let mut chord_ev2 = make_test_ev(1, 1.0, 1.0, 90, 0.8, Some(4), Some(0.6), Some(0));
+    chord_ev2.pitch_bend_cents = -28;
+    chord_ev2.voice_index = 1;
+
+    let mut per_sec = BTreeMap::new();
+    per_sec.insert("open_hh_1".to_string(), 0.75);
+    per_sec.insert("closed_hh_1".to_string(), 0.70);
+    per_sec.insert("guitar_1".to_string(), 0.72);
+    let mut bp = base_arp_blueprint(vec![chord_ev1, chord_ev2], Vec::new());
+    bp.sections[0].per_stem_energy = per_sec;
+    bp.stems.retain(|s| s.id == "guitar_1");
+    bp.stems.push(Stem {
+        id: "open_hh_1".to_string(),
+        role: StemRole::DrumOpenHh,
+        domain: StemDomain::Percussive,
+        overall_energy: 0.75,
+        energy_tier: EnergyTier::High,
+        peak_section_id: "verse_1".to_string(),
+        register_midi_low: 46,
+        register_midi_high: 46,
+        robust_register_low: 46,
+        robust_register_high: 46,
+        swing_ratio: 0.5,
+        events: vec![open_ev],
+    });
+    bp.stems.push(Stem {
+        id: "closed_hh_1".to_string(),
+        role: StemRole::DrumClosedHh,
+        domain: StemDomain::Percussive,
+        overall_energy: 0.70,
+        energy_tier: EnergyTier::High,
+        peak_section_id: "verse_1".to_string(),
+        register_midi_low: 42,
+        register_midi_high: 42,
+        robust_register_low: 42,
+        robust_register_high: 42,
+        swing_ratio: 0.5,
+        events: vec![closed_ev],
+    });
+    bp.generation_recipe.drum_layout = DrumLayout::ConsolidatedGm;
+    bp.generation_recipe.target_track_count = 4;
+
+    let arr = compile_arrangement(&bp, &[]).expect("compile choke + poly bend");
+    let drums = arr.tracks.iter().find(|t| t.is_drum).expect("drum track");
+    let open_note = drums.notes.iter().find(|n| n.pitch == 46).expect("open hh note");
+    let closed_note = drums.notes.iter().find(|n| n.pitch == 42).expect("closed hh note");
+    assert!(
+        open_note.end_tick < closed_note.start_tick,
+        "open hh (end {}) must choke before closed hh (start {})",
+        open_note.end_tick,
+        closed_note.start_tick
+    );
+
+    let gtr = arr
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Harmony_Guitar")
+        .expect("guitar track");
+    let non_center_bends = gtr.pitch_bends.iter().filter(|pb| pb.value != 8192).count();
+    assert_eq!(
+        non_center_bends, 0,
+        "concurrent chord notes must suppress non-center MIDI pitch bends"
+    );
+}
+
+#[test]
+fn grid_snap_preserves_62_percent_swing_and_real_triplets_while_cleaning_slop() {
+    let mut gtr_events = vec![
+        make_test_ev(1, 1.0, 0.45, 95, 0.90, Some(0), Some(0.5), Some(1)),
+        make_test_ev(1, 1.62, 0.35, 85, 0.45, Some(2), Some(0.5), Some(2)),
+        make_test_ev(1, 2.0, 0.45, 95, 0.85, Some(0), Some(0.5), Some(3)),
+        make_test_ev(1, 2.62, 0.35, 85, 0.45, Some(2), Some(0.5), Some(4)),
+        // Honest 8th-note triplet on beat 3 (beat_pos 3.0, 3.333, 3.667)
+        make_test_ev(1, 3.0, 0.30, 92, 0.80, Some(0), Some(0.5), Some(5)),
+        make_test_ev(1, 3.333, 0.30, 82, 0.40, Some(2), Some(0.5), Some(6)),
+        make_test_ev(1, 3.667, 0.30, 82, 0.40, Some(2), Some(0.5), Some(7)),
+        // Rushed/sloppy beat 4: sluggish 4.11 + rushed 4.29
+        make_test_ev(1, 4.11, 0.18, 86, 0.70, Some(0), Some(0.5), Some(8)),
+        make_test_ev(1, 4.29, 0.22, 86, 0.40, Some(2), Some(0.5), Some(9)),
+    ];
+    for ev in &mut gtr_events {
+        ev.microtiming_ratio = 0.0;
+    }
+
+    let mut bp = base_arp_blueprint(gtr_events, vec![]);
+    bp.generation_recipe.groove_fidelity = 0.90;
+    bp.generation_recipe.discipline_mode = DisciplineMode::Conservatory;
+    let arr = compile_arrangement(&bp, &[]).expect("compile swing+triplet+slop");
+    let gtr = arr
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Harmony_Guitar")
+        .expect("guitar");
+    let starts: Vec<u64> = gtr.notes.iter().map(|n| n.start_tick).collect();
+    assert_eq!(starts.len(), 9, "all 9 plucked events must survive");
+
+    assert!(
+        (560..=620).contains(&starts[1]) && (1520..=1580).contains(&starts[3]),
+        "62% swing upbeats must preserve ~0.62 timing (595 / 1555 ticks), got {starts:?}"
+    );
+    assert!(
+        starts[4].abs_diff(1920) <= 18
+            && starts[5].abs_diff(2240) <= 22
+            && starts[6].abs_diff(2560) <= 22,
+        "honest 3-note triplet run must remain on triplet grid (1920/2240/2560), got {starts:?}"
+    );
+    assert!(
+        starts[7].abs_diff(2880) <= 25 && starts[8].abs_diff(3120) <= 28,
+        "sloppy 4.11 & 4.29 must snap tightly toward 4.00 (2880) & 4.25 (3120), got {starts:?}"
+    );
+}
+
+#[test]
+fn grid_snap_ensemble_bias_correction_and_kick_bass_pocket_lock() {
+    let kick_events = vec![
+        make_test_ev(1, 1.04, 0.45, 112, 0.95, None, None, None),
+        make_test_ev(1, 3.04, 0.45, 108, 0.90, None, None, None),
+    ];
+    let snare_events = vec![
+        make_test_ev(1, 2.04, 0.45, 106, 0.85, None, None, None),
+        make_test_ev(1, 4.04, 0.45, 106, 0.85, None, None, None),
+    ];
+    let bass_events = vec![
+        make_test_ev(1, 1.01, 0.85, 104, 0.90, Some(0), Some(0.25), Some(1)),
+        make_test_ev(1, 2.07, 0.85, 98, 0.80, Some(0), Some(0.25), Some(2)),
+        make_test_ev(1, 3.01, 0.85, 102, 0.85, Some(0), Some(0.25), Some(3)),
+        make_test_ev(1, 4.07, 0.85, 98, 0.80, Some(0), Some(0.25), Some(4)),
+    ];
+
+    let mut bp = base_arp_blueprint(vec![], bass_events);
+    bp.sections[0].per_stem_energy.insert("kick_1".into(), 0.9);
+    bp.sections[0].per_stem_energy.insert("snare_1".into(), 0.85);
+    bp.stems.retain(|s| s.id == "bass_1");
+    bp.stems.push(Stem {
+        id: "kick_1".into(),
+        role: StemRole::DrumKick,
+        domain: StemDomain::Percussive,
+        overall_energy: 0.9,
+        energy_tier: EnergyTier::High,
+        peak_section_id: "verse_1".into(),
+        register_midi_low: 36,
+        register_midi_high: 36,
+        robust_register_low: 36,
+        robust_register_high: 36,
+        swing_ratio: 0.5,
+        events: kick_events,
+    });
+    bp.stems.push(Stem {
+        id: "snare_1".into(),
+        role: StemRole::DrumSnare,
+        domain: StemDomain::Percussive,
+        overall_energy: 0.85,
+        energy_tier: EnergyTier::High,
+        peak_section_id: "verse_1".into(),
+        register_midi_low: 38,
+        register_midi_high: 38,
+        robust_register_low: 38,
+        robust_register_high: 38,
+        swing_ratio: 0.5,
+        events: snare_events,
+    });
+    bp.generation_recipe.groove_fidelity = 0.85;
+    bp.generation_recipe.target_track_count = 4;
+    bp.generation_recipe.discipline_mode = DisciplineMode::Conservatory;
+
+    let arr_cons = compile_arrangement(&bp, &[]).expect("conservatory pocket lock");
+    let drums_c = arr_cons.tracks.iter().find(|t| t.is_drum).expect("drums");
+    let bass_c = arr_cons.tracks.iter().find(|t| t.role_label == "Bass").expect("bass");
+    let mut drum_anchors: Vec<u64> = drums_c.notes.iter().map(|n| n.start_tick).collect();
+    drum_anchors.sort_unstable();
+
+    assert!(
+        drum_anchors[0] <= 18,
+        "global ensemble +0.04 beat bias should pull downbeat kick near 0, got {}",
+        drum_anchors[0]
+    );
+    for (bn, dn) in bass_c.notes.iter().zip(drum_anchors.iter()) {
+        assert!(
+            bn.start_tick.abs_diff(*dn) <= 20,
+            "bass note ({}) must pocket-lock to kick/snare anchor ({dn})",
+            bn.start_tick
+        );
+    }
+
+    bp.generation_recipe.groove_fidelity = 1.0;
+    bp.generation_recipe.discipline_mode = DisciplineMode::TotalPaskovich;
+    let arr_total = compile_arrangement(&bp, &[]).expect("total paskovich raw");
+    let drums_t = arr_total.tracks.iter().find(|t| t.is_drum).expect("drums raw");
+    assert!(drums_t.notes[0].start_tick >= 30);
+    assert_ne!(arr_cons.content_hash(), arr_total.content_hash());
+}
+
+#[test]
+fn grid_snap_tempo_adaptive_bounds_75bpm_vs_174bpm() {
+    let make_bp = |bpm: f64| {
+        let mut gtr = vec![
+            make_test_ev(1, 1.0, 0.8, 95, 0.90, Some(0), Some(0.5), Some(1)),
+            make_test_ev(1, 2.06, 0.45, 86, 0.45, Some(2), Some(0.5), Some(2)),
+            make_test_ev(1, 3.0, 0.8, 95, 0.85, Some(0), Some(0.5), Some(3)),
+            make_test_ev(1, 4.0, 0.8, 95, 0.85, Some(0), Some(0.5), Some(4)),
+        ];
+        for e in &mut gtr {
+            e.microtiming_ratio = 0.0;
+        }
+        let mut bp = base_arp_blueprint(gtr, vec![]);
+        bp.source_meta.median_bpm = bpm;
+        bp.tempo_map[0].bpm = bpm;
+        bp.generation_recipe.target_bpm = bpm;
+        bp.generation_recipe.groove_fidelity = 0.88;
+        bp.generation_recipe.discipline_mode = DisciplineMode::Conservatory;
+        bp
+    };
+
+    let arr_slow = compile_arrangement(&make_bp(75.0), &[]).expect("75 BPM");
+    let arr_fast = compile_arrangement(&make_bp(174.0), &[]).expect("174 BPM");
+    let dev_slow = arr_slow
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Harmony_Guitar")
+        .unwrap()
+        .notes[1]
+        .start_tick
+        .abs_diff(960);
+    let dev_fast = arr_fast
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Harmony_Guitar")
+        .unwrap()
+        .notes[1]
+        .start_tick
+        .abs_diff(960);
+    assert!(
+        dev_slow < dev_fast && dev_slow <= 15,
+        "at 75 BPM, +0.06 beat (~48ms) must tighten harder than at 174 BPM (~20.7ms): slow={dev_slow} vs fast={dev_fast}"
+    );
+}
+
+#[test]
+fn grid_snap_merges_drum_flams_and_preserves_guitar_strum_spread() {
+    let mut ghost_kick = make_test_ev(1, 1.042, 0.25, 48, 0.35, None, None, None);
+    ghost_kick.confidence = 0.55;
+    let kick_events = vec![make_test_ev(1, 1.0, 0.5, 114, 0.95, None, None, None), ghost_kick];
+
+    let strum_events = vec![
+        make_test_ev(1, 1.0, 1.5, 92, 0.85, None, Some(0.25), Some(77)),
+        make_test_ev(1, 1.025, 1.5, 88, 0.65, None, Some(0.50), Some(77)),
+        make_test_ev(1, 1.050, 1.5, 90, 0.65, None, Some(0.75), Some(77)),
+    ];
+
+    let mut bp = base_arp_blueprint(strum_events, vec![]);
+    bp.sections[0].per_stem_energy.insert("kick_1".into(), 0.9);
+    bp.stems.retain(|s| s.id == "guitar_1");
+    bp.stems.push(Stem {
+        id: "kick_1".into(),
+        role: StemRole::DrumKick,
+        domain: StemDomain::Percussive,
+        overall_energy: 0.9,
+        energy_tier: EnergyTier::High,
+        peak_section_id: "verse_1".into(),
+        register_midi_low: 36,
+        register_midi_high: 36,
+        robust_register_low: 36,
+        robust_register_high: 36,
+        swing_ratio: 0.5,
+        events: kick_events,
+    });
+    bp.generation_recipe.target_track_count = 4;
+    bp.generation_recipe.discipline_mode = DisciplineMode::Conservatory;
+
+    let arr_c = compile_arrangement(&bp, &[]).expect("conservatory flam + strum");
+    let kick_c = &arr_c.tracks.iter().find(|t| t.is_drum).unwrap().notes;
+    assert_eq!(kick_c.len(), 1, "sub-32ms drum flam must merge into strongest trigger");
+    assert!(kick_c[0].velocity >= 110, "kept primary hit must preserve strong velocity");
+
+    let gtr_c = &arr_c
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Harmony_Guitar")
+        .unwrap()
+        .notes;
+    assert_eq!(gtr_c.len(), 3);
+    assert!(
+        gtr_c[0].start_tick < gtr_c[1].start_tick && gtr_c[1].start_tick < gtr_c[2].start_tick,
+        "guitar poly_group_id strum spread must remain ordered and non-flattened: {gtr_c:?}"
+    );
+    assert!(gtr_c[2].start_tick.saturating_sub(gtr_c[0].start_tick) <= 60);
+
+    bp.generation_recipe.discipline_mode = DisciplineMode::TotalPaskovich;
+    let arr_t = compile_arrangement(&bp, &[]).expect("total flam");
+    assert_eq!(arr_t.tracks.iter().find(|t| t.is_drum).unwrap().notes.len(), 2);
+}
+
+fn build_jazz_drift_test_blueprint(mode: DisciplineMode) -> SongBlueprint {
+    let mut keys_ev = make_test_ev(1, 1.0, 3.8, 92, 0.85, None, Some(0.05), Some(1));
+    keys_ev.pitch_bend_cents = 40;
+    let mut lead_events = vec![
+        make_test_ev(1, 1.0, 1.5, 96, 0.90, Some(0), Some(0.55), None),
+        make_test_ev(2, 1.0, 1.0, 96, 0.80, Some(2), Some(0.60), None),
+        make_test_ev(3, 1.0, 1.0, 94, 0.70, Some(1), Some(0.60), None),
+        make_test_ev(3, 1.25, 0.5, 90, 0.50, Some(-1), Some(0.58), None),
+        make_test_ev(4, 1.0, 0.30, 90, 0.60, Some(0), Some(0.55), None),
+    ];
+    lead_events[0].pitch_bend_cents = -45; // intentional 1.5 beat bend (survives)
+    lead_events[1].pitch_bend_cents = 150; // extreme spike (muted)
+    lead_events[2].pitch_bend_cents = 75;  // whip +75c followed closely by -75c
+    lead_events[3].pitch_bend_cents = -75;
+    lead_events[4].pitch_bend_cents = 22;  // deadzone < 35c (muted)
+
+    let bass_events = vec![make_test_ev(1, 1.0, 3.8, 108, 0.95, Some(0), Some(0.25), None)];
+    let mut bp = base_arp_blueprint(vec![keys_ev], bass_events);
+    bp.stems[1].id = "keys_1".into();
+    bp.stems[1].role = StemRole::HarmonyKeys;
+    bp.stems[1].register_midi_low = 36;
+    bp.stems[1].register_midi_high = 64;
+    bp.stems[1].robust_register_low = 36;
+    bp.stems[1].robust_register_high = 64;
+    bp.stems.push(Stem {
+        id: "lead_1".into(),
+        role: StemRole::LeadMelody,
+        domain: StemDomain::Tonal,
+        overall_energy: 0.85,
+        energy_tier: EnergyTier::High,
+        peak_section_id: "verse_1".into(),
+        register_midi_low: 60,
+        register_midi_high: 76,
+        robust_register_low: 60,
+        robust_register_high: 76,
+        swing_ratio: 0.5,
+        events: lead_events,
+    });
+    bp.sections[0].per_stem_energy.clear();
+    bp.sections[0].per_stem_energy.insert("bass_1".into(), 0.85);
+    bp.sections[0].per_stem_energy.insert("keys_1".into(), 0.78);
+    bp.sections[0].per_stem_energy.insert("lead_1".into(), 0.85);
+    for ch in &mut bp.harmonic_grid {
+        ch.quality = ChordQuality::Min7;
+        ch.tension = 0.82;
+    }
+    bp.generation_recipe.harmonic_divergence = 0.80;
+    bp.generation_recipe.melodic_mutation = 0.70;
+    bp.generation_recipe.target_track_count = 4;
+    bp.generation_recipe.discipline_mode = mode;
+    bp
+}
+
+#[test]
+fn conservatory_mode_eliminates_jazz_drift_cross_track_clashes_and_glitches() {
+    let arr_cons =
+        compile_arrangement(&build_jazz_drift_test_blueprint(DisciplineMode::Conservatory), &[])
+            .expect("compile conservatory");
+    let arr_total = compile_arrangement(
+        &build_jazz_drift_test_blueprint(DisciplineMode::TotalPaskovich),
+        &[],
+    )
+    .expect("compile total");
+
+    assert_ne!(arr_cons.content_hash(), arr_total.content_hash());
+
+    let bass = arr_cons.tracks.iter().find(|t| t.role_label == "Bass").unwrap();
+    let keys = arr_cons
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Harmony_Keys")
+        .unwrap();
+    let lead = arr_cons
+        .tracks
+        .iter()
+        .find(|t| t.role_label == "Lead_Melody")
+        .unwrap();
+
+    for hn in &keys.notes {
+        for bn in &bass.notes {
+            if hn.start_tick < bn.end_tick && hn.end_tick > bn.start_tick {
+                assert!(
+                    hn.pitch > bn.pitch,
+                    "conservatory harmony pitch {} must clear bass {}",
+                    hn.pitch,
+                    bn.pitch
+                );
+            }
+        }
+    }
+    for ln in &lead.notes {
+        if ln.end_tick.saturating_sub(ln.start_tick) >= 240 {
+            for hn in &keys.notes {
+                if hn.start_tick < ln.end_tick && hn.end_tick > ln.start_tick {
+                    assert!(
+                        !matches!(hn.pitch.abs_diff(ln.pitch) % 12, 1 | 11),
+                        "sustained lead {} vs harmony {} must avoid semitone rub",
+                        ln.pitch,
+                        hn.pitch
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        keys.pitch_bends.iter().all(|pb| pb.value == 8192),
+        "conservatory must suppress harmony pitch bends"
+    );
+    assert!(
+        lead.pitch_bends.iter().any(|pb| pb.value < 8192),
+        "intentional sustained -45c bend must be preserved on Lead"
+    );
+    assert!(
+        lead.pitch_bends.iter().all(|pb| pb.value <= 8192),
+        "conservatory must mute >85c spikes and +75c whip bends on Lead: {:?}",
+        lead.pitch_bends
     );
 }

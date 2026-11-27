@@ -79,12 +79,63 @@ def _normalize_hit(wav: np.ndarray) -> np.ndarray:
     return wav / peak
 
 
+_ROLE_TO_STEM6: dict[str, str] = {
+    "drum_kick": "kick",
+    "drum_snare": "snare",
+    "drum_tom_low": "toms",
+    "drum_tom_mid": "toms",
+    "drum_tom_hi": "toms",
+    "drum_closed_hh": "hihat",
+    "drum_open_hh": "hihat",
+    "drum_ride": "ride",
+    "drum_crash": "crash",
+}
+
+
+def _build_gmd_active_time_lookup(
+    stemgmd_root: Path,
+) -> dict[tuple[str, str], Path]:
+    """Index Magenta GMD MIDI paths keyed cleanly by `(rel_parent, take_wav)`."""
+    groove_dir = stemgmd_root / "groove"
+    if not (groove_dir / "info.csv").is_file():
+        return {}
+    from drum_trainer.gmd_labels import _load_gmd_info_index
+
+    midi_by_key: dict[tuple[str, str], Path] = {}
+    info = _load_gmd_info_index(groove_dir)
+    for midi_rel in sorted(info.keys()):
+        mid_path = groove_dir / midi_rel
+        if not mid_path.is_file():
+            continue
+        rel_p = Path(midi_rel)
+        key = (rel_p.parent.as_posix(), f"{rel_p.stem}.wav")
+        midi_by_key[key] = mid_path
+    return midi_by_key
+
+
+def _parse_active_times_for_midi(
+    mid_path: Path, cache: dict[Path, dict[str, list[float]]]
+) -> dict[str, list[float]]:
+    if mid_path in cache:
+        return cache[mid_path]
+    from drum_trainer.gmd_labels import parse_gmd_midi_events
+
+    buckets: dict[str, list[float]] = {}
+    for ev in parse_gmd_midi_events(mid_path):
+        s6 = _ROLE_TO_STEM6.get(ev.role)
+        if s6:
+            buckets.setdefault(s6, []).append(ev.time_sec)
+    cache[mid_path] = buckets
+    return buckets
+
+
 @dataclass
 class StemGMDSessionGroup:
-    """Multi-track StemGMD recording folder keyed by kit + stem files."""
+    """Multi-track StemGMD recording folder keyed by kit + stem files + optional MIDI anchors."""
 
     kit: str
     stems: dict[str, list[Path]]
+    active_times: dict[str, list[float]] | None = None
 
 
 class StemGMD6Dataset(Dataset):
@@ -139,12 +190,24 @@ class StemGMD6Dataset(Dataset):
                     self.single_hits[kit_name] = pieces
 
         # 2. Index extracted full session directories (eval_session or full StemGMD)
+        self._gmd_midi_paths = _build_gmd_active_time_lookup(self.root)
+        self._gmd_parsed_cache: dict[Path, dict[str, list[float]]] = {}
         self.sessions: list[StemGMDSessionGroup] = []
         for sub_name in ("StemGMD_eval_session", "StemGMD"):
             sub_dir = self.root / sub_name
             if not sub_dir.is_dir():
                 continue
             self._index_session_tree(sub_dir, allowed_kits)
+
+        # Build fast stratified index of sessions per scarce stem
+        self.sessions_by_stem: dict[str, list[int]] = {s: [] for s in DRUM_STEMS_6}
+        for s_idx, sess in enumerate(self.sessions):
+            for st_name in DRUM_STEMS_6:
+                if st_name not in sess.stems:
+                    continue
+                if sess.active_times is not None and not sess.active_times.get(st_name):
+                    continue
+                self.sessions_by_stem[st_name].append(s_idx)
 
         if not self.single_hits and not self.sessions:
             raise FileNotFoundError(
@@ -181,9 +244,22 @@ class StemGMD6Dataset(Dataset):
             else:
                 flat_dirs.add(wav_path.parent)
 
-        for (kit_match, _, _), by_target in sorted(by_take.items()):
+        for (kit_match, kit_root, take_name), by_target in sorted(by_take.items()):
             if len(by_target) >= 3:
-                self.sessions.append(StemGMDSessionGroup(kit=kit_match, stems=by_target))
+                rel_sess = f"{kit_root.parent.parent.name}/{kit_root.parent.name}"
+                mid_p = self._gmd_midi_paths.get((rel_sess, take_name))
+                active_t = (
+                    _parse_active_times_for_midi(mid_p, self._gmd_parsed_cache)
+                    if mid_p is not None
+                    else None
+                )
+                self.sessions.append(
+                    StemGMDSessionGroup(
+                        kit=kit_match,
+                        stems=by_target,
+                        active_times=active_t,
+                    )
+                )
 
         if self.sessions:
             return
@@ -412,21 +488,38 @@ class StemGMD6Dataset(Dataset):
         return targets
 
     def _slice_from_session(self, rng: random.Random) -> np.ndarray:
-        sess = rng.choice(self.sessions)
-        stem_idx = {name: i for i, name in enumerate(DRUM_STEMS_6)}
+        # Stratified rare-stem focus prevents toms/ride/crash from being starved by dense kick/snare crops
+        avail_focus = [s for s in DRUM_STEMS_6 if self.sessions_by_stem.get(s)]
+        focus_stem: str | None = None
+        if avail_focus and rng.random() < 0.78:
+            w_map = {"toms": 0.25, "crash": 0.24, "ride": 0.22, "hihat": 0.13, "snare": 0.08, "kick": 0.08}
+            focus_stem = rng.choices(avail_focus, weights=[w_map[s] for s in avail_focus])[0]
+            sess = self.sessions[rng.choice(self.sessions_by_stem[focus_stem])]
+        else:
+            sess = rng.choice(self.sessions)
 
+        stem_idx = {name: i for i, name in enumerate(DRUM_STEMS_6)}
         any_path = next(iter(sess.stems.values()))[0]
         info = sf.info(any_path)
         max_start = max(0, int(info.frames) - self.segment_len)
 
         best_targets: np.ndarray | None = None
-        best_peak = -1.0
-        n_tries = 6 if max_start > 0 else 1
+        best_score = -1.0
+        anchors = sess.active_times.get(focus_stem, []) if (focus_stem and sess.active_times) else []
+        n_tries = 1 if (anchors or max_start == 0) else 6
 
         for _ in range(n_tries):
-            start = rng.randint(0, max_start) if max_start > 0 else 0
+            if anchors and max_start > 0:
+                anchor_s = rng.choice(anchors)
+                center = int(round((anchor_s - rng.uniform(0.15, max(0.25, self.segment_len / self.sr - 0.30))) * self.sr))
+                start = max(0, min(max_start, center))
+            else:
+                start = rng.randint(0, max_start) if max_start > 0 else 0
+
             cand = np.zeros((len(DRUM_STEMS_6), 2, self.segment_len), dtype=np.float32)
-            stem_gains = {name: rng.uniform(0.70, 1.25) for name in DRUM_STEMS_6}
+            stem_gains = {name: rng.uniform(0.75, 1.30) for name in DRUM_STEMS_6}
+            if focus_stem in ("toms", "ride", "crash") and rng.random() < 0.45:
+                stem_gains[focus_stem] = rng.uniform(1.10, 1.55)
             for target_name, paths in sess.stems.items():
                 if target_name not in stem_idx:
                     continue
@@ -446,11 +539,14 @@ class StemGMD6Dataset(Dataset):
                     n = min(self.segment_len, arr.shape[1])
                     t_buf[:, :n] += arr[:, :n] * gain
 
-            cand_peak = float(np.max(np.abs(cand.sum(axis=0))))
-            if cand_peak > best_peak:
-                best_peak = cand_peak
+            if focus_stem is not None:
+                cand_score = float(np.max(np.abs(cand[stem_idx[focus_stem]])))
+            else:
+                cand_score = float(np.max(np.abs(cand.sum(axis=0))))
+            if cand_score > best_score:
+                best_score = cand_score
                 best_targets = cand
-            if cand_peak >= 0.03:
+            if cand_score >= 0.025:
                 break
 
         assert best_targets is not None

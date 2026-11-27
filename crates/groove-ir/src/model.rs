@@ -329,6 +329,16 @@ pub enum TempoMode {
     SourceTempoMap,
 }
 
+/// Musical coherence and intelligent grid snapping discipline tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DisciplineMode {
+    #[default]
+    Conservatory,
+    SlightlyPaskovich,
+    TotalPaskovich,
+}
+
 /// Metadata describing the analyzed source audio file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -636,6 +646,7 @@ pub struct GenerationRecipe {
     pub groove_fidelity: f64,
     pub harmonic_divergence: f64,
     pub melodic_mutation: f64,
+    pub discipline_mode: DisciplineMode,
     pub hardware_profile: String,
     #[serde(default)]
     pub custom_profile: Option<HardwareProfile>,
@@ -660,6 +671,7 @@ impl Default for GenerationRecipe {
             groove_fidelity: 0.90,
             harmonic_divergence: 0.65,
             melodic_mutation: 0.80,
+            discipline_mode: DisciplineMode::Conservatory,
             hardware_profile: "roland_mc707_8ch".to_string(),
             custom_profile: None,
             track_overrides: Vec::new(),

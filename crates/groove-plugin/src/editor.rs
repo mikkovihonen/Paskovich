@@ -248,17 +248,29 @@ pub fn knob_dynamic_sublabel(param_id: P, norm_val: f32) -> &'static str {
                 "Unrecognizable"
             }
         }
+        P::DisciplineMode => {
+            if norm_val < 0.25 {
+                "Strict Theory & Tight Quantize"
+            } else if norm_val < 0.75 {
+                "Light Extensions & Live Feel"
+            } else {
+                "Unfiltered Paskovich Mayhem"
+            }
+        }
         _ => "",
     }
 }
 
-/// Canonical deadpan tooltip copy for the three Maestro knobs.
+/// Canonical deadpan tooltip copy for the three Maestro knobs and Maestro Restraint selector.
 #[must_use]
 pub fn knob_tooltip(param_id: P) -> &'static str {
     match param_id {
         P::GrooveFidelity => "How tightly you cling to the beat while everything else falls apart.",
         P::HarmonicDivergence => "Wrong chords, played with unwavering conviction.",
         P::MelodicMutation => "Forgot the melody entirely; decided to improvise.",
+        P::DisciplineMode => {
+            "How tightly the Maestro suppresses jazz drift, microtiming slop, and pitch glitches."
+        }
         _ => "",
     }
 }
@@ -387,6 +399,70 @@ fn draw_maestro_knob(
         ui.label(egui::RichText::new(sublabel).size(9.0).color(TEXT_MUTED))
             .on_hover_text(tooltip);
     });
+}
+
+fn draw_discipline_selector(ui: &mut egui::Ui, state: &PluginContext<GrooveParams>) {
+    let param_id: u32 = P::DisciplineMode.into();
+    let norm_val = state.get_param(param_id);
+    let active_idx = if norm_val < 0.25 {
+        0usize
+    } else if norm_val < 0.75 {
+        1usize
+    } else {
+        2usize
+    };
+    let tooltip = knob_tooltip(P::DisciplineMode);
+    let sublabel = knob_dynamic_sublabel(P::DisciplineMode, norm_val);
+    let segments = [
+        (
+            "Conservatory",
+            "Tightly enforce diatonic voice leading, intelligent beat snap, and glitch removal.",
+        ),
+        (
+            "Slightly Paskovich",
+            "Relax extensions and keep mild human rubato while still curbing extreme chaos.",
+        ),
+        (
+            "Total Paskovich",
+            "Unfiltered chromatic chaos, raw transcription jitter, and unbridled pitch bends.",
+        ),
+    ];
+
+    ui.label(egui::RichText::new("Maestro Restraint").size(11.5).color(TEXT_MUTED))
+        .on_hover_text(tooltip);
+    ui.add_space(3.0);
+
+    let avail = ui.available_width().max(240.0);
+    let seg_w = ((avail - 8.0) / 3.0).max(74.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (idx, (label, seg_tip)) in segments.iter().enumerate() {
+            let selected = idx == active_idx;
+            let fill = if selected { BRASS_ACCENT } else { WIDGET_FILL };
+            let text_col = if selected { CANVAS_BG } else { TEXT_PRIMARY };
+            let stroke = if selected {
+                Stroke::new(1.0_f32, BRASS_WORDMARK)
+            } else {
+                Stroke::new(1.0_f32, BORDER_SUBTLE)
+            };
+            let rich = if selected {
+                egui::RichText::new(*label).size(9.8).strong().color(text_col)
+            } else {
+                egui::RichText::new(*label).size(9.8).color(text_col)
+            };
+            let btn = egui::Button::new(rich)
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(4))
+                .min_size(Vec2::new(seg_w, 24.0));
+            if ui.add(btn).on_hover_text(*seg_tip).clicked() {
+                state.automate(param_id, discrete_norm(idx, 3));
+            }
+        }
+    });
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(sublabel).size(9.5).color(TEXT_MUTED))
+        .on_hover_text(tooltip);
 }
 
 fn capture_param_norms(params: &GrooveParams) -> Vec<(u32, f64)> {
@@ -1241,7 +1317,10 @@ impl GrooveUi {
             draw_maestro_knob(&mut cols[2], state, P::MelodicMutation, "Hubris");
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
+        draw_discipline_selector(ui, state);
+
+        ui.add_space(8.0);
         ui.label(
             egui::RichText::new("Orchestra Size (1..16)")
                 .size(11.5)

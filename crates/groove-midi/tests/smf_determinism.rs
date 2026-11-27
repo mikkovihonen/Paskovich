@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
 use groove_ir::{
-    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DynamicContour,
-    DynamicLevel, PedalMode, PersistedPluginState, RhythmicEvent, SCHEMA_VERSION, ScoreDirection,
-    SimpliceMode, SongBlueprint, StemDomain, StemRole, SubdivisionKind, TempoMode, TempoPoint,
-    decode_gbir, encode_gbir,
+    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DisciplineMode,
+    DynamicContour, DynamicLevel, PedalMode, PersistedPluginState, RhythmicEvent, SCHEMA_VERSION,
+    ScoreDirection, SimpliceMode, SongBlueprint, StemDomain, StemRole, SubdivisionKind, TempoMode,
+    TempoPoint, decode_gbir, encode_gbir,
 };
 use groove_midi::{ExportScope, export_smf_bytes, smf_sha256, validate_smf_bytes};
 use groove_synth::compile_arrangement;
@@ -330,4 +330,41 @@ fn smf_export_encodes_pitch_bends_cc11_and_clip_tail_resets() {
     )
     .expect("export section clip");
     let _ = validate_smf_bytes(&clip_bytes).expect("valid section clip");
+}
+
+#[test]
+fn smf_determinism_and_gbir_reload_across_all_discipline_modes() {
+    let mut digests = Vec::new();
+    for mode in [
+        DisciplineMode::Conservatory,
+        DisciplineMode::SlightlyPaskovich,
+        DisciplineMode::TotalPaskovich,
+    ] {
+        let mut bp = golden_blueprint();
+        bp.generation_recipe.harmonic_divergence = 0.65;
+        bp.generation_recipe.melodic_mutation = 0.70;
+        bp.generation_recipe.discipline_mode = mode;
+
+        let arr1 = compile_arrangement(&bp, &[]).expect("compile 1");
+        let arr2 = compile_arrangement(&bp, &[]).expect("compile 2");
+        let bytes1 = export_smf_bytes(&arr1, &ExportScope::FullSong).expect("smf 1");
+        let bytes2 = export_smf_bytes(&arr2, &ExportScope::FullSong).expect("smf 2");
+        assert_eq!(bytes1, bytes2);
+
+        let state = PersistedPluginState {
+            recipe: bp.generation_recipe.clone(),
+            blueprint: Some(bp),
+            track_routing: Vec::new(),
+        };
+        let blob = encode_gbir(&state).expect("encode gbir");
+        let restored = decode_gbir(&blob).expect("decode gbir");
+        let restored_bp = restored.blueprint.expect("bp");
+        assert_eq!(restored_bp.generation_recipe.discipline_mode, mode);
+        let arr3 = compile_arrangement(&restored_bp, &[]).expect("compile restored");
+        let bytes3 = export_smf_bytes(&arr3, &ExportScope::FullSong).expect("smf restored");
+        assert_eq!(bytes1, bytes3);
+        digests.push(smf_sha256(&bytes1));
+    }
+    let uniq: std::collections::BTreeSet<String> = digests.into_iter().collect();
+    assert_eq!(uniq.len(), 3, "each DisciplineMode must emit distinct deterministic SMF bytes");
 }

@@ -1,9 +1,10 @@
-"""Resumable Zenodo StemGMD (CC-BY 4.0) downloader and space-safe extractor.
+"""Resumable Zenodo StemGMD (CC-BY 4.0) & Magenta GMD MIDI downloader and extractor.
 
-Zenodo records:
-  - Part 1 (7860223): StemGMD.z01..StemGMD.z06 (~186.83 GB)
-  - Part 2 (7882857): StemGMD.zip (~24.71 GB), StemGMD_eval_session.zip (~5.04 GB),
-                      StemGMD_single_hits.zip (~200 MB), unzip_StemGMD.sh
+Archives:
+  - Magenta Groove MIDI-only (`CC-BY 4.0`, 3.26 MB): `groove-v1.0.0-midionly.zip`
+  - Zenodo Part 1 (`7860223`, `CC-BY 4.0`): `StemGMD.z01..StemGMD.z06` (~186.83 GB)
+  - Zenodo Part 2 (`7882857`, `CC-BY 4.0`): `StemGMD.zip` (~24.71 GB),
+    `StemGMD_eval_session.zip` (~5.04 GB), `StemGMD_single_hits.zip` (~200 MB)
 """
 
 from __future__ import annotations
@@ -11,19 +12,22 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Iterable
 
 ZENODO_RECORDS: dict[str, str] = {
     "part1": "https://zenodo.org/api/records/7860223",
     "part2": "https://zenodo.org/api/records/7882857",
 }
+GROOVE_MIDI_URL = (
+    "https://storage.googleapis.com/magentadata/datasets/groove/groove-v1.0.0-midionly.zip"
+)
+GROOVE_MIDI_SIZE = 3_260_318
+GROOVE_MIDI_SHA256 = "651cbc524ffb891be1a3e46d89dc82a1cecb09a57c748c7b45b844c4841dcc1e"
 
 DEFAULT_STEMGMD_DIR = Path("/Volumes/Backup/paskovich/StemGMD")
 
@@ -35,28 +39,29 @@ def _fetch_record(url: str) -> list[dict]:
     return sorted(data.get("files", []), key=lambda f: f["key"])
 
 
-def _md5_file(path: Path) -> str:
-    h = hashlib.md5()
+def _hash_file(path: Path, algo: str) -> str:
+    h = hashlib.new(algo)
     with path.open("rb") as f:
         while chunk := f.read(4 * 1024 * 1024):
             h.update(chunk)
     return h.hexdigest()
 
 
-def _verify_md5(path: Path, expected_checksum: str) -> bool:
-    if not expected_checksum.startswith("md5:"):
-        return True
-    expected = expected_checksum.split(":", 1)[1].strip().lower()
-    return _md5_file(path) == expected
+def _verify_checksum(path: Path, expected_checksum: str) -> bool:
+    if expected_checksum.startswith("md5:"):
+        return _hash_file(path, "md5") == expected_checksum.split(":", 1)[1].strip().lower()
+    if expected_checksum.startswith("sha256:"):
+        return _hash_file(path, "sha256") == expected_checksum.split(":", 1)[1].strip().lower()
+    return True
 
 
-def _download_resumable(url: str, dest: Path, expected_size: int, expected_md5: str) -> None:
+def _download_resumable(url: str, dest: Path, expected_size: int, expected_checksum: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file() and dest.stat().st_size == expected_size:
-        if _verify_md5(dest, expected_md5):
-            print(f"[ok] {dest.name} ({expected_size / 1e9:.2f} GB) MD5 verified", flush=True)
+        if _verify_checksum(dest, expected_checksum):
+            print(f"[ok] {dest.name} ({expected_size / 1e6:.2f} MB) checksum verified", flush=True)
             return
-        print(f"[warn] {dest.name} failed MD5; re-downloading", flush=True)
+        print(f"[warn] {dest.name} failed checksum; re-downloading", flush=True)
         dest.unlink()
 
     cmd = [
@@ -76,8 +81,8 @@ def _download_resumable(url: str, dest: Path, expected_size: int, expected_md5: 
     proc = subprocess.run(cmd, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"curl failed downloading {dest.name} (rc={proc.returncode})")
-    if not _verify_md5(dest, expected_md5):
-        raise RuntimeError(f"MD5 mismatch after downloading {dest}")
+    if not _verify_checksum(dest, expected_checksum):
+        raise RuntimeError(f"Checksum mismatch after downloading {dest}")
     dt = max(0.1, time.time() - t0)
     print(
         f"[done] {dest.name} ({dest.stat().st_size / 1e6:.1f} MB in {dt:.1f}s)",
@@ -128,25 +133,36 @@ def fetch_stemgmd(
     extract: bool = True,
     keep_archives: bool = True,
 ) -> Path:
-    """Download requested StemGMD (`CC-BY 4.0`) archives into `dest_dir`.
+    """Download requested StemGMD & Magenta Groove MIDI (`CC-BY 4.0`) archives into `dest_dir`.
 
     Modes:
-      - `single_hits`: 200 MB (`StemGMD_single_hits.zip`)
-      - `eval_session`: `single_hits` + 5.04 GB (`StemGMD_eval_session.zip`)
+      - `midi_only`: 3.26 MB (`groove-v1.0.0-midionly.zip`)
+      - `single_hits`: MIDI + 200 MB (`StemGMD_single_hits.zip`)
+      - `eval_session`: MIDI + `single_hits` + 5.04 GB (`StemGMD_eval_session.zip`)
       - `all`: `eval_session` + full 211.5 GB multi-part `StemGMD.z01..z06` + `StemGMD.zip`
     """
     dest_dir = Path(dest_dir).expanduser().resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    p2_files = {f["key"]: f for f in _fetch_record(ZENODO_RECORDS["part2"])}
-    targets: list[dict] = [p2_files["StemGMD_single_hits.zip"]]
-    if mode in ("eval_session", "all"):
-        targets.append(p2_files["StemGMD_eval_session.zip"])
-    if mode == "all":
-        p1_files = {f["key"]: f for f in _fetch_record(ZENODO_RECORDS["part1"])}
-        for i in range(1, 7):
-            targets.append(p1_files[f"StemGMD.z0{i}"])
-        targets.append(p2_files["StemGMD.zip"])
+    targets: list[dict] = [
+        {
+            "key": "groove-v1.0.0-midionly.zip",
+            "size": GROOVE_MIDI_SIZE,
+            "checksum": f"sha256:{GROOVE_MIDI_SHA256}",
+            "links": {"self": GROOVE_MIDI_URL},
+        }
+    ]
+
+    if mode != "midi_only":
+        p2_files = {f["key"]: f for f in _fetch_record(ZENODO_RECORDS["part2"])}
+        targets.append(p2_files["StemGMD_single_hits.zip"])
+        if mode in ("eval_session", "all"):
+            targets.append(p2_files["StemGMD_eval_session.zip"])
+        if mode == "all":
+            p1_files = {f["key"]: f for f in _fetch_record(ZENODO_RECORDS["part1"])}
+            for i in range(1, 7):
+                targets.append(p1_files[f"StemGMD.z0{i}"])
+            targets.append(p2_files["StemGMD.zip"])
 
     required_bytes = sum(int(f["size"]) for f in targets)
     missing_bytes = sum(
@@ -154,10 +170,10 @@ def fetch_stemgmd(
         for f in targets
     )
     free_bytes = shutil.disk_usage(dest_dir).free
-    if free_bytes < missing_bytes + 10_000_000_000:
+    if free_bytes < missing_bytes + 5_000_000_000:
         raise RuntimeError(
             f"Not enough disk space in {dest_dir}: {free_bytes / 1e9:.1f} GB free, "
-            f"need > {(missing_bytes + 10e9) / 1e9:.1f} GB (total archive set {required_bytes / 1e9:.1f} GB)"
+            f"need > {(missing_bytes + 5e9) / 1e9:.1f} GB (total archive set {required_bytes / 1e9:.1f} GB)"
         )
 
     for entry in targets:
@@ -170,6 +186,7 @@ def fetch_stemgmd(
 
     if extract:
         for name, sentinel in (
+            ("groove-v1.0.0-midionly.zip", dest_dir / "groove" / "info.csv"),
             ("StemGMD_single_hits.zip", dest_dir / "StemGMD_single_hits"),
             (
                 "StemGMD_eval_session.zip",
@@ -177,7 +194,8 @@ def fetch_stemgmd(
             ),
         ):
             zp = dest_dir / name
-            if zp.is_file() and not sentinel.is_dir():
+            sentinel_ok = sentinel.is_file() if sentinel.suffix else sentinel.is_dir()
+            if zp.is_file() and not sentinel_ok:
                 print(f"[extract] {zp.name} -> {dest_dir}", flush=True)
                 subprocess.run(["unzip", "-q", "-o", str(zp), "-d", str(dest_dir)], check=True)
         full_marker = dest_dir / "StemGMD" / ".full_extracted"
@@ -188,11 +206,11 @@ def fetch_stemgmd(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Fetch StemGMD (CC-BY 4.0) archives from Zenodo.")
+    parser = argparse.ArgumentParser(description="Fetch StemGMD + GMD MIDI (CC-BY 4.0) archives.")
     parser.add_argument("--dest", type=Path, default=DEFAULT_STEMGMD_DIR)
     parser.add_argument(
         "--mode",
-        choices=("single_hits", "eval_session", "all"),
+        choices=("midi_only", "single_hits", "eval_session", "all"),
         default="eval_session",
     )
     parser.add_argument("--no-extract", action="store_true")

@@ -24,9 +24,11 @@ import soundfile as sf
 import torch
 
 from groove_analyzer.drum_separator import DrumSeparator6
+from groove_analyzer.drum_transcriber import DrumTranscriber, PredictedDrumHit
 from groove_analyzer.features import (
     build_beat_grid,
     extract_drum_stems,
+    extract_drum_stems_neural,
     extract_harmonic_grid,
     extract_tonal_stems,
     finalize_sections_and_stems,
@@ -34,6 +36,7 @@ from groove_analyzer.features import (
 )
 from groove_analyzer.model_manager import DEFAULT_MODELS_DIR, verify_local_models
 from groove_analyzer.models import (
+    DisciplineMode,
     DrumLayout,
     GenerationRecipe,
     PrngAlgo,
@@ -357,23 +360,94 @@ def _separate_drums_6s(
     return out_paths
 
 
+def _transcribe_drums_neural(
+    drums_wav: Path,
+    manifest: dict[str, dict[str, str]],
+) -> dict[str, list[PredictedDrumHit]] | None:
+    dt_info = manifest.get("drum_transcriber")
+    if not isinstance(dt_info, dict) or not dt_info.get("ckpt"):
+        return None
+    ckpt_path = Path(dt_info["ckpt"])
+    cfg_path = Path(dt_info["config"]) if dt_info.get("config") else None
+    if not ckpt_path.is_file():
+        return None
+
+    audio, sr = sf.read(drums_wav, dtype="float32")
+    if audio.ndim == 1:
+        audio = np.stack([audio, audio], axis=1)
+    elif audio.shape[1] > 2:
+        audio = audio[:, :2]
+    tensor = torch.from_numpy(audio.T.copy())
+    if sr != 44100:
+        import librosa
+
+        mono_or_stereo = np.stack(
+            [
+                librosa.resample(audio[:, 0], orig_sr=sr, target_sr=44100),
+                librosa.resample(audio[:, 1], orig_sr=sr, target_sr=44100),
+            ],
+            axis=0,
+        ).astype(np.float32)
+        tensor = torch.from_numpy(mono_or_stereo)
+
+    transcriber = DrumTranscriber(ckpt_path, cfg_path)
+    try:
+        return transcriber.transcribe(tensor)
+    finally:
+        del transcriber
+        _mps_cleanup()
+
+
 def _track_beats_beat_this(
     norm_wav_path: Path,
     manifest: dict[str, dict[str, str]],
 ) -> tuple[list[float], list[float]]:
-    from beat_this.inference import File2Beats
+    from beat_this.inference import Audio2Frames
+    from beat_this.model.postprocessor import Postprocessor
+    from beat_this.preprocessing import load_audio
 
     ckpt = manifest["beat_this"]["ckpt"]
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     tracker = None
     try:
-        tracker = File2Beats(checkpoint_path=ckpt, device=device, dbn=False)
-        beats, downbeats = tracker(str(norm_wav_path))
+        tracker = Audio2Frames(checkpoint_path=ckpt, device=device, float16=False)
+        signal, sr = load_audio(str(norm_wav_path))
+        beat_logits, downbeat_logits = tracker(signal, sr)
+        pp = Postprocessor(type="minimal", fps=50)
+        beats_raw, downbeats_raw = pp(beat_logits, downbeat_logits)
+
+        logits_np = beat_logits.detach().cpu().numpy().astype(np.float64)
+        fps = 50.0
+        beats_refined: list[float] = []
+        for t in beats_raw:
+            k = int(round(float(t) * fps))
+            if 0 < k < len(logits_np) - 1:
+                a, b, c = logits_np[k - 1], logits_np[k], logits_np[k + 1]
+                denom = a - 2.0 * b + c
+                delta = 0.5 * (a - c) / denom if abs(denom) > 1e-6 else 0.0
+                delta = float(np.clip(delta, -0.5, 0.5))
+                beats_refined.append(max(0.0, (k + delta) / fps))
+            else:
+                beats_refined.append(max(0.0, float(t)))
+
+        if beats_refined:
+            beats_arr = np.asarray(beats_refined, dtype=np.float64)
+            downbeats_refined = [
+                float(beats_arr[int(np.argmin(np.abs(beats_arr - float(d))))])
+                for d in downbeats_raw
+            ]
+            # Deduplicate snapped downbeats while preserving chronological order
+            dedup_downs: list[float] = []
+            for d in sorted(downbeats_refined):
+                if not dedup_downs or (d - dedup_downs[-1]) > 0.15:
+                    dedup_downs.append(d)
+        else:
+            dedup_downs = [float(d) for d in downbeats_raw]
     finally:
         del tracker
         _mps_cleanup()
 
-    return [float(b) for b in beats], [float(d) for d in downbeats]
+    return beats_refined, dedup_downs
 
 
 def _analyze_structure_allin1_mlx(
@@ -482,6 +556,7 @@ def run_analysis(
             drum_sub_paths = _separate_drums_6s(
                 stem_6_paths["drums"], job_root / "drum_stems", manifest
             )
+            neural_drum_hits = _transcribe_drums_neural(stem_6_paths["drums"], manifest)
 
             emit("beats", 0.60, "Measuring how badly the drummer drifted...")
             beats_s, downbeats_s = _track_beats_beat_this(norm_wav, manifest)
@@ -500,11 +575,16 @@ def run_analysis(
                 rms_frames = np.sqrt(
                     np.mean(np.square(wav_mono[: n_frames * win_n].reshape(n_frames, win_n)), axis=1)
                 )
-                peak_rms = float(np.max(rms_frames))
-                active_idx = np.where(rms_frames >= max(1.5e-3, 0.025 * peak_rms))[0]
+                nonzero_frames = rms_frames[rms_frames > 1e-4]
+                ref_rms = (
+                    float(np.percentile(nonzero_frames, 90))
+                    if len(nonzero_frames) > 0
+                    else float(np.max(rms_frames))
+                )
+                active_idx = np.where(rms_frames >= max(2.0e-3, 0.08 * ref_rms))[0]
                 if len(active_idx) > 0:
                     active_end_sec = float(
-                        min(duration_sec, ((int(active_idx[-1]) + 1) * win_n) / 44100.0 + 0.15)
+                        min(duration_sec, ((int(active_idx[-1]) + 1) * win_n) / 44100.0 + 0.04)
                     )
             snapped_sections = snap_sections_to_downbeats(raw_segments, grid, active_end_sec=active_end_sec)
 
@@ -527,7 +607,16 @@ def run_analysis(
                 section_spans_sec.append((sec_id, t0, max(t0 + 0.05, t1)))
 
             emit("features", 0.85, "Discarding your melodies. Keeping only the skeleton...")
-            drum_raw, drum_energy = extract_drum_stems(drum_sub_paths, grid, section_spans_sec)
+            if neural_drum_hits is not None:
+                drum_raw, drum_energy = extract_drum_stems_neural(
+                    neural_drum_hits,
+                    stem_6_paths["drums"],
+                    drum_sub_paths,
+                    grid,
+                    section_spans_sec,
+                )
+            else:
+                drum_raw, drum_energy = extract_drum_stems(drum_sub_paths, grid, section_spans_sec)
 
             tonal_paths = {k: v for k, v in stem_6_paths.items() if k != "drums"}
             from basic_pitch.inference import Model as BPModel
@@ -576,6 +665,7 @@ def run_analysis(
                     groove_fidelity=0.90,
                     harmonic_divergence=0.65,
                     melodic_mutation=0.80,
+                    discipline_mode=DisciplineMode.CONSERVATORY,
                     hardware_profile="roland_mc707_8ch",
                 ),
             )

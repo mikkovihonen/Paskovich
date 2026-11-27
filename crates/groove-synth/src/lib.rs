@@ -3,6 +3,7 @@
 
 pub mod directions;
 pub mod error;
+pub mod grid_snap;
 pub mod harmony;
 pub mod reducer;
 pub mod resynth;
@@ -137,6 +138,7 @@ pub fn compile_arrangement(
         track_routing,
     );
 
+    let ensemble_grid = grid_snap::EnsembleGridContext::build(blueprint, &timing);
     let dir_table = directions::InstructionTable::build(blueprint, &timing, &section_markers);
     dir_table.populate_section_headers(&mut section_markers);
     let global_soli_spans = dir_table.collect_global_soli_spans(&plans);
@@ -147,7 +149,7 @@ pub fn compile_arrangement(
 
     for plan in &plans {
         let dir_ctx = dir_table.track_context(plan, &global_soli_spans);
-        let (notes, pitch_bends) = resynth::synthesize_track_notes(
+        let (notes, pitch_bends) = resynth::synthesize_track_notes_with_grid(
             plan,
             blueprint,
             &timing,
@@ -155,6 +157,7 @@ pub fn compile_arrangement(
             &chords,
             &profile,
             &dir_ctx,
+            &ensemble_grid,
         );
         let control_changes = build_track_control_changes(
             &section_markers,
@@ -164,14 +167,6 @@ pub fn compile_arrangement(
             &tempo_events,
         );
         let clip_cues = dir_ctx.summarize_clips(&section_markers);
-        push_track_timeline_events(
-            plan,
-            &control_changes,
-            &pitch_bends,
-            &notes,
-            &mut timeline_events,
-            &mut max_tick,
-        );
 
         tracks.push(CompiledTrack {
             track_index: plan.track_index,
@@ -190,6 +185,25 @@ pub fn compile_arrangement(
             pitch_bends,
             clip_cues,
         });
+    }
+
+    resynth::polish_cross_track_harmony(
+        &mut tracks,
+        &plans,
+        blueprint,
+        &chords,
+        blueprint.generation_recipe.discipline_mode,
+    );
+
+    for (plan, track) in plans.iter().zip(tracks.iter()) {
+        push_track_timeline_events(
+            plan,
+            &track.control_changes,
+            &track.pitch_bends,
+            &track.notes,
+            &mut timeline_events,
+            &mut max_tick,
+        );
     }
 
     // Sort deterministically: tick ASC, NoteOff < CC(0) < PitchBend < CC(>0) < NoteOn, track_index ASC, channel ASC

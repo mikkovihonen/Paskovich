@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use egui::Pos2;
 use groove_ir::{
-    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DrumLayout,
-    EnergyTier, GenerationRecipe, PitchClass, PrngAlgo, RhythmicEvent, SCHEMA_VERSION, ScaleKind,
-    Section, SectionLabel, SimpliceMode, SongBlueprint, SourceMeta, Stem, StemRole, TempoMode,
-    TempoPoint, VoicingStyle,
+    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DisciplineMode,
+    DrumLayout, EnergyTier, GenerationRecipe, PitchClass, PrngAlgo, RhythmicEvent, SCHEMA_VERSION,
+    ScaleKind, Section, SectionLabel, SimpliceMode, SongBlueprint, SourceMeta, Stem, StemRole,
+    TempoMode, TempoPoint, VoicingStyle,
 };
 use groove_midi::{ExportScope, export_smf_bytes, validate_smf_bytes};
 use groove_plugin::editor::{DialogHooks, GrooveUi, concert_hall_noir_visuals};
@@ -732,6 +732,7 @@ fn twelve_stem_blueprint() -> SongBlueprint {
             groove_fidelity: 0.90,
             harmonic_divergence: 0.50,
             melodic_mutation: 0.60,
+            discipline_mode: DisciplineMode::Conservatory,
             hardware_profile: "custom".to_string(),
             custom_profile: None,
             track_overrides: Vec::new(),
@@ -1037,4 +1038,55 @@ fn assert_zoom_gestures_and_minus(h: &mut TestHostHarness, last_track_clip_prefi
     h.click_text_nth("Fit", true, 0);
     assert!((h.ui.timeline_zoom() - 1.0).abs() < 1e-4);
     assert!(!h.text_centers("1.0x", true).is_empty());
+}
+
+#[test]
+fn maestro_restraint_segmented_selector_defaults_to_conservatory_and_automates() {
+    let params = Plugin::create().params_arc();
+    params
+        .load_blueprint_and_compile(golden_blueprint(), Vec::new(), true)
+        .expect("load golden blueprint");
+    assert_eq!(
+        DisciplineMode::from(params.discipline_mode.value()),
+        DisciplineMode::Conservatory
+    );
+
+    let mut h = TestHostHarness::new(Arc::clone(&params), DialogHooks::default());
+    assert!(!h.text_centers("Maestro Restraint", true).is_empty());
+    assert!(!h.text_centers("Conservatory", true).is_empty());
+    assert!(!h.text_centers("Slightly Paskovich", true).is_empty());
+    assert!(!h.text_centers("Total Paskovich", true).is_empty());
+    assert!(!h.text_centers("Strict Theory & Tight Quantize", true).is_empty());
+
+    h.click_text_nth("Slightly Paskovich", true, 0);
+    assert_eq!(
+        DisciplineMode::from(params.discipline_mode.value()),
+        DisciplineMode::SlightlyPaskovich
+    );
+    assert!(!h.text_centers("Light Extensions & Live Feel", true).is_empty());
+
+    h.click_text_nth("Total Paskovich", true, 0);
+    assert_eq!(
+        DisciplineMode::from(params.discipline_mode.value()),
+        DisciplineMode::TotalPaskovich
+    );
+    assert!(!h.text_centers("Unfiltered Paskovich Mayhem", true).is_empty());
+
+    h.click_text_nth("Conservatory", true, 0);
+    assert_eq!(
+        DisciplineMode::from(params.discipline_mode.value()),
+        DisciplineMode::Conservatory
+    );
+    assert!(!h.text_centers("Strict Theory & Tight Quantize", true).is_empty());
+
+    let param_id: u32 = groove_plugin::GrooveParamsParamId::DisciplineMode.into();
+    let recorded = h.automated_ids.lock().expect("lock").clone();
+    assert!(
+        recorded.iter().any(|&(id, v)| id == param_id && (v - 0.5).abs() < 1e-4),
+        "Slightly Paskovich click must automate 0.5: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|&(id, v)| id == param_id && (v - 1.0).abs() < 1e-4),
+        "Total Paskovich click must automate 1.0: {recorded:?}"
+    );
 }

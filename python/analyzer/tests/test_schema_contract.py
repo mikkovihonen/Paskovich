@@ -21,6 +21,7 @@ from groove_analyzer import (
     DirectionScopeWholeSong,
     DirectionTargetTrack,
     DirectionTargetTutti,
+    DisciplineMode,
     DrumLayout,
     DynamicContour,
     DynamicLevel,
@@ -220,6 +221,7 @@ def _sample_blueprint() -> SongBlueprint:
             groove_fidelity=0.88,
             harmonic_divergence=0.45,
             melodic_mutation=0.72,
+            discipline_mode=DisciplineMode.SLIGHTLY_PASKOVICH,
             hardware_profile="roland_mc707_8ch",
             custom_profile=None,
             track_overrides=[
@@ -323,6 +325,7 @@ def test_bidirectional_python_rust_gbir_parity(
         lambda d: d["stems"][0]["events"][0].__setitem__("velocity", True),
         lambda d: d["generation_recipe"].__setitem__("target_track_count", 17),
         lambda d: d["generation_recipe"].__setitem__("drum_layout", "invalid_layout"),
+        lambda d: d["generation_recipe"].__setitem__("discipline_mode", "chaos_mode"),
         lambda d: d["generation_recipe"].__setitem__(
             "directions",
             [

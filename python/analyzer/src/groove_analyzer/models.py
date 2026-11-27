@@ -164,6 +164,12 @@ class TempoMode(StrEnum):
     SOURCE_TEMPO_MAP = "source_tempo_map"
 
 
+class DisciplineMode(StrEnum):
+    CONSERVATORY = "conservatory"
+    SLIGHTLY_PASKOVICH = "slightly_paskovich"
+    TOTAL_PASKOVICH = "total_paskovich"
+
+
 class SourceMeta(StrictIrModel):
     filename: str = Field(min_length=1)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -444,6 +450,7 @@ class GenerationRecipe(StrictIrModel):
     groove_fidelity: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     harmonic_divergence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     melodic_mutation: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    discipline_mode: DisciplineMode = DisciplineMode.CONSERVATORY
     hardware_profile: str = Field(min_length=1)
     custom_profile: HardwareProfile | None = None
     track_overrides: list[TrackOverride] = Field(default_factory=list)

@@ -6,6 +6,7 @@ license = "MPL-2.0"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "groove-analyzer",
+    "mido>=1.3",
     "numpy>=2.0",
     "safetensors>=0.4",
     "scipy>=1.14",
@@ -15,6 +16,7 @@ dependencies = [
 
 [project.scripts]
 drum-trainer = "drum_trainer.train:main"
+drum-transcriber-trainer = "drum_trainer.train_transcriber:main"
 fetch-stemgmd = "drum_trainer.fetch_stemgmd:main"
 
 [build-system]

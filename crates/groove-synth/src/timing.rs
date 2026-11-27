@@ -209,6 +209,22 @@ impl TimingMap {
     pub fn bar_duration_ticks_at_tick(&self, tick: u64) -> u64 {
         bar_duration_ticks(self.time_sig_at_bar(self.bar_at_tick(tick)))
     }
+
+    /// Active tempo (quarter BPM) at 1-based `bar` respecting [`TempoMode`].
+    #[must_use]
+    pub fn effective_bpm_at_bar(&self, blueprint: &SongBlueprint, bar: u32) -> f64 {
+        let recipe = &blueprint.generation_recipe;
+        match recipe.tempo_mode {
+            TempoMode::HostSync => recipe.target_bpm.clamp(20.0, 300.0),
+            TempoMode::SourceTempoMap => blueprint
+                .tempo_map
+                .iter()
+                .filter(|t| t.bar <= bar)
+                .max_by(|a, b| a.bar.cmp(&b.bar).then_with(|| a.beat.total_cmp(&b.beat)))
+                .map_or(blueprint.source_meta.median_bpm, |t| t.bpm)
+                .clamp(20.0, 300.0),
+        }
+    }
 }
 
 /// Number of MIDI ticks per time-signature beat (`[num, den]` at `PPQN = 960`).

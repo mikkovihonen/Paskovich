@@ -3,10 +3,11 @@
 Bundles strictly license-clean open checkpoints (`MIT`, `Apache-2.0`, `MPL-2.0`):
   - `htdemucs_ft` (`MIT`, 4-stem fine-tuned BagOfModels full-mix separator, default)
   - `htdemucs_6s` (`MIT`, 6-stem full-mix separation / residual guitar & piano projection)
-  - `drum_separator_6s.safetensors` (`MPL-2.0`, clean-room trained on StemGMD `CC-BY 4.0`)
+  - `drum_separator_6s.safetensors` (`MelBandRoformer`, `MPL-2.0`, clean-room trained on StemGMD `CC-BY 4.0`)
+  - `drum_transcriber_10s.safetensors` (`RoPE Conformer`, `MPL-2.0`, clean-room trained on StemGMD + Magenta GMD `CC-BY 4.0`)
   - `Beat This!` `final0.ckpt` (`MIT`)
   - `allin1-mlx` Harmonix fold weights (`MIT` repository)
-  - `Basic Pitch` `nmp.onnx` (`Apache-2.0`)
+  - `Basic Pitch` `nmp.onnx` (`Apache-2.0`) + `SwiftF0` (`MIT` monophonic pitch refinement)
   - Optional user-supplied `lucidrains/BS-RoFormer` (`MIT` code) checkpoint if configured
 """
 
@@ -179,6 +180,32 @@ def fetch_all_models(
         drum_entry["config_sha256"] = sha256_file(drum_cfg)
     manifest["drum_separator"] = drum_entry
 
+    # 2b. Clean-room neural 10-role drum transcriber (DrumTranscriberNet, MPL-2.0)
+    dt_dir = models_dir / "drum_transcriber"
+    dt_ckpt = dt_dir / "drum_transcriber_10s.safetensors"
+    dt_cfg = dt_dir / "drum_transcriber_10s.json"
+    if not dt_ckpt.is_file():
+        dt_override = os.environ.get("PASKOVICH_DRUM_TRANSCRIBER_CKPT")
+        if dt_override and Path(dt_override).is_file():
+            dt_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dt_override, dt_ckpt)
+            dt_src_cfg = Path(dt_override).with_suffix(".json")
+            if dt_src_cfg.is_file():
+                shutil.copy2(dt_src_cfg, dt_cfg)
+    if not dt_ckpt.is_file():
+        raise FileNotFoundError(
+            f"Missing clean-room 10-role drum transcriber checkpoint at {dt_ckpt}. "
+            "Train it with `drum-transcriber-trainer` on StemGMD + GMD (CC-BY 4.0) first."
+        )
+    dt_entry: dict[str, str] = {
+        "ckpt": _to_manifest_path(dt_ckpt, models_dir),
+        "ckpt_sha256": sha256_file(dt_ckpt),
+    }
+    if dt_cfg.is_file():
+        dt_entry["config"] = _to_manifest_path(dt_cfg, models_dir)
+        dt_entry["config_sha256"] = sha256_file(dt_cfg)
+    manifest["drum_transcriber"] = dt_entry
+
     # 3. Beat This! (MIT, final0.ckpt)
     report("fetch_beat_this", 0.55, "Fetching Beat This! final0 checkpoint")
     bt_ckpt = _download_file(BEAT_THIS_FINAL0_URL, models_dir / "beat_this" / "final0.ckpt")
@@ -268,6 +295,20 @@ def verify_local_models(models_dir: Path) -> dict[str, dict[str, str]]:
         if not ds_cfg.is_file() or sha256_file(ds_cfg) != ds["config_sha256"]:
             raise RuntimeError(f"Corrupt or missing drum separator config: {ds_cfg}")
         ds["config"] = str(ds_cfg)
+
+    # Clean-room neural 10-role drum transcriber (.safetensors)
+    dt = manifest.get("drum_transcriber", {})
+    if not isinstance(dt, dict) or "ckpt" not in dt:
+        raise RuntimeError("Missing clean-room drum_transcriber entry in models_manifest.json")
+    dt_ckpt = _resolve_manifest_path(dt["ckpt"], models_dir)
+    if not dt_ckpt.is_file() or sha256_file(dt_ckpt) != dt["ckpt_sha256"]:
+        raise RuntimeError(f"Corrupt or missing drum transcriber checkpoint: {dt_ckpt}")
+    dt["ckpt"] = str(dt_ckpt)
+    if dt.get("config"):
+        dt_cfg = _resolve_manifest_path(dt["config"], models_dir)
+        if not dt_cfg.is_file() or sha256_file(dt_cfg) != dt["config_sha256"]:
+            raise RuntimeError(f"Corrupt or missing drum transcriber config: {dt_cfg}")
+        dt["config"] = str(dt_cfg)
 
     # Beat This!
     bt = manifest.get("beat_this", {})

@@ -144,6 +144,10 @@ fn paskovich_brand_stage_copy_and_error_mapping() {
     assert_eq!(knob_tooltip(P::GrooveFidelity), "How tightly you cling to the beat while everything else falls apart.");
     assert_eq!(knob_tooltip(P::HarmonicDivergence), "Wrong chords, played with unwavering conviction.");
     assert_eq!(knob_tooltip(P::MelodicMutation), "Forgot the melody entirely; decided to improvise.");
+    assert_eq!(
+        knob_tooltip(P::DisciplineMode),
+        "How tightly the Maestro suppresses jazz drift, microtiming slop, and pitch glitches."
+    );
 
     assert_eq!(knob_dynamic_sublabel(P::GrooveFidelity, 0.10), "Quantized to Death");
     assert_eq!(knob_dynamic_sublabel(P::GrooveFidelity, 0.25), "Borrowed Swing");
@@ -157,6 +161,10 @@ fn paskovich_brand_stage_copy_and_error_mapping() {
     assert_eq!(knob_dynamic_sublabel(P::MelodicMutation, 0.15), "Polite Sketch");
     assert_eq!(knob_dynamic_sublabel(P::MelodicMutation, 0.50), "Creative Misreading");
     assert_eq!(knob_dynamic_sublabel(P::MelodicMutation, 0.80), "Unrecognizable");
+
+    assert_eq!(knob_dynamic_sublabel(P::DisciplineMode, 0.0), "Strict Theory & Tight Quantize");
+    assert_eq!(knob_dynamic_sublabel(P::DisciplineMode, 0.5), "Light Extensions & Live Feel");
+    assert_eq!(knob_dynamic_sublabel(P::DisciplineMode, 1.0), "Unfiltered Paskovich Mayhem");
 
     assert_eq!(
         resolve_status_line(false, None, "Paskovich Out", true),

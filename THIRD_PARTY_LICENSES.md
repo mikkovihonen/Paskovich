@@ -8,13 +8,16 @@ Under MPL-2.0 Section 3.3 ("Distribution of a Larger Work"), Paskovich bundles o
 ## 1. Pre-Bundled ML Models & Datasets
 
 - **Clean-Room 6-Stem Drum Separator (`drum_separator_6s.safetensors`):**
-  - Code & trained weights: `MPL-2.0` (Paskovich).
+  - Architecture: `MelBandRoformer` (`BS-RoFormer`, `MIT License` — Phil Wang); trained clean-room weights: `MPL-2.0` (Paskovich).
   - Training Dataset: **StemGMD** (`https://zenodo.org/records/7860223`, `https://zenodo.org/records/7882857`), by A. I. Mezza, R. Giampiccolo, A. Bernardini, and A. Sarti, **CC-BY 4.0** (<https://creativecommons.org/licenses/by/4.0/>), derived from Magenta's **Groove MIDI Dataset (GMD)** (`CC-BY 4.0`).
-- **Demucs (`htdemucs_6s`):** `MIT License` — Copyright (c) Meta Platforms, Inc. and affiliates.
+- **Clean-Room 10-Role Neural Drum Transcriber (`drum_transcriber_10s.safetensors`):**
+  - Code & trained weights: `MPL-2.0` (Paskovich), trained cleanly on **StemGMD** (`CC-BY 4.0`), **Magenta GMD** (`CC-BY 4.0`), and procedural CC0 drum synthesis.
+- **Demucs (`htdemucs_ft` & `htdemucs_6s`):** `MIT License` — Copyright (c) Meta Platforms, Inc. and affiliates.
 - **Beat This! (`final0.ckpt`):** `MIT License` — Copyright (c) 2024 Institute of Computational Perception, JKU Linz, Austria.
 - **All-In-One / allin1-mlx (`harmonix-fold0..7`):** `MIT License` — Copyright (c) 2023 Taejun Kim (`mir-aidj/all-in-one` & `allin1-mlx`).
 - **Basic Pitch (`nmp.onnx`):** `Apache License 2.0` — Copyright 2022 Spotify AB.
-- **BS-RoFormer Architecture (`lucidrains/BS-RoFormer`):** `MIT License` — Copyright (c) Phil Wang (`lucidrains`) (architecture code only).
+- **SwiftF0 (`swift-f0`):** `MIT License` — fast monophonic neural pitch refinement (`bass` & `vocal_melody`).
+- **BS-RoFormer Architecture (`lucidrains/BS-RoFormer`):** `MIT License` — Copyright (c) Phil Wang (`lucidrains`).
 
 ---
 
@@ -123,6 +126,7 @@ Exact source version, SHA-256 checksum, and build configuration flags are pinned
 | `soundfile` | `0.14.0` | `BSD 3-Clause License` |
 | `soxr` | `1.1.0` | `LGPL-2.1-or-later` |
 | `sphn` | `0.2.1` | `UNKNOWN` |
+| `swift-f0` | `0.3.0` | `MIT` |
 | `sympy` | `1.14.0` | `BSD` |
 | `threadpoolctl` | `3.8.0` | `BSD-3-Clause` |
 | `torch` | `2.15.0` | `Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BS...` |

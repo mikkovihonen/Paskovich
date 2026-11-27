@@ -6,8 +6,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use groove_ir::{
-    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DrumLayout,
-    DynamicContour, EnergyTier, GenerationRecipe, PitchClass, PrngAlgo, RhythmicEvent,
+    ArticulationMark, ChordEvent, ChordQuality, DirectionScope, DirectionTarget, DisciplineMode,
+    DrumLayout, DynamicContour, EnergyTier, GenerationRecipe, PitchClass, PrngAlgo, RhythmicEvent,
     SCHEMA_VERSION, ScaleKind, ScoreDirection, Section, SectionLabel, SimpliceMode, SongBlueprint,
     SourceMeta, Stem, StemRole, SubdivisionKind, TempoMode, TempoPoint,
 };
@@ -286,6 +286,7 @@ fn mc707_8track_blueprint() -> SongBlueprint {
             groove_fidelity: 0.92,
             harmonic_divergence: 0.65,
             melodic_mutation: 0.80,
+            discipline_mode: DisciplineMode::Conservatory,
             hardware_profile: "roland_mc707_8ch".to_string(),
             custom_profile: None,
             track_overrides: Vec::new(),

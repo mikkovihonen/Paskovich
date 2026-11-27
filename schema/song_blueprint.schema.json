@@ -187,6 +187,7 @@
         "groove_fidelity",
         "harmonic_divergence",
         "melodic_mutation",
+        "discipline_mode",
         "hardware_profile"
       ],
       "properties": {
@@ -208,6 +209,7 @@
         "groove_fidelity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "harmonic_divergence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "melodic_mutation": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "discipline_mode": { "$ref": "#/$defs/DisciplineMode", "default": "conservatory" },
         "hardware_profile": { "type": "string", "minLength": 1 },
         "custom_profile": {
           "oneOf": [
@@ -271,6 +273,10 @@
     "SubdivisionKind": {
       "type": "string",
       "enum": ["sixteenth", "eighth_triplet", "thirty_second", "free"]
+    },
+    "DisciplineMode": {
+      "type": "string",
+      "enum": ["conservatory", "slightly_paskovich", "total_paskovich"]
     },
     "HardwareChannelDefault": {
       "type": "object",

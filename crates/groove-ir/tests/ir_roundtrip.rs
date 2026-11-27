@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
 use groove_ir::{
-    ArticulationMark, DirectionScope, DirectionTarget, DynamicContour, DynamicLevel, EnergyTier,
-    GBIR_MAGIC, GBIR_VERSION, GenerationRecipe, HardwareProfile, IrError, MetricFeel, OctaveShift,
-    PedalMode, PersistedPluginState, PresenceRole, ScoreDirection, SimpliceMode, SongBlueprint,
-    TimingFeel, TrackRouteConfig, VoicingStyle, decode_gbir, encode_gbir,
+    ArticulationMark, DirectionScope, DirectionTarget, DisciplineMode, DynamicContour,
+    DynamicLevel, EnergyTier, GBIR_MAGIC, GBIR_VERSION, GenerationRecipe, HardwareProfile,
+    IrError, MetricFeel, OctaveShift, PedalMode, PersistedPluginState, PresenceRole,
+    ScoreDirection, SimpliceMode, SongBlueprint, TimingFeel, TrackRouteConfig, VoicingStyle,
+    decode_gbir, encode_gbir,
 };
 use serde_json::Value;
 
@@ -198,6 +199,14 @@ fn energy_tier_thresholds_and_recipe_hash_are_deterministic() {
         r2.deterministic_hash().expect("hash2"),
         "f32 DAW param quantization must hash identically to f64 JSON default"
     );
+
+    assert_eq!(r1.discipline_mode, DisciplineMode::Conservatory);
+    let mut r3 = r1.clone();
+    r3.discipline_mode = DisciplineMode::SlightlyPaskovich;
+    let mut r4 = r1.clone();
+    r4.discipline_mode = DisciplineMode::TotalPaskovich;
+    assert_ne!(r1.deterministic_hash().unwrap(), r3.deterministic_hash().unwrap());
+    assert_ne!(r3.deterministic_hash().unwrap(), r4.deterministic_hash().unwrap());
 }
 
 fn wrap_gbir_json_as_msgpack(val: &Value) -> Vec<u8> {

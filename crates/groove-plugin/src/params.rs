@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crossbeam_queue::ArrayQueue;
 use groove_ir::{
-    ArticulationMark, DirectionScope, DirectionTarget, DrumLayout, DynamicContour, DynamicLevel,
-    GenerationRecipe, HardwareProfile, MetricFeel, OctaveShift, PedalMode, PersistedPluginState,
-    PitchClass, PresenceRole, ScaleKind, ScoreDirection, SimpliceMode, SongBlueprint, TempoMode,
-    TimingFeel, TrackOverride, TrackRouteConfig, VoicingStyle, encode_gbir,
+    ArticulationMark, DirectionScope, DirectionTarget, DisciplineMode, DrumLayout, DynamicContour,
+    DynamicLevel, GenerationRecipe, HardwareProfile, MetricFeel, OctaveShift, PedalMode,
+    PersistedPluginState, PitchClass, PresenceRole, ScaleKind, ScoreDirection, SimpliceMode,
+    SongBlueprint, TempoMode, TimingFeel, TrackOverride, TrackRouteConfig, VoicingStyle,
+    encode_gbir,
 };
 use groove_midi::{CoreMidiEngine, CoreMidiPortTarget, CoreMidiSender, DEFAULT_VIRTUAL_PORT_NAME};
 use groove_synth::{CompiledArrangement, compile_arrangement, prune_directions_for_blueprint};
@@ -89,6 +90,39 @@ pub enum OutputModeParam {
     CoreMidiOnly,
 }
 
+/// Musical restraint / coherence policy governing harmonic discipline and intelligent grid snap.
+#[derive(ParamEnum, Debug)]
+pub enum DisciplineParam {
+    #[name = "Conservatory"]
+    Conservatory,
+    #[name = "Slightly Paskovich"]
+    SlightlyPaskovich,
+    #[name = "Total Paskovich"]
+    TotalPaskovich,
+}
+
+impl From<DisciplineParam> for DisciplineMode {
+    #[inline]
+    fn from(value: DisciplineParam) -> Self {
+        match value {
+            DisciplineParam::Conservatory => Self::Conservatory,
+            DisciplineParam::SlightlyPaskovich => Self::SlightlyPaskovich,
+            DisciplineParam::TotalPaskovich => Self::TotalPaskovich,
+        }
+    }
+}
+
+impl From<DisciplineMode> for DisciplineParam {
+    #[inline]
+    fn from(value: DisciplineMode) -> Self {
+        match value {
+            DisciplineMode::Conservatory => Self::Conservatory,
+            DisciplineMode::SlightlyPaskovich => Self::SlightlyPaskovich,
+            DisciplineMode::TotalPaskovich => Self::TotalPaskovich,
+        }
+    }
+}
+
 /// POD copy of all generation-relevant parameters inspected lock-free in `process()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParamRecipeKey {
@@ -98,6 +132,7 @@ pub struct ParamRecipeKey {
     pub target_track_count: u8,
     pub drum_layout: DrumLayout,
     pub tempo_mode: TempoMode,
+    pub discipline_mode: DisciplineMode,
     pub seed_slot: u8,
     pub blueprint_epoch: u64,
 }
@@ -221,6 +256,9 @@ pub struct GrooveParams {
     #[param(name = "Seed Slot", range = "discrete(0, 127)", default = 0)]
     pub seed_slot: IntParam,
 
+    #[param(name = "Maestro Restraint", default = 0)]
+    pub discipline_mode: EnumParam<DisciplineParam>,
+
     #[param(name = "Output Mode", default = 0)]
     pub output_mode: EnumParam<OutputModeParam>,
 
@@ -248,6 +286,7 @@ impl GrooveParams {
             target_track_count: tracks,
             drum_layout: self.drum_layout.value().into(),
             tempo_mode: self.tempo_mode.value().into(),
+            discipline_mode: self.discipline_mode.value().into(),
             seed_slot: slot,
             blueprint_epoch: self.shared.blueprint_epoch.load(Ordering::Acquire),
         }
@@ -270,6 +309,7 @@ impl GrooveParams {
         }
         out.drum_layout = self.drum_layout.value().into();
         out.tempo_mode = self.tempo_mode.value().into();
+        out.discipline_mode = self.discipline_mode.value().into();
         out.canonicalize();
         out
     }
@@ -293,6 +333,12 @@ impl GrooveParams {
         self.set_plain(
             P::TempoMode.into(),
             f64::from(u32::try_from(TempoModeParam::from(recipe.tempo_mode).to_index()).unwrap_or(0)),
+        );
+        self.set_plain(
+            P::DisciplineMode.into(),
+            f64::from(
+                u32::try_from(DisciplineParam::from(recipe.discipline_mode).to_index()).unwrap_or(0),
+            ),
         );
         self.set_plain(P::SeedSlot.into(), f64::from(recipe.seed_slot.clamp(0, 127)));
         self.snap_smoothers();

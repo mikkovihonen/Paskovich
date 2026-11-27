@@ -19,8 +19,8 @@ use groove_synth::{
 use truce::prelude::*;
 
 pub use crate::params::{
-    DrumLayoutParam, GrooveParams, GrooveParamsParamId, OutputModeParam, ParamRecipeKey,
-    SharedPluginBridge, TempoModeParam,
+    DisciplineParam, DrumLayoutParam, GrooveParams, GrooveParamsParamId, OutputModeParam,
+    ParamRecipeKey, SharedPluginBridge, TempoModeParam,
 };
 
 /// Background task compiling an updated [`CompiledArrangement`] from [`SongBlueprint`]
