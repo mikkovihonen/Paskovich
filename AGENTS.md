@@ -1,7 +1,5 @@
 # AGENTS.md — Paskovich Engineering Guardrails
 
-Read `SPEC.md`, `truce.toml`, `schema/song_blueprint.schema.json`, and `profiles/roland_mc707.json` before writing any code.
-
 ## Target Platform & Toolchain
 - **OS / Hardware:** macOS on Apple Silicon (M2 Max, 64 GB unified RAM). Do not add Windows, Linux, or iOS workarounds.
 - **Rust:** Rust 1.92+ workspace managed with Cargo and `cargo-truce`.
@@ -35,6 +33,5 @@ Read `SPEC.md`, `truce.toml`, `schema/song_blueprint.schema.json`, and `profiles
 2. Suppress audio-file drop handling on the plugin's own `NSView` while an outbound MIDI `NSDraggingSession` is active.
 
 ## Execution Discipline
-- Complete **one phase at a time** (Phase 0 -> Phase 5 in `SPEC.md`).
 - Do NOT advance to the next phase until every verification command for the current phase passes with zero warnings or skipped tests.
 - Report exact command outputs, hashes, and validation results after each phase.
