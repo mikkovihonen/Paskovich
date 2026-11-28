@@ -97,6 +97,17 @@ fn stem_role_sort_rank(role: StemRole) -> u8 {
     }
 }
 
+fn shared_instrument_tag<'a>(stems: &[&'a Stem]) -> Option<&'a str> {
+    let first = stems.first()?.instrument_tag.as_deref()?;
+    if first.is_empty() {
+        return None;
+    }
+    stems
+        .iter()
+        .all(|s| s.instrument_tag.as_deref() == Some(first))
+        .then_some(first)
+}
+
 fn single_stem_role_label(role: StemRole) -> &'static str {
     match role {
         StemRole::Bass => "Bass",
@@ -116,6 +127,7 @@ fn split_kit_bucket_kind(role: StemRole) -> (BucketKind, &'static str) {
         StemRole::DrumSnare | StemRole::DrumClap => (BucketKind::DrumSnare, "Snare"),
         StemRole::DrumClosedHh | StemRole::DrumOpenHh => (BucketKind::DrumHiHat, "HiHat"),
         StemRole::DrumCrash | StemRole::DrumRide => (BucketKind::DrumCymbals, "Cymbals"),
+        StemRole::DrumPerc => (BucketKind::DrumPerc, "Perc"),
         _ => (BucketKind::DrumToms, "Toms"),
     }
 }
@@ -127,11 +139,12 @@ fn collapse_drum_step(drum_buckets: &mut Vec<TrackBucket<'_>>) -> bool {
 
     let find_kind = |list: &[TrackBucket<'_>], k: BucketKind| list.iter().position(|b| b.kind == k);
 
-    // 1. Cymbals -> HiHat (or Snare/Kick if HiHat absent)
+    // 1. Cymbals -> HiHat (or Snare/Toms/Perc/Kick if HiHat absent)
     if let Some(cym_idx) = find_kind(drum_buckets, BucketKind::DrumCymbals) {
         let target_idx = find_kind(drum_buckets, BucketKind::DrumHiHat)
             .or_else(|| find_kind(drum_buckets, BucketKind::DrumSnare))
             .or_else(|| find_kind(drum_buckets, BucketKind::DrumToms))
+            .or_else(|| find_kind(drum_buckets, BucketKind::DrumPerc))
             .or_else(|| find_kind(drum_buckets, BucketKind::DrumKick));
         if let Some(dst_idx) = target_idx
             && dst_idx != cym_idx
@@ -143,10 +156,11 @@ fn collapse_drum_step(drum_buckets: &mut Vec<TrackBucket<'_>>) -> bool {
         }
     }
 
-    // 2. Toms -> Snare (or HiHat/Kick if Snare absent)
+    // 2. Toms -> Snare (or HiHat/Perc/Kick if Snare absent)
     if let Some(tom_idx) = find_kind(drum_buckets, BucketKind::DrumToms) {
         let target_idx = find_kind(drum_buckets, BucketKind::DrumSnare)
             .or_else(|| find_kind(drum_buckets, BucketKind::DrumHiHat))
+            .or_else(|| find_kind(drum_buckets, BucketKind::DrumPerc))
             .or_else(|| find_kind(drum_buckets, BucketKind::DrumKick));
         if let Some(dst_idx) = target_idx
             && dst_idx != tom_idx
@@ -158,7 +172,21 @@ fn collapse_drum_step(drum_buckets: &mut Vec<TrackBucket<'_>>) -> bool {
         }
     }
 
-    // 3. HiHat + Snare -> Perc
+    // 3. Dedicated Perc -> HiHat (or Snare) before HiHat + Snare merge so no duplicate Perc buckets form
+    if let Some(perc_idx) = find_kind(drum_buckets, BucketKind::DrumPerc) {
+        let target_idx = find_kind(drum_buckets, BucketKind::DrumHiHat)
+            .or_else(|| find_kind(drum_buckets, BucketKind::DrumSnare));
+        if let Some(dst_idx) = target_idx
+            && dst_idx != perc_idx
+        {
+            let removed = drum_buckets.remove(perc_idx);
+            let adj_dst = if perc_idx < dst_idx { dst_idx - 1 } else { dst_idx };
+            drum_buckets[adj_dst].stems.extend(removed.stems);
+            return true;
+        }
+    }
+
+    // 4. HiHat + Snare -> Perc
     if let (Some(hh_idx), Some(sn_idx)) = (
         find_kind(drum_buckets, BucketKind::DrumHiHat),
         find_kind(drum_buckets, BucketKind::DrumSnare),
@@ -171,7 +199,7 @@ fn collapse_drum_step(drum_buckets: &mut Vec<TrackBucket<'_>>) -> bool {
         return true;
     }
 
-    // 4. All remaining drum tracks into Drums_Kit
+    // 5. All remaining drum tracks into Drums_Kit
     let mut all_stems = Vec::new();
     for b in drum_buckets.drain(..) {
         all_stems.extend(b.stems);
@@ -223,11 +251,16 @@ fn merge_lowest_compatible_tonal(tonal_buckets: &mut Vec<TrackBucket<'_>>) -> bo
                 let removed = tonal_buckets.remove(src_idx);
                 let adj_dst = if src_idx < dst_idx { dst_idx - 1 } else { dst_idx };
                 tonal_buckets[adj_dst].stems.extend(removed.stems);
-                tonal_buckets[adj_dst].role_label = match group {
-                    BucketKind::Harmony => "Harmony".to_string(),
-                    BucketKind::Lead => "Lead".to_string(),
-                    _ => tonal_buckets[adj_dst].role_label.clone(),
-                };
+                tonal_buckets[adj_dst].role_label =
+                    if let Some(shared) = shared_instrument_tag(&tonal_buckets[adj_dst].stems) {
+                        shared.to_string()
+                    } else {
+                        match group {
+                            BucketKind::Harmony => "Harmony".to_string(),
+                            BucketKind::Lead => "Lead".to_string(),
+                            _ => tonal_buckets[adj_dst].role_label.clone(),
+                        }
+                    };
                 return true;
             }
         }
@@ -249,7 +282,8 @@ fn merge_lowest_compatible_tonal(tonal_buckets: &mut Vec<TrackBucket<'_>>) -> bo
             let adj_dst = if src_idx < dst_idx { dst_idx - 1 } else { dst_idx };
             tonal_buckets[adj_dst].stems.extend(removed.stems);
             tonal_buckets[adj_dst].kind = BucketKind::Harmony;
-            tonal_buckets[adj_dst].role_label = "Harmony".to_string();
+            tonal_buckets[adj_dst].role_label = shared_instrument_tag(&tonal_buckets[adj_dst].stems)
+                .map_or_else(|| "Harmony".to_string(), str::to_string);
             return true;
         }
     }
@@ -431,9 +465,15 @@ fn build_initial_buckets<'a>(blueprint: &'a SongBlueprint) -> (Vec<TrackBucket<'
                 StemRole::LeadMelody | StemRole::VocalMelody => (BucketKind::Lead, false),
                 _ => (BucketKind::Harmony, false),
             };
+            let role_label = stem
+                .instrument_tag
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| single_stem_role_label(stem.role))
+                .to_string();
             TrackBucket {
                 kind,
-                role_label: single_stem_role_label(stem.role).to_string(),
+                role_label,
                 is_drum: false,
                 protected,
                 stems: vec![stem],

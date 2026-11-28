@@ -10,9 +10,11 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StrictBool,
     StrictInt,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -263,7 +265,15 @@ class Stem(StrictIrModel):
     robust_register_low: StrictInt = Field(ge=0, le=127)
     robust_register_high: StrictInt = Field(ge=0, le=127)
     swing_ratio: float = Field(default=0.5, ge=0.33, le=0.75, allow_inf_nan=False)
+    instrument_tag: Annotated[str, Field(pattern=r"^[A-Za-z0-9_]{1,32}$")] | None = None
     events: list[RhythmicEvent]
+
+    @model_serializer(mode="wrap")
+    def _serialize_stem(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("instrument_tag") is None:
+            data.pop("instrument_tag", None)
+        return data
 
     @model_validator(mode="after")
     def _validate_register_range(self) -> Stem:

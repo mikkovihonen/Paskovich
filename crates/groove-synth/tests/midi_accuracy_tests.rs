@@ -109,6 +109,7 @@ fn base_arp_blueprint(guitar_events: Vec<RhythmicEvent>, bass_events: Vec<Rhythm
                 robust_register_low: 28,
                 robust_register_high: 55,
                 swing_ratio: 0.5,
+        instrument_tag: None,
                 events: bass_events,
             },
             Stem {
@@ -123,6 +124,7 @@ fn base_arp_blueprint(guitar_events: Vec<RhythmicEvent>, bass_events: Vec<Rhythm
                 robust_register_low: 48,
                 robust_register_high: 76,
                 swing_ratio: 0.5,
+        instrument_tag: None,
                 events: guitar_events,
             },
         ],
@@ -283,6 +285,7 @@ fn satb_l1_voice_leading_keeps_chord_voicings_compact() {
         robust_register_low: 48,
         robust_register_high: 79,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events: keys_events,
     }];
     bp.sections[0].per_stem_energy = per_stem;
@@ -378,6 +381,7 @@ fn pitch_bend_emission_and_center_reset_on_lead_events() {
         robust_register_low: 60,
         robust_register_high: 84,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events: lead_events,
     }];
     bp.sections[0].per_stem_energy = per_stem;
@@ -586,6 +590,7 @@ fn drum_hihat_chokes_open_before_closed_and_suppresses_poly_bends() {
         robust_register_low: 46,
         robust_register_high: 46,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events: vec![open_ev],
     });
     bp.stems.push(Stem {
@@ -600,6 +605,7 @@ fn drum_hihat_chokes_open_before_closed_and_suppresses_poly_bends() {
         robust_register_low: 42,
         robust_register_high: 42,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events: vec![closed_ev],
     });
     bp.generation_recipe.drum_layout = DrumLayout::ConsolidatedGm;
@@ -708,6 +714,7 @@ fn grid_snap_ensemble_bias_correction_and_kick_bass_pocket_lock() {
         robust_register_low: 36,
         robust_register_high: 36,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events: kick_events,
     });
     bp.stems.push(Stem {
@@ -722,6 +729,7 @@ fn grid_snap_ensemble_bias_correction_and_kick_bass_pocket_lock() {
         robust_register_low: 38,
         robust_register_high: 38,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events: snare_events,
     });
     bp.generation_recipe.groove_fidelity = 0.85;
@@ -827,6 +835,7 @@ fn grid_snap_merges_drum_flams_and_preserves_guitar_strum_spread() {
         robust_register_low: 36,
         robust_register_high: 36,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events: kick_events,
     });
     bp.generation_recipe.target_track_count = 4;
@@ -891,6 +900,7 @@ fn build_jazz_drift_test_blueprint(mode: DisciplineMode) -> SongBlueprint {
         robust_register_low: 60,
         robust_register_high: 76,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events: lead_events,
     });
     bp.sections[0].per_stem_energy.clear();
@@ -1163,6 +1173,7 @@ fn grid_snap_eliminates_deadband_inversion_and_widens_non_vocal_bias() {
             robust_register_low: 36,
             robust_register_high: 36,
             swing_ratio: 0.5,
+        instrument_tag: None,
             events: kick_evs,
         },
         Stem {
@@ -1177,6 +1188,7 @@ fn grid_snap_eliminates_deadband_inversion_and_widens_non_vocal_bias() {
             robust_register_low: 48,
             robust_register_high: 72,
             swing_ratio: 0.5,
+        instrument_tag: None,
             events: gtr_evs,
         },
     ];
@@ -1224,6 +1236,7 @@ fn pocket_stem(id: &str, role: StemRole, domain: StemDomain, lo: u8, hi: u8, eve
         robust_register_low: lo,
         robust_register_high: hi,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events,
     }
 }

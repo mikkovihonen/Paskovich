@@ -165,6 +165,11 @@
           "robust_register_low": { "type": "integer", "minimum": 0, "maximum": 127 },
           "robust_register_high": { "type": "integer", "minimum": 0, "maximum": 127 },
           "swing_ratio": { "type": "number", "minimum": 0.33, "maximum": 0.75 },
+          "instrument_tag": {
+            "type": ["string", "null"],
+            "pattern": "^[A-Za-z0-9_]{1,32}$",
+            "default": null
+          },
           "events": {
             "type": "array",
             "items": { "$ref": "#/$defs/RhythmicEvent" }

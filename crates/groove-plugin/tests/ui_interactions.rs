@@ -677,6 +677,7 @@ fn build_test_stem(idx: usize, id: &str, role: StemRole, energy: f64, lo: u8, hi
         robust_register_low: lo,
         robust_register_high: hi,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events,
     }
 }

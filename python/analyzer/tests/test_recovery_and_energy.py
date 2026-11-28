@@ -540,3 +540,83 @@ def test_finalize_sections_and_stems_choruses_reach_peak_with_clear_contrast() -
     assert by_id["chorus_1"].energy_score - by_id["verse_1"].energy_score >= 0.14
     assert by_id["intro_1"].energy_score < by_id["verse_1"].energy_score
     assert by_id["outro_1"].energy_tier == EnergyTier.LOW and by_id["outro_1"].energy_score < 0.30
+
+
+def test_bass_prefix_guard_preserves_pickup_16th_and_blocks_chaining(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 120 BPM -> beat_dur = 0.50s, bar 1 beat 4.75 = 1.875s, beat 4.915 = 1.9575s,
+    # bar 2 beat 1.0 = 2.000s, bar 2 beat 1.05 = 2.025s.
+    dur = 3.5
+    grid = _make_uniform_grid(bpm=120.0, n_bars=2)
+
+    def _run_bass_case(
+        wav_name: str,
+        fake_notes: list[tuple[float, float, int, float, object]],
+        downbeat_t: float,
+    ) -> list:
+        audio = np.zeros(int(dur * SR), dtype=np.float32)
+        # Sharp attack on 4.75 (octave up = C3) and bar 2 downbeat (C2)
+        i_up = int(1.875 * SR)
+        nl_up = int(0.10 * SR)
+        audio[i_up : i_up + nl_up] += _synth_bass_note(nl_up, SR, 130.81, amp=0.40)
+        i_dn = int(downbeat_t * SR)
+        nl_dn = int(0.45 * SR)
+        audio[i_dn : i_dn + nl_dn] += _synth_bass_note(nl_dn, SR, 65.41, amp=0.55)
+        wav_p = tmp_path / wav_name
+        sf.write(wav_p, audio, SR, subtype="FLOAT")
+        monkeypatch.setattr(features_mod, "_transcribe_bp_exact", lambda *_a, **_kw: list(fake_notes))
+        monkeypatch.setattr(
+            features_mod,
+            "_refine_monophonic_with_fcpe",
+            lambda evs, *_a, **_kw: (
+                evs,
+                np.array([], dtype=np.float64),
+                np.array([], dtype=np.float64),
+                np.array([], dtype=bool),
+            ),
+        )
+        stems, _ = extract_tonal_stems({"bass": wav_p}, grid, [("verse_1", 0.0, dur)], bp_model=object())
+        return next(s for s in stems if s["id"] == "bass_1")["events"]
+
+    # Case 1: 4.75 upper-octave 16th (dur=0.20 beats=0.10s, pb=50c, conf=0.52) followed by 1.0 downbeat
+    evs_a = _run_bass_case(
+        "pickup_vs_downbeat.wav",
+        [
+            (1.875, 1.975, 48, 0.52, 50),
+            (2.000, 2.450, 36, 0.85, 0),
+        ],
+        downbeat_t=2.000,
+    )
+    assert len(evs_a) == 2, f"4.75 16th pickup merged into downbeat: {evs_a}"
+    assert evs_a[0].bar == 1 and abs(evs_a[0].beat_pos + evs_a[0].microtiming_ratio - 4.75) < 0.05
+    assert evs_a[1].bar == 2 and abs(evs_a[1].beat_pos + evs_a[1].microtiming_ratio - 1.0) < 0.03
+
+    # Case 2: 4.75 16th followed by early 4.915 +45c glitch and 1.05 downbeat -> absorbs glitch into 1.0 without touching 4.75
+    evs_b = _run_bass_case(
+        "pickup_glitch_chain_guard.wav",
+        [
+            (1.875, 1.975, 48, 0.52, 50),   # 4.75 16th pickup
+            (1.9575, 1.995, 37, 0.28, 45),  # 4.915 +45c transient glitch
+            (2.025, 2.450, 36, 0.86, 0),    # 1.05 downbeat (beat 5.05)
+        ],
+        downbeat_t=2.025,
+    )
+    assert len(evs_b) == 2, f"glitch chained 4.75 into downbeat or failed to absorb: {evs_b}"
+    assert evs_b[0].bar == 1 and abs(evs_b[0].beat_pos + evs_b[0].microtiming_ratio - 4.75) < 0.05
+    assert evs_b[1].bar == 2 and abs(evs_b[1].beat_pos - 1.0) < 0.03
+    assert evs_b[1].bar == 2 and (evs_b[1].beat_pos + evs_b[1].microtiming_ratio) >= 1.0 - 0.01
+
+    # Case 2b: Same sequence when glitch has conf >= 0.35 (0.42): handled by monophonic collapse without backward drag
+    evs_c = _run_bass_case(
+        "pickup_glitch_highconf_guard.wav",
+        [
+            (1.875, 1.975, 48, 0.52, 50),   # 4.75 16th pickup
+            (1.9575, 1.995, 37, 0.42, 45),  # 4.915 +45c glitch (conf >= 0.35)
+            (2.025, 2.450, 36, 0.86, 0),    # 1.05 downbeat (beat 5.05)
+        ],
+        downbeat_t=2.025,
+    )
+    assert len(evs_c) == 2, f"high-conf glitch chained 4.75 or survived: {evs_c}"
+    assert evs_c[0].bar == 1 and abs(evs_c[0].beat_pos + evs_c[0].microtiming_ratio - 4.75) < 0.05
+    assert evs_c[1].bar == 2 and (evs_c[1].beat_pos + evs_c[1].microtiming_ratio) >= 1.0 - 0.01

@@ -8,6 +8,7 @@ Bundles strictly license-clean open checkpoints (`MIT`, `Apache-2.0`, `MPL-2.0`)
   - `Beat This!` `final0.ckpt` (`MIT`)
   - `allin1-mlx` Harmonix fold weights & `DBNDownBeatTrackingProcessor` (`MIT` repository)
   - `Basic Pitch` `nmp.onnx` (`Apache-2.0`) + `torchfcpe` `fcpe_c_v001.pt` (`MIT` monophonic F0 & voicing refinement)
+  - `kkoutini/PaSST` OpenMIC-2018 instrument tagger (`Apache-2.0`, exported locally as `passt_openmic_20.safetensors`)
   - Optional user-supplied `lucidrains/BS-RoFormer` (`MIT` code) checkpoint if configured
 """
 
@@ -68,6 +69,10 @@ VOCALS_ROFORMER_URL = (
     "https://huggingface.co/ai-toolkit/melbandroformer/resolve/main/melbandroformer_vocals_kj.safetensors"
 )
 VOCALS_ROFORMER_SHA256 = "0a2827b81c119e4f545afb86e7fbb84d3472067f7ebca27119f90ef5ad890125"
+PASST_OPENMIC_URL = (
+    "https://github.com/kkoutini/PaSST/releases/download/v0.0.5/openmic-passt-s-f128-10sec-p16-s10-ap.85.pt"
+)
+PASST_OPENMIC_PT_SHA256 = "dc229428753176e8be0373d25887116fc15b490af86f671cecf9ed76a0f287da"
 ProgressCallback = Optional[Callable[[str, float, str], None]]
 
 
@@ -292,7 +297,50 @@ def fetch_all_models(
         "pt_sha256": sha256_file(fcpe_dest),
     }
 
-    # 6. Optional user-supplied lucidrains/BS-RoFormer weights if explicitly placed
+    # 5d. Apache-2.0 kkoutini/PaSST OpenMIC-2018 Instrument Tagger (.safetensors)
+    report("fetch_instrument_tagger", 0.97, "Preparing Apache-2.0 PaSST OpenMIC-2018 instrument tagger")
+    from groove_analyzer.instrument_tagger import convert_passt_checkpoint_to_safetensors
+
+    tagger_dir = models_dir / "instrument_tagger"
+    tagger_st = tagger_dir / "passt_openmic_20.safetensors"
+    tagger_cfg = tagger_dir / "passt_openmic_20.json"
+    if not (tagger_st.is_file() and tagger_cfg.is_file()):
+        tagger_dir.mkdir(parents=True, exist_ok=True)
+        pt_tmp = tagger_dir / "openmic-passt-s-f128-10sec-p16-s10-ap.85.pt"
+        try:
+            _download_file(
+                PASST_OPENMIC_URL,
+                pt_tmp,
+                expected_sha256=PASST_OPENMIC_PT_SHA256,
+            )
+            convert_passt_checkpoint_to_safetensors(pt_tmp, tagger_st, tagger_cfg)
+        finally:
+            pt_tmp.unlink(missing_ok=True)
+    manifest["instrument_tagger"] = {
+        "safetensors": _to_manifest_path(tagger_st, models_dir),
+        "safetensors_sha256": sha256_file(tagger_st),
+        "config": _to_manifest_path(tagger_cfg, models_dir),
+        "config_sha256": sha256_file(tagger_cfg),
+    }
+
+    # 6. Optional clean-room OtherRoformer5 secondary instrument separator (`CC-BY 4.0` trained)
+    os_dir = models_dir / "other_separator"
+    os_ckpt = os_dir / "other_separator_5s.safetensors"
+    os_cfg = os_dir / "other_separator_5s.json"
+    if not (os_ckpt.is_file() and os_cfg.is_file()) and os_dir.is_dir():
+        st_cands = sorted(os_dir.glob("*.safetensors"))
+        js_cands = sorted(os_dir.glob("*.json"))
+        if st_cands and js_cands:
+            os_ckpt, os_cfg = st_cands[0], js_cands[0]
+    if os_ckpt.is_file() and os_cfg.is_file():
+        manifest["other_separator"] = {
+            "ckpt": _to_manifest_path(os_ckpt, models_dir),
+            "ckpt_sha256": sha256_file(os_ckpt),
+            "config": _to_manifest_path(os_cfg, models_dir),
+            "config_sha256": sha256_file(os_cfg),
+        }
+
+    # 7. Optional user-supplied lucidrains/BS-RoFormer weights if explicitly placed
     bs_dir = models_dir / "bs_roformer"
     if bs_dir.is_dir():
         ckpts = sorted(bs_dir.glob("*.safetensors")) + sorted(bs_dir.glob("*.ckpt"))
@@ -433,6 +481,48 @@ def verify_local_models(models_dir: Path) -> dict[str, dict[str, str]]:
     if not fc_p.is_file() or sha256_file(fc_p) != fc["pt_sha256"]:
         raise RuntimeError(f"Corrupt or missing torchfcpe checkpoint: {fc_p}")
     fc["pt"] = str(fc_p)
+
+    # Apache-2.0 PaSST OpenMIC-2018 instrument tagger (strictly verify SHA-256 when configured)
+    it = manifest.get("instrument_tagger")
+    if it is not None:
+        if (
+            not isinstance(it, dict)
+            or not it.get("safetensors")
+            or not it.get("safetensors_sha256")
+            or not it.get("config")
+            or not it.get("config_sha256")
+        ):
+            raise RuntimeError("Invalid instrument_tagger entry in models_manifest.json")
+        it_st = _resolve_manifest_path(it["safetensors"], models_dir)
+        it_cfg = _resolve_manifest_path(it["config"], models_dir)
+        if not it_st.is_file() or sha256_file(it_st) != it["safetensors_sha256"]:
+            raise RuntimeError(f"Corrupt or missing PaSST instrument_tagger safetensors: {it_st}")
+        if not it_cfg.is_file() or sha256_file(it_cfg) != it["config_sha256"]:
+            raise RuntimeError(f"Corrupt or missing PaSST instrument_tagger config: {it_cfg}")
+        it["safetensors"] = str(it_st)
+        it["config"] = str(it_cfg)
+
+    # Optional OtherRoformer5 secondary separator (strictly verify SHA-256 when configured)
+    o_sep = manifest.get("other_separator")
+    if o_sep is not None:
+        ckpt_key = "ckpt" if isinstance(o_sep, dict) and "ckpt" in o_sep else "safetensors"
+        sha_key = f"{ckpt_key}_sha256"
+        if (
+            not isinstance(o_sep, dict)
+            or not o_sep.get(ckpt_key)
+            or not o_sep.get(sha_key)
+            or not o_sep.get("config")
+            or not o_sep.get("config_sha256")
+        ):
+            raise RuntimeError("Invalid other_separator entry in models_manifest.json")
+        os_ckpt_p = _resolve_manifest_path(o_sep[ckpt_key], models_dir)
+        os_cfg_p = _resolve_manifest_path(o_sep["config"], models_dir)
+        if not os_ckpt_p.is_file() or sha256_file(os_ckpt_p) != o_sep[sha_key]:
+            raise RuntimeError(f"Corrupt or missing OtherRoformer5 checkpoint: {os_ckpt_p}")
+        if not os_cfg_p.is_file() or sha256_file(os_cfg_p) != o_sep["config_sha256"]:
+            raise RuntimeError(f"Corrupt or missing OtherRoformer5 config: {os_cfg_p}")
+        o_sep["ckpt"] = str(os_ckpt_p)
+        o_sep["config"] = str(os_cfg_p)
 
     # Optional BYO lucidrains BS-RoFormer checkpoint
     bs = manifest.get("bs_roformer")

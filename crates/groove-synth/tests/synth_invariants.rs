@@ -9,7 +9,8 @@ use groove_ir::{
 };
 use groove_synth::{
     ChordToneSet, CompiledNote, MidiEventKind, ModalProfile, ToneRole, compile_arrangement,
-    modal::scale_pitch_classes, prune_directions_for_blueprint,
+    modal::scale_pitch_classes, prune_directions_for_blueprint, reduce_tracks,
+    resolve_hardware_profile,
 };
 
 fn make_stem(id: &str, role: StemRole, energy: f64, lo: u8, hi: u8, events: Vec<RhythmicEvent>) -> Stem {
@@ -25,6 +26,7 @@ fn make_stem(id: &str, role: StemRole, energy: f64, lo: u8, hi: u8, events: Vec<
         robust_register_low: lo,
         robust_register_high: hi,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events,
     }
 }
@@ -1147,4 +1149,231 @@ fn ensemble_blackboard_partitions_registers_guide_tones_and_antiphonal_call_resp
     let keys_t = arr_tacet.tracks.iter().find(|t| t.role_label == "Harmony_Keys").unwrap();
     let (_, keys_t_v, keys_t_n) = collect_mean_pitch_vel(&keys_t.notes, 0, 3840);
     assert!(keys_t_n >= keys_b1_n && keys_t_v > keys_b1_v, "Lead Tacet in bar 1 should expand Keys vs active Lead: ({keys_t_n},{keys_t_v:.1}) vs ({keys_b1_n},{keys_b1_v:.1})");
+}
+
+#[test]
+fn split_kit_routes_drum_perc_to_dedicated_bucket_and_collapses_deterministically() {
+    for target_n in [1u8, 2, 4, 8, 12, 16] {
+        let mut bp = rich_12_stem_blueprint(target_n, DrumLayout::SplitKit);
+        bp.stems.push(make_stem(
+            "perc_1",
+            StemRole::DrumPerc,
+            0.52,
+            54,
+            54,
+            vec![
+                ev(1, 1.5, 92, 0.70, None),
+                ev(1, 2.5, 88, 0.65, None),
+                ev(5, 1.5, 102, 0.80, None),
+                ev(5, 3.5, 98, 0.75, None),
+            ],
+        ));
+        for sec in &mut bp.sections {
+            sec.per_stem_energy.insert("perc_1".to_string(), 0.52);
+        }
+
+        let arr_a = compile_arrangement(&bp, &[]).expect("compile SplitKit with DrumPerc");
+        let arr_b = compile_arrangement(&bp, &[]).expect("compile determinism check");
+        assert_eq!(arr_a.content_hash(), arr_b.content_hash());
+        assert!(arr_a.tracks.len() <= usize::from(target_n));
+
+        if target_n >= 12 {
+            // 6 drum buckets + 6 tonal = 12 -> dedicated "Perc" bucket holds perc_1 and emits MIDI 54
+            let perc_tracks: Vec<_> = arr_a
+                .tracks
+                .iter()
+                .filter(|t| t.role_label == "Perc")
+                .collect();
+            assert_eq!(perc_tracks.len(), 1, "expected 1 Perc bucket at N={target_n}");
+            assert_eq!(perc_tracks[0].source_stem_ids, vec!["perc_1".to_string()]);
+            assert!(perc_tracks[0].notes.iter().all(|n| n.pitch == 54));
+        } else if target_n == 8 {
+            // Cymbals->HiHat, Toms->Snare, Perc->HiHat, HiHat+Snare->Perc -> exactly [Kick, Perc] with no duplicate Perc!
+            let drum_labels: Vec<&str> = arr_a
+                .tracks
+                .iter()
+                .filter(|t| t.is_drum)
+                .map(|t| t.role_label.as_str())
+                .collect();
+            assert_eq!(drum_labels, vec!["Kick", "Perc"]);
+            assert!(
+                arr_a.tracks.iter().any(|t| t.source_stem_ids.contains(&"perc_1".to_string())),
+                "perc_1 dropped unexpectedly at N=8"
+            );
+        } else {
+            let drum_labels: Vec<&str> = arr_a
+                .tracks
+                .iter()
+                .filter(|t| t.is_drum)
+                .map(|t| t.role_label.as_str())
+                .collect();
+            assert_eq!(drum_labels, vec!["Drums_Kit"]);
+        }
+    }
+}
+
+#[test]
+fn compile_arrangement_coordinates_pad_lead_other_and_perc_via_blackboard() {
+    let mut bp = build_blackboard_blueprint();
+    bp.stems.retain(|s| matches!(s.role, StemRole::DrumKick | StemRole::Bass));
+
+    let mut perc_evs = Vec::new();
+    let mut pad_evs = Vec::new();
+    let mut lead_evs = Vec::new();
+    let mut other_evs = Vec::new();
+    for bar in 1..=4u32 {
+        perc_evs.push(ev_conf(bar, 1.5, 90, 0.70, None, None));
+        perc_evs.push(ev_conf(bar, 3.5, 92, 0.72, None, None));
+        for (c_i, beat) in [1.0, 3.0].into_iter().enumerate() {
+            let pg = bar * 2 + u32::try_from(c_i).unwrap();
+            for (v_i, norm) in [0.15_f64, 0.45, 0.75].into_iter().enumerate() {
+                let mut e = ev_conf(bar, beat, 84, 0.65, Some(0), Some(pg));
+                e.voice_index = u8::try_from(v_i).unwrap();
+                e.pitch_register_norm = Some(norm);
+                e.duration_beats = 2.0;
+                pad_evs.push(e);
+            }
+        }
+        for (o_i, sub_b) in [1.25, 1.75, 2.25, 2.75].into_iter().enumerate() {
+            other_evs.push(ev_conf(bar, sub_b, 86, 0.60, Some(2), Some(u32::try_from(o_i).unwrap())));
+        }
+        if bar != 3 {
+            for (l_i, beat) in [1.0, 2.0, 3.0, 4.0].into_iter().enumerate() {
+                lead_evs.push(ev_conf(
+                    bar,
+                    beat,
+                    108,
+                    0.92,
+                    Some(if l_i % 2 == 0 { 2 } else { -1 }),
+                    Some(0),
+                ));
+            }
+        }
+    }
+
+    bp.stems.extend([
+        make_stem("perc_1", StemRole::DrumPerc, 0.54, 54, 54, perc_evs),
+        make_stem("pad_1", StemRole::HarmonyPad, 0.58, 48, 72, pad_evs),
+        make_stem("lead_1", StemRole::LeadMelody, 0.84, 60, 84, lead_evs),
+        make_stem("other_1", StemRole::Other, 0.48, 52, 76, other_evs),
+    ]);
+    for sec in &mut bp.sections {
+        sec.per_stem_energy.insert("perc_1".to_string(), 0.54);
+        sec.per_stem_energy.insert("pad_1".to_string(), 0.58);
+        sec.per_stem_energy.insert("lead_1".to_string(), 0.84);
+        sec.per_stem_energy.insert("other_1".to_string(), 0.48);
+    }
+
+    // Mark bar 3 lead rest explicitly Tacet so dropout_repair does not refill it while drums play
+    let lead_track_idx = reduce_tracks(
+        &bp,
+        &[],
+        &BTreeMap::new(),
+        &resolve_hardware_profile(&bp),
+        &[],
+    )
+    .into_iter()
+    .find(|p| p.role_label == "Lead_Melody")
+    .unwrap()
+    .track_index;
+    let mut lead_rest_dir = empty_dir(
+        "d_lead_bar3_rest",
+        DirectionTarget::Track {
+            stem_ids: vec!["lead_1".to_string()],
+            track_index: lead_track_idx,
+        },
+        DirectionScope::BarRange {
+            start_bar: 3,
+            end_bar: 4,
+        },
+    );
+    lead_rest_dir.presence = Some(PresenceRole::Tacet);
+    bp.generation_recipe.directions.push(lead_rest_dir);
+
+    let arr = compile_arrangement(&bp, &[]).expect("compile Tier 1 expanded arrangement");
+    let drums = arr.tracks.iter().find(|t| t.role_label == "Drums_Kit").unwrap();
+    let pad = arr.tracks.iter().find(|t| t.role_label == "Harmony_Pad").unwrap();
+    let lead = arr.tracks.iter().find(|t| t.role_label == "Lead_Melody").unwrap();
+    let other = arr.tracks.iter().find(|t| t.role_label == "Other").unwrap();
+
+    assert!(drums.notes.iter().any(|n| n.pitch == 54), "perc_1 missing MIDI 54 note");
+    assert!(!lead.notes.is_empty());
+    assert!(!pad.notes.is_empty());
+    assert!(!other.notes.is_empty());
+
+    // HarmonyPad boosts in Lead rest bar 3 relative to Lead-active bar 1
+    let (_, pad_b1_v, pad_b1_n) = collect_mean_pitch_vel(&pad.notes, 0, 3840);
+    let (_, pad_b3_v, pad_b3_n) = collect_mean_pitch_vel(&pad.notes, 7680, 11520);
+    assert!(
+        pad_b3_n >= pad_b1_n && pad_b3_v > pad_b1_v,
+        "HarmonyPad should swell in Lead rest bar 3: b1=({pad_b1_n},{pad_b1_v:.1}) vs b3=({pad_b3_n},{pad_b3_v:.1})"
+    );
+}
+
+#[test]
+fn reducer_uses_semantic_instrument_tag_labels_without_altering_role_voicing() {
+    let mut bp = build_blackboard_blueprint();
+    bp.stems.retain(|s| matches!(s.role, StemRole::DrumKick | StemRole::Bass));
+
+    let pad_evs = vec![
+        ev_conf(1, 1.0, 90, 0.70, Some(0), Some(1)),
+        ev_conf(2, 1.0, 92, 0.72, Some(0), Some(2)),
+    ];
+    let gtr_evs = vec![
+        ev_conf(1, 3.0, 88, 0.65, Some(1), Some(3)),
+        ev_conf(2, 3.0, 88, 0.65, Some(1), Some(4)),
+    ];
+
+    let mut pad = make_stem("pad_1", StemRole::HarmonyPad, 0.72, 52, 76, pad_evs);
+    pad.instrument_tag = Some("Brass".to_string());
+    let mut gtr = make_stem("guitar_1", StemRole::HarmonyGuitar, 0.55, 50, 74, gtr_evs);
+    gtr.instrument_tag = Some("Brass".to_string());
+
+    bp.stems.push(pad);
+    bp.stems.push(gtr);
+    for sec in &mut bp.sections {
+        sec.per_stem_energy.insert("pad_1".to_string(), 0.72);
+        sec.per_stem_energy.insert("guitar_1".to_string(), 0.55);
+    }
+
+    // 1. At N=6, single-stem buckets carry their semantic instrument_tag in role_label & midi_track_name.
+    bp.generation_recipe.target_track_count = 6;
+    let arr_6 = compile_arrangement(&bp, &[]).expect("compile N=6 with instrument_tag");
+    let brass_track = arr_6
+        .tracks
+        .iter()
+        .find(|t| t.source_stem_ids == vec!["pad_1".to_string()])
+        .expect("pad_1 track");
+    assert_eq!(brass_track.role_label, "Brass");
+    assert!(
+        brass_track.midi_track_name.contains("_Brass ["),
+        "unexpected midi_track_name: {}",
+        brass_track.midi_track_name
+    );
+
+    // 2. When two stems with identical instrument_tag="Brass" merge down to N=3 (Drums, Bass, Harmony), shared tag stays "Brass".
+    bp.generation_recipe.target_track_count = 3;
+    let arr_same = compile_arrangement(&bp, &[]).expect("compile N=3 shared tag");
+    let merged_same = arr_same
+        .tracks
+        .iter()
+        .find(|t| t.source_stem_ids.contains(&"pad_1".to_string()))
+        .expect("merged brass track");
+    assert_eq!(merged_same.role_label, "Brass");
+    assert!(merged_same.midi_track_name.contains("_Brass ["));
+
+    // 3. When two merged harmony stems have distinct instrument_tags ("Brass" vs "Strings"), fallback cleanly to "Harmony".
+    bp.stems
+        .iter_mut()
+        .find(|s| s.id == "guitar_1")
+        .unwrap()
+        .instrument_tag = Some("Strings".to_string());
+    let arr_mixed = compile_arrangement(&bp, &[]).expect("compile N=3 mixed tag");
+    let merged_mixed = arr_mixed
+        .tracks
+        .iter()
+        .find(|t| t.source_stem_ids.contains(&"pad_1".to_string()))
+        .expect("merged mixed harmony track");
+    assert_eq!(merged_mixed.role_label, "Harmony");
+    assert!(merged_mixed.midi_track_name.contains("_Harmony ["));
 }

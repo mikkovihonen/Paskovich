@@ -1031,6 +1031,68 @@ def _analyze_structure_allin1_mlx(
     return [(float(seg.start), float(seg.end), str(seg.label)) for seg in res_obj.segments]
 
 
+def _separate_other_5s(
+    other_wav: Path,
+    out_dir: Path,
+    manifest: dict,
+) -> dict[str, Path]:
+    """Optionally separate `other.wav` into 5 clean secondary tonal stems via OtherRoformer5."""
+    o_sep = manifest.get("other_separator")
+    if not isinstance(o_sep, dict) or not o_sep.get("ckpt") or not other_wav.is_file():
+        return {}
+    from groove_analyzer.other_separator import OtherSeparator5
+
+    data, sr = sf.read(other_wav, dtype="float32")
+    if data.ndim == 1:
+        stereo = np.stack([data, data], axis=0)
+    else:
+        stereo = data.T[:2]
+    if sr != 44100:
+        stereo = librosa.resample(stereo, orig_sr=sr, target_sr=44100)
+    wav_t = torch.from_numpy(np.ascontiguousarray(stereo, dtype=np.float32))
+
+    sep = OtherSeparator5(Path(o_sep["ckpt"]), Path(o_sep["config"]) if o_sep.get("config") else None)
+    try:
+        stems_t = sep.separate(wav_t)
+    finally:
+        sep.close()
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    for stem_name in sorted(stems_t):
+        out_wav = out_dir / f"{stem_name}.wav"
+        arr = stems_t[stem_name].numpy().T.astype(np.float32, copy=False)
+        sf.write(out_wav, arr, 44100, subtype="FLOAT")
+        paths[stem_name] = out_wav
+    return paths
+
+
+def _build_4_stems_dir(stem_6_paths: dict[str, Path], stems_4_dir: Path) -> Path:
+    """Materialize a standard 4-stem directory (`drums`, `bass`, `vocals`, `other`) for allin1-mlx."""
+    stems_4_dir.mkdir(parents=True, exist_ok=True)
+    for req in ("drums", "bass", "vocals"):
+        src = stem_6_paths.get(req)
+        if src is not None and src.is_file():
+            dst = stems_4_dir / f"{req}.wav"
+            if src.resolve() != dst.resolve():
+                shutil.copy2(src, dst)
+    other_parts: list[np.ndarray] = []
+    for k in ("guitar", "piano", "other"):
+        src = stem_6_paths.get(k)
+        if src is not None and src.is_file():
+            arr, f_sr = sf.read(src, dtype="float32")
+            if f_sr != 44100:
+                arr = librosa.resample(arr.T, orig_sr=f_sr, target_sr=44100).T
+            if arr.ndim == 1:
+                arr = np.stack([arr, arr], axis=1)
+            other_parts.append(arr)
+    if other_parts:
+        min_len = min(len(a) for a in other_parts)
+        other_sum = np.sum([a[:min_len] for a in other_parts], axis=0).astype(np.float32)
+        sf.write(stems_4_dir / "other.wav", other_sum, 44100, subtype="FLOAT")
+    return stems_4_dir
+
+
 def run_analysis(
     input_audio: Path,
     out_blueprint_json: Path,
@@ -1088,7 +1150,7 @@ def run_analysis(
             stems_4_dir = job_root / "stems_4"
             if not fast_mode and manifest.get("bs_roformer"):
                 stem_6_paths = _separate_6_stems_bs_roformer(norm_wav, stems_6_dir, manifest)
-                allin1_stems_dir = stems_6_dir
+                allin1_stems_dir = _build_4_stems_dir(stem_6_paths, stems_4_dir)
             elif not fast_mode:
                 stem_6_paths = _separate_6_stems_vocal_first(
                     norm_wav,
@@ -1100,7 +1162,7 @@ def run_analysis(
                 allin1_stems_dir = stems_4_dir
             else:
                 stem_6_paths = _separate_6_stems_fast_demucs(norm_wav, stems_6_dir)
-                allin1_stems_dir = stems_6_dir
+                allin1_stems_dir = _build_4_stems_dir(stem_6_paths, stems_4_dir)
 
             emit("drums", 0.42, "Isolating percussion before the Maestro loses patience...")
             drum_sub_paths = _separate_drums_6s(
@@ -1180,16 +1242,29 @@ def run_analysis(
                     section_spans_sec,
                 )
             else:
-                drum_raw, drum_energy = extract_drum_stems(drum_sub_paths, grid, section_spans_sec)
+                drum_raw, drum_energy = extract_drum_stems(
+                    drum_sub_paths,
+                    grid,
+                    section_spans_sec,
+                    drums_mix_wav=stem_6_paths["drums"],
+                )
 
             tonal_paths = {k: v for k, v in stem_6_paths.items() if k != "drums"}
+            if not fast_mode and manifest.get("other_separator") and "other" in tonal_paths:
+                emit("other_sep", 0.87, "Untangling strings, brass, and synth leads from other.wav...")
+                other_sub_paths = _separate_other_5s(
+                    tonal_paths["other"], job_root / "other_stems", manifest
+                )
+                if other_sub_paths:
+                    tonal_paths.pop("other", None)
+                    tonal_paths.update(other_sub_paths)
             tonal_composite_path: Path | None = None
             other_ft_wav = stems_4_dir / "other.wav"
             if other_ft_wav.is_file():
                 tonal_composite_path = other_ft_wav
             else:
                 comp_parts: list[np.ndarray] = []
-                for k in ("guitar", "piano", "other"):
+                for k in ("guitar", "piano", "strings_pad", "brass_winds", "synth_lead", "keys_organ", "other"):
                     p = tonal_paths.get(k)
                     if p is not None and p.is_file():
                         d, _ = sf.read(p, dtype="float32")
@@ -1206,15 +1281,30 @@ def run_analysis(
             bp_model = BPModel(manifest["basic_pitch"]["onnx"])
             inst_wav = job_root / "instrumental.wav"
             low_end_ref_path = inst_wav if inst_wav.is_file() else norm_wav
-            tonal_raw, tonal_energy = extract_tonal_stems(
-                tonal_paths,
-                grid,
-                section_spans_sec,
-                bp_model,
-                fcpe_pt_path=Path(manifest["fcpe"]["pt"]),
-                tonal_composite_path=tonal_composite_path,
-                low_end_ref_path=low_end_ref_path,
-            )
+            tagger = None
+            it_entry = manifest.get("instrument_tagger")
+            if isinstance(it_entry, dict) and it_entry.get("safetensors"):
+                from groove_analyzer.instrument_tagger import InstrumentTagger
+
+                tagger = InstrumentTagger(
+                    it_entry["safetensors"],
+                    it_entry.get("config"),
+                )
+            try:
+                tonal_raw, tonal_energy = extract_tonal_stems(
+                    tonal_paths,
+                    grid,
+                    section_spans_sec,
+                    bp_model,
+                    fcpe_pt_path=Path(manifest["fcpe"]["pt"]),
+                    tonal_composite_path=tonal_composite_path,
+                    low_end_ref_path=low_end_ref_path,
+                    snapped_sections=snapped_sections,
+                    instrument_tagger=tagger,
+                )
+            finally:
+                if tagger is not None:
+                    tagger.close()
 
             detected_key, detected_scale, harmonic_grid = extract_harmonic_grid(tonal_paths, grid)
 
@@ -1232,6 +1322,11 @@ def run_analysis(
                 for s in stems:
                     s.events = [ev for ev in s.events if ev.bar < end_bar_limit]
                 stems = [s for s in stems if s.events]
+                kept_stem_ids = {s.id for s in stems}
+                for sec in sections:
+                    sec.per_stem_energy = {
+                        sid: val for sid, val in sec.per_stem_energy.items() if sid in kept_stem_ids
+                    }
             if not stems:
                 raise RuntimeError("SILENT_AUDIO: no audible rhythmic or melodic stems extracted")
 

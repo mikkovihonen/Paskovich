@@ -430,6 +430,8 @@ pub struct Stem {
     pub robust_register_low: u8,
     pub robust_register_high: u8,
     pub swing_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_tag: Option<String>,
     pub events: Vec<RhythmicEvent>,
 }
 

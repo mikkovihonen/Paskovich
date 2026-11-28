@@ -326,6 +326,7 @@ def test_bidirectional_python_rust_gbir_parity(
         lambda d: d["generation_recipe"].__setitem__("target_track_count", 17),
         lambda d: d["generation_recipe"].__setitem__("drum_layout", "invalid_layout"),
         lambda d: d["generation_recipe"].__setitem__("discipline_mode", "chaos_mode"),
+        lambda d: d["stems"][0].__setitem__("instrument_tag", "Bad Tag!"),
         lambda d: d["generation_recipe"].__setitem__(
             "directions",
             [
@@ -388,3 +389,24 @@ def test_energy_tier_thresholds() -> None:
 def test_bar_range_direction_rejects_non_positive_span_in_pydantic() -> None:
     with pytest.raises(ValidationError):
         DirectionScopeBarRange(start_bar=4, end_bar=4)
+
+
+def test_instrument_tag_roundtrip_and_legacy_backcompat(
+    schema_validator: jsonschema.Draft202012Validator,
+) -> None:
+    raw = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
+    assert "instrument_tag" not in raw["stems"][0]
+    schema_validator.validate(raw)
+    legacy_py = SongBlueprint.model_validate(raw)
+    assert legacy_py.stems[0].instrument_tag is None
+    assert "instrument_tag" not in legacy_py.model_dump(mode="json")["stems"][0]
+
+    tagged = copy.deepcopy(raw)
+    tagged["stems"][0]["instrument_tag"] = "Brass"
+    schema_validator.validate(tagged)
+    tagged_py = SongBlueprint.model_validate(tagged)
+    assert tagged_py.stems[0].instrument_tag == "Brass"
+
+    rust_out = json.loads(_run_rust_roundtrip(tagged_py.model_dump_json()))
+    assert rust_out["stems"][0]["instrument_tag"] == "Brass"
+    schema_validator.validate(rust_out)

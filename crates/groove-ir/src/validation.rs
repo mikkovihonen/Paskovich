@@ -359,6 +359,16 @@ impl Stem {
             ));
         }
         check_range_inclusive(&format!("{prefix}.swing_ratio"), self.swing_ratio, 0.33, 0.75)?;
+        if let Some(tag) = &self.instrument_tag
+            && (tag.is_empty()
+                || tag.len() > 32
+                || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            return Err(fail(
+                format!("{prefix}.instrument_tag"),
+                "must match ^[A-Za-z0-9_]{1,32}$",
+            ));
+        }
         for (ev_idx, event) in self.events.iter().enumerate() {
             event.validate(idx, ev_idx)?;
         }

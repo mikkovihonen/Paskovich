@@ -56,6 +56,7 @@ fn stem(
         robust_register_low: lo,
         robust_register_high: hi,
         swing_ratio: 0.5,
+        instrument_tag: None,
         events,
     }
 }

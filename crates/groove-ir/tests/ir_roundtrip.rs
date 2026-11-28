@@ -438,3 +438,47 @@ fn custom_profile_and_solo_override_roundtrip_and_validate() {
     invalid.generation_recipe.custom_profile.as_mut().unwrap().energy_cc = 200;
     assert!(invalid.validate().is_err());
 }
+
+#[test]
+fn instrument_tag_roundtrip_validation_and_legacy_backcompat() {
+    let validator = load_schema_validator();
+    let legacy_json = load_golden_json_str();
+    let legacy_val: Value = serde_json::from_str(&legacy_json).expect("parse legacy json");
+    assert!(legacy_val["stems"][0].get("instrument_tag").is_none());
+
+    let mut bp = SongBlueprint::from_json_str(&legacy_json).expect("legacy parse");
+    assert!(bp.stems.iter().all(|s| s.instrument_tag.is_none()));
+    let re_legacy = bp.to_json_string().expect("re-serialize legacy");
+    let re_legacy_val: Value = serde_json::from_str(&re_legacy).expect("parse");
+    assert!(re_legacy_val["stems"][0].get("instrument_tag").is_none());
+
+    bp.stems[0].instrument_tag = Some("Brass".to_string());
+    let tagged_json = bp.to_json_string().expect("serialize tagged");
+    let tagged_val: Value = serde_json::from_str(&tagged_json).expect("parse tagged");
+    assert_eq!(tagged_val["stems"][0]["instrument_tag"], serde_json::json!("Brass"));
+    assert!(
+        validator.is_valid(&tagged_val),
+        "tagged instrument_tag failed schema: {:?}",
+        validator.iter_errors(&tagged_val).map(|e| e.to_string()).collect::<Vec<_>>()
+    );
+
+    let reparsed = SongBlueprint::from_json_str(&tagged_json).expect("reparse tagged");
+    assert_eq!(reparsed, bp);
+
+    let persisted = PersistedPluginState {
+        recipe: bp.generation_recipe.clone(),
+        blueprint: Some(bp.clone()),
+        track_routing: Vec::new(),
+    };
+    let gbir = encode_gbir(&persisted).expect("encode tagged GBIR");
+    let decoded = decode_gbir(&gbir).expect("decode tagged GBIR");
+    assert_eq!(decoded, persisted);
+
+    let mut bad_space = bp.clone();
+    bad_space.stems[0].instrument_tag = Some("Brass Section".to_string());
+    assert!(bad_space.validate().is_err());
+
+    let mut bad_empty = bp;
+    bad_empty.stems[0].instrument_tag = Some(String::new());
+    assert!(bad_empty.validate().is_err());
+}
