@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use groove_ir::SongBlueprint;
+use groove_synth::Mrt2RenderSpec;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -443,6 +444,95 @@ pub fn default_models_dir() -> PathBuf {
     resolve_models_dir(None)
 }
 
+/// Resolve the user-writable add-on overlay directory (`PASKOVICH_ADDONS_DIR` or
+/// `~/Library/Application Support/Paskovich/models/addons`).
+///
+/// Downloading optional large packs like `mrt2_base` ALWAYS targets this writable overlay
+/// so root-owned `/Library/Application Support/Paskovich/models` and signed bundles are
+/// never modified or shadowed.
+#[must_use]
+pub fn default_addons_dir() -> PathBuf {
+    if let Some(val) = std::env::var_os("PASKOVICH_ADDONS_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    std::env::var_os("HOME")
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
+        .join("Library/Application Support/Paskovich/models/addons")
+}
+
+/// Availability status of bundled (`mrt2_small`) and user-overlay (`mrt2_base`) MRT2 models.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Mrt2ModelStatus {
+    pub has_small: bool,
+    pub has_base: bool,
+    pub small_dir: Option<PathBuf>,
+    pub base_dir: Option<PathBuf>,
+}
+
+impl Mrt2ModelStatus {
+    /// True when at least one Magenta `RealTime` 2 model tier (`mrt2_small` or `mrt2_base`) is ready.
+    #[must_use]
+    pub const fn any_available(&self) -> bool {
+        self.has_small || self.has_base
+    }
+}
+
+fn manifest_entry_path(entry: &serde_json::Value, key: &str, base_dir: &Path) -> Option<PathBuf> {
+    let raw = entry.get(key)?.as_str()?;
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(base_dir.join(p))
+    }
+}
+
+fn check_mrt2_entry_files(entry: &serde_json::Value, base_dir: &Path) -> Option<PathBuf> {
+    let mlxfn = manifest_entry_path(entry, "mlxfn", base_dir)?;
+    let state = manifest_entry_path(entry, "state", base_dir)?;
+    if mlxfn.is_file() && state.is_file() {
+        mlxfn.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+/// Fast pure-filesystem probe of `mrt2_small` (base manifest) and `mrt2_base` (user overlay).
+#[must_use]
+pub fn mrt2_status(bundle_resources: Option<&Path>) -> Mrt2ModelStatus {
+    let models_dir = resolve_models_dir(bundle_resources);
+    let mut status = Mrt2ModelStatus::default();
+
+    if let Ok(raw) = std::fs::read_to_string(models_dir.join("models_manifest.json"))
+        && let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(small_entry) = manifest.get("mrt2_small")
+        && let Some(dir) = check_mrt2_entry_files(small_entry, &models_dir)
+    {
+        status.has_small = true;
+        status.small_dir = Some(dir);
+    }
+
+    let addon_candidates = [
+        default_addons_dir(),
+        PathBuf::from("/Library/Application Support/Paskovich/models/addons"),
+    ];
+    for addon_dir in addon_candidates {
+        let overlay_manifest = addon_dir.join("mrt2_base_manifest.json");
+        if let Ok(raw) = std::fs::read_to_string(&overlay_manifest)
+            && let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let entry = manifest.get("mrt2_base").unwrap_or(&manifest);
+            if let Some(dir) = check_mrt2_entry_files(entry, &addon_dir) {
+                status.has_base = true;
+                status.base_dir = Some(dir);
+                break;
+            }
+        }
+    }
+
+    status
+}
+
 /// Fully resolved subprocess invocation used internally (and testable in unit tests).
 #[derive(Debug, Clone)]
 pub struct AnalyzerCommand {
@@ -603,6 +693,99 @@ fn read_stdout_ndjson(
     })
 }
 
+/// Asynchronous events streamed from `groove-analyzer render-mrt2`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mrt2RenderEvent {
+    Progress(AnalyzerProgress),
+    Completed(PathBuf),
+    Cancelled,
+    Failed(String),
+}
+
+/// Asynchronous events streamed from `groove-analyzer fetch-mrt2-base`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelFetchEvent {
+    Progress(AnalyzerProgress),
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+/// Handle to a running dedicated OS-thread MRT2 audio render job.
+pub struct Mrt2RenderHandle {
+    cancel_flag: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+    rx: mpsc::Receiver<Mrt2RenderEvent>,
+    worker: Option<JoinHandle<()>>,
+    work_dir: PathBuf,
+}
+
+/// Handle to a running dedicated OS-thread `mrt2_base` download job.
+pub struct ModelFetchHandle {
+    cancel_flag: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+    rx: mpsc::Receiver<ModelFetchEvent>,
+    worker: Option<JoinHandle<()>>,
+    work_dir: PathBuf,
+}
+
+macro_rules! impl_sidecar_handle {
+    ($handle:ty, $event:ty) => {
+        impl $handle {
+            /// Request cancellation of the running subprocess and worker thread.
+            pub fn cancel(&self) {
+                self.cancel_flag.store(true, Ordering::SeqCst);
+                if let Ok(guard) = self.child_pid.lock()
+                    && let Some(pid) = *guard
+                {
+                    signal_process_group(pid, libc::SIGTERM);
+                }
+            }
+
+            /// True once cancellation has been requested.
+            #[must_use]
+            pub fn is_cancelled(&self) -> bool {
+                self.cancel_flag.load(Ordering::Acquire)
+            }
+
+            /// Unique per-job isolated work directory path.
+            #[must_use]
+            pub fn work_dir(&self) -> &Path {
+                &self.work_dir
+            }
+
+            /// Non-blocking poll for the next event (intended for GUI frame loops).
+            #[must_use]
+            pub fn try_recv(&self) -> Option<$event> {
+                self.rx.try_recv().ok()
+            }
+
+            /// Blocking receive for the next event; returns `None` when channel closes.
+            #[must_use]
+            pub fn recv(&self) -> Option<$event> {
+                self.rx.recv().ok()
+            }
+
+            /// Wait for the dedicated worker thread to exit and clean up.
+            pub fn join(&mut self) {
+                if let Some(handle) = self.worker.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        impl Drop for $handle {
+            fn drop(&mut self) {
+                self.cancel();
+                self.join();
+            }
+        }
+    };
+}
+
+impl_sidecar_handle!(Mrt2RenderHandle, Mrt2RenderEvent);
+impl_sidecar_handle!(ModelFetchHandle, ModelFetchEvent);
+
 /// Build the exact subprocess invocation (`DirectPython` or `Uv`) for an analysis job.
 #[must_use]
 pub fn build_analyzer_command(
@@ -611,7 +794,7 @@ pub fn build_analyzer_command(
     out_json: &Path,
     work_dir: &Path,
 ) -> AnalyzerCommand {
-    let common_args = vec![
+    let mut args = vec![
         "analyze".to_string(),
         input_audio.display().to_string(),
         "--out".to_string(),
@@ -622,15 +805,65 @@ pub fn build_analyzer_command(
         config.models_dir.display().to_string(),
         "--progress-ndjson".to_string(),
     ];
+    if config.fast_mode {
+        args.push("--fast".to_string());
+    }
+    build_cli_command(config, args, config.offline)
+}
 
+/// Build the exact subprocess invocation (`DirectPython` or `Uv`) for `render-mrt2`.
+#[must_use]
+pub fn build_render_mrt2_command(
+    config: &AnalyzerConfig,
+    spec_json: &Path,
+    output_path: &Path,
+) -> AnalyzerCommand {
+    let args = vec![
+        "render-mrt2".to_string(),
+        spec_json.display().to_string(),
+        "--out".to_string(),
+        output_path.display().to_string(),
+        "--models-dir".to_string(),
+        config.models_dir.display().to_string(),
+        "--progress-ndjson".to_string(),
+    ];
+    build_cli_command(config, args, config.offline)
+}
+
+/// Build the exact subprocess invocation (`DirectPython` or `Uv`) for `fetch-mrt2-base`.
+///
+/// Network access is enabled explicitly (`offline = false`) strictly for this user-initiated
+/// add-on download into `addons_dir`.
+#[must_use]
+pub fn build_fetch_mrt2_base_command(
+    config: &AnalyzerConfig,
+    addons_dir: &Path,
+) -> AnalyzerCommand {
+    let args = vec![
+        "fetch-mrt2-base".to_string(),
+        "--addons-dir".to_string(),
+        addons_dir.display().to_string(),
+        "--progress-ndjson".to_string(),
+    ];
+    build_cli_command(config, args, false)
+}
+
+fn build_cli_command(
+    config: &AnalyzerConfig,
+    subcommand_args: Vec<String>,
+    offline: bool,
+) -> AnalyzerCommand {
     let mut env = BTreeMap::new();
     env.insert("PYTHONUNBUFFERED".to_string(), "1".to_string());
-    if config.offline {
+    if offline {
         env.insert("HF_HUB_OFFLINE".to_string(), "1".to_string());
         env.insert("TRANSFORMERS_OFFLINE".to_string(), "1".to_string());
+    } else {
+        env.insert("HF_HUB_OFFLINE".to_string(), "0".to_string());
+        env.insert("TRANSFORMERS_OFFLINE".to_string(), "0".to_string());
     }
 
-    let (program, mut args, current_dir) = match &config.runtime {
+    let (program, args, current_dir) = match &config.runtime {
         AnalyzerRuntime::Uv {
             uv_executable,
             analyzer_dir,
@@ -641,7 +874,7 @@ pub fn build_analyzer_command(
                 analyzer_dir.display().to_string(),
                 "groove-analyzer".to_string(),
             ];
-            uv_args.extend(common_args);
+            uv_args.extend(subcommand_args);
             (uv_executable.clone(), uv_args, Some(analyzer_dir.clone()))
         }
         AnalyzerRuntime::DirectPython { python_executable } => {
@@ -656,14 +889,11 @@ pub fn build_analyzer_command(
                 );
             env.insert("PATH".to_string(), path_env);
             let mut py_args = vec!["-m".to_string(), "groove_analyzer.cli".to_string()];
-            py_args.extend(common_args);
+            py_args.extend(subcommand_args);
             (python_executable.clone(), py_args, None)
         }
     };
 
-    if config.fast_mode {
-        args.push("--fast".to_string());
-    }
     if let Some(ffmpeg) = &config.ffmpeg_executable {
         env.insert("PASKOVICH_FFMPEG".to_string(), ffmpeg.display().to_string());
     }
@@ -915,6 +1145,344 @@ fn spawn_analysis_internal(
         })?;
 
     Ok(AnalyzerJobHandle {
+        cancel_flag,
+        child_pid,
+        rx,
+        worker: Some(worker),
+        work_dir,
+    })
+}
+
+struct SidecarHandleParts<E> {
+    cancel_flag: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+    tx: mpsc::Sender<E>,
+}
+
+fn spawn_generic_stdout_reader<E: Send + 'static>(
+    stdout: impl Read + Send + 'static,
+    tx: mpsc::Sender<E>,
+    cancel_flag: Arc<AtomicBool>,
+    map_progress: impl Fn(AnalyzerProgress) -> E + Send + Sync + 'static,
+) -> JoinHandle<Result<(), String>> {
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line_res in reader.lines() {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let line = match line_res {
+                Ok(l) => l,
+                Err(e) => return Err(format!("failed reading sidecar stdout: {e}")),
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<AnalyzerProgress>(trimmed) {
+                Ok(mut prog) => {
+                    prog.progress = prog.progress.clamp(0.0, 1.0);
+                    if tx.send(map_progress(prog)).is_err() {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    return Err(format!("malformed NDJSON progress line: {err}; line={trimmed:?}"));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn wait_generic_child<E: Send + 'static>(
+    child: &mut Child,
+    parts: &SidecarHandleParts<E>,
+    stdout_handle: Option<JoinHandle<Result<(), String>>>,
+    stderr_handle: Option<JoinHandle<String>>,
+    on_cancelled: impl FnOnce() -> E,
+    on_failed: &impl Fn(String) -> E,
+) -> Option<Result<(), String>> {
+    loop {
+        if parts.cancel_flag.load(Ordering::Acquire) {
+            kill_child_process_group(child, &parts.child_pid);
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            let _ = parts.tx.send(on_cancelled());
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                clear_child_pid(&parts.child_pid);
+                let stdout_res = stdout_handle
+                    .map_or(Ok(()), |h| h.join().unwrap_or_else(|_| Err("stdout reader panicked".into())));
+                let stderr_text = stderr_handle.map_or_else(String::new, |h| h.join().unwrap_or_default());
+                if !st.success() {
+                    let _ = parts.tx.send(on_failed(format!(
+                        "sidecar exited with status {st}: {}",
+                        stderr_text.trim()
+                    )));
+                    return None;
+                }
+                return Some(stdout_res);
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                kill_child_process_group(child, &parts.child_pid);
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                let _ = parts.tx.send(on_failed(format!("error waiting for sidecar: {e}")));
+                return None;
+            }
+        }
+    }
+}
+
+fn spawn_generic_ndjson_job<E: Send + 'static>(
+    thread_name: &str,
+    cmd: AnalyzerCommand,
+    work_dir: PathBuf,
+    parts: SidecarHandleParts<E>,
+    hooks: (
+        impl Fn(AnalyzerProgress) -> E + Send + Sync + 'static,
+        impl FnOnce() -> E + Send + 'static,
+        impl Fn(String) -> E + Send + Sync + 'static,
+        impl FnOnce() -> Result<E, String> + Send + 'static,
+    ),
+) -> Result<JoinHandle<()>, BridgeError> {
+    let (map_progress, on_cancelled, on_failed, on_success) = hooks;
+    let handle = thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            struct WorkDirGuard(PathBuf);
+            impl Drop for WorkDirGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = WorkDirGuard(work_dir);
+
+            let mut command = Command::new(&cmd.program);
+            command
+                .args(&cmd.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(dir) = &cmd.current_dir {
+                command.current_dir(dir);
+            }
+            for (k, v) in &cmd.env {
+                command.env(k, v);
+            }
+            #[allow(unsafe_code)]
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+
+            let mut child: Child = match command.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = parts.tx.send(on_failed(format!(
+                        "failed to spawn sidecar process ({}): {e}",
+                        cmd.program.display()
+                    )));
+                    return;
+                }
+            };
+
+            if let Ok(mut guard) = parts.child_pid.lock() {
+                *guard = Some(child.id());
+            }
+
+            let stdout_handle = child.stdout.take().map(|out| {
+                spawn_generic_stdout_reader(
+                    out,
+                    parts.tx.clone(),
+                    Arc::clone(&parts.cancel_flag),
+                    map_progress,
+                )
+            });
+            let stderr_handle = child.stderr.take().map(read_bounded_stderr);
+
+            let Some(stdout_res) = wait_generic_child(
+                &mut child,
+                &parts,
+                stdout_handle,
+                stderr_handle,
+                on_cancelled,
+                &on_failed,
+            ) else {
+                return;
+            };
+            if let Err(err) = stdout_res {
+                let _ = parts.tx.send(on_failed(err));
+                return;
+            }
+            match on_success() {
+                Ok(ev) => {
+                    let _ = parts.tx.send(ev);
+                }
+                Err(msg) => {
+                    let _ = parts.tx.send(on_failed(msg));
+                }
+            }
+        })?;
+    Ok(handle)
+}
+
+/// Spawn a dedicated, cancellable OS thread running `groove-analyzer render-mrt2`.
+///
+/// Writes `spec` as JSON inside an isolated temporary work directory and removes the
+/// temporary directory on completion or cancellation.
+///
+/// # Errors
+/// Returns [`BridgeError`] if the temp workdir/spec file cannot be created or thread spawn fails.
+pub fn spawn_mrt2_render(
+    config: &AnalyzerConfig,
+    spec: &Mrt2RenderSpec,
+    output_path: &Path,
+) -> Result<Mrt2RenderHandle, BridgeError> {
+    let (work_dir, _job_id) = create_isolated_work_dir()?;
+    let spec_json = work_dir.join("mrt2_render_spec.json");
+    let json_bytes = serde_json::to_vec_pretty(spec)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&spec_json, json_bytes).map_err(|source| BridgeError::WorkDirCreate {
+        path: spec_json.clone(),
+        source,
+    })?;
+    let cmd = build_render_mrt2_command(config, &spec_json, output_path);
+    spawn_mrt2_render_with_command(cmd, output_path, work_dir)
+}
+
+/// Spawn an MRT2 render worker with an explicit [`AnalyzerCommand`] (useful for unit tests).
+///
+/// Substitutes `{OUT_FILE}` and `{WORK_DIR}` placeholders if present.
+///
+/// # Errors
+/// Returns [`BridgeError`] if thread spawn fails.
+pub fn spawn_mrt2_render_with_command(
+    mut cmd: AnalyzerCommand,
+    output_path: &Path,
+    work_dir: PathBuf,
+) -> Result<Mrt2RenderHandle, BridgeError> {
+    let out_str = output_path.display().to_string();
+    let work_str = work_dir.display().to_string();
+    for arg in &mut cmd.args {
+        if arg.contains("{OUT_FILE}") {
+            *arg = arg.replace("{OUT_FILE}", &out_str);
+        }
+        if arg.contains("{WORK_DIR}") {
+            *arg = arg.replace("{WORK_DIR}", &work_str);
+        }
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(Mutex::new(None));
+    let (tx, rx) = mpsc::channel();
+    let expected_out = output_path.to_path_buf();
+
+    let worker = spawn_generic_ndjson_job(
+        "groove-mrt2-renderer",
+        cmd,
+        work_dir.clone(),
+        SidecarHandleParts {
+            cancel_flag: Arc::clone(&cancel_flag),
+            child_pid: Arc::clone(&child_pid),
+            tx,
+        },
+        (
+            Mrt2RenderEvent::Progress,
+            || Mrt2RenderEvent::Cancelled,
+            Mrt2RenderEvent::Failed,
+            move || {
+                if expected_out.is_file() {
+                    Ok(Mrt2RenderEvent::Completed(expected_out))
+                } else {
+                    Err(format!(
+                        "render-mrt2 exited cleanly but output file is missing at {}",
+                        expected_out.display()
+                    ))
+                }
+            },
+        ),
+    )?;
+
+    Ok(Mrt2RenderHandle {
+        cancel_flag,
+        child_pid,
+        rx,
+        worker: Some(worker),
+        work_dir,
+    })
+}
+
+/// Spawn a dedicated, cancellable OS thread downloading `mrt2_base` into `default_addons_dir()`.
+///
+/// # Errors
+/// Returns [`BridgeError`] if workdir creation or worker thread spawn fails.
+pub fn spawn_fetch_mrt2_base(config: &AnalyzerConfig) -> Result<ModelFetchHandle, BridgeError> {
+    let addons_dir = default_addons_dir();
+    let cmd = build_fetch_mrt2_base_command(config, &addons_dir);
+    spawn_fetch_mrt2_base_with_command(cmd)
+}
+
+/// Spawn a `fetch-mrt2-base` worker with an explicit [`AnalyzerCommand`] (useful for unit tests).
+///
+/// Substitutes `{ADDONS_DIR}` and `{WORK_DIR}` placeholders if present.
+///
+/// # Errors
+/// Returns [`BridgeError`] if workdir creation or thread spawn fails.
+pub fn spawn_fetch_mrt2_base_with_command(
+    mut cmd: AnalyzerCommand,
+) -> Result<ModelFetchHandle, BridgeError> {
+    let (work_dir, _job_id) = create_isolated_work_dir()?;
+    let addons_dir = default_addons_dir();
+    let addons_str = addons_dir.display().to_string();
+    let work_str = work_dir.display().to_string();
+    for arg in &mut cmd.args {
+        if arg.contains("{ADDONS_DIR}") {
+            *arg = arg.replace("{ADDONS_DIR}", &addons_str);
+        }
+        if arg.contains("{WORK_DIR}") {
+            *arg = arg.replace("{WORK_DIR}", &work_str);
+        }
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(Mutex::new(None));
+    let (tx, rx) = mpsc::channel();
+
+    let worker = spawn_generic_ndjson_job(
+        "groove-mrt2-fetch",
+        cmd,
+        work_dir.clone(),
+        SidecarHandleParts {
+            cancel_flag: Arc::clone(&cancel_flag),
+            child_pid: Arc::clone(&child_pid),
+            tx,
+        },
+        (
+            ModelFetchEvent::Progress,
+            || ModelFetchEvent::Cancelled,
+            ModelFetchEvent::Failed,
+            || Ok(ModelFetchEvent::Completed),
+        ),
+    )?;
+
+    Ok(ModelFetchHandle {
         cancel_flag,
         child_pid,
         rx,

@@ -111,6 +111,38 @@ fn paskovich_brand_stage_copy_and_error_mapping() {
         maestro_stage_message("complete", ""),
         "Applying superior Paskovich counterpoint..."
     );
+}
+
+#[test]
+fn mrt2_and_neural_orchestra_stage_copy_mapping() {
+    assert_eq!(
+        maestro_stage_message("prepare", ""),
+        "Preparing the orchestra for an ill-advised genre change..."
+    );
+    assert_eq!(
+        maestro_stage_message("load_mrt2", ""),
+        "Summoning reluctant session musicians from unified memory..."
+    );
+    assert_eq!(
+        maestro_stage_message("render", ""),
+        "Rendering 48 kHz hubris..."
+    );
+    assert_eq!(
+        maestro_stage_message("encode", ""),
+        "Mastering the damage to disk..."
+    );
+    assert_eq!(
+        maestro_stage_message("download", ""),
+        "Summoning the full MRT2 Base orchestra from HuggingFace..."
+    );
+    assert_eq!(
+        maestro_stage_message("complete", "Reincarnation complete. Saved to song.wav."),
+        "Reincarnation complete. Saved to song.wav."
+    );
+}
+
+#[test]
+fn paskovich_stage_fallback_and_error_mapping() {
     assert_eq!(
         maestro_stage_message("unknown_stage", "Custom fallback"),
         "Custom fallback"
@@ -140,6 +172,10 @@ fn paskovich_brand_stage_copy_and_error_mapping() {
         Some("No instrument is listening. The Maestro refuses to perform for an empty room.")
     );
     assert_eq!(coremidi_status_error("Paskovich Out"), None);
+}
+
+#[test]
+fn paskovich_knob_tooltips_and_status_lines() {
 
     assert_eq!(knob_tooltip(P::GrooveFidelity), "How tightly you cling to the beat while everything else falls apart.");
     assert_eq!(knob_tooltip(P::HarmonicDivergence), "Wrong chords, played with unwavering conviction.");

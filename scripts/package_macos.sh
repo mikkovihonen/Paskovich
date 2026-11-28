@@ -71,6 +71,28 @@ OUT_PKG="${DIST_DIR}/Paskovich-${VERSION}-arm64${PKG_SUFFIX}.pkg"
 rm -rf "${STAGE_DIR}" "${OUT_PKG}"
 mkdir -p "${RUNTIME_STAGE}" "${MODELS_STAGE}" "${PKG_COMPONENTS}" "${PKG_RESOURCES}" "${STAGE_DIR}/wheels"
 
+# Preflight locally trained clean-room checkpoints that `fetch-models` cannot download remotely.
+if [[ ! -f "${MODELS_SRC}/drum_separator/drum_separator_6s.safetensors" && -z "${PASKOVICH_DRUM_CKPT:-}" ]]; then
+    echo "ERROR: Missing clean-room drum_separator checkpoint under ${MODELS_SRC}/drum_separator/." >&2
+    echo "Fetch StemGMD and train first:" >&2
+    echo "  uv run --directory python/drum_trainer fetch-stemgmd --mode all" >&2
+    echo "  uv run --directory python/drum_trainer drum-trainer" >&2
+    exit 1
+fi
+if [[ ! -f "${MODELS_SRC}/drum_transcriber/drum_transcriber_10s.safetensors" && -z "${PASKOVICH_DRUM_TRANSCRIBER_CKPT:-}" ]]; then
+    echo "ERROR: Missing clean-room drum_transcriber checkpoint under ${MODELS_SRC}/drum_transcriber/." >&2
+    echo "Train drum transcriber first:" >&2
+    echo "  uv run --directory python/drum_trainer drum-transcriber-trainer" >&2
+    exit 1
+fi
+if [[ ! -f "${MODELS_SRC}/other_separator/other_separator_5s.safetensors" || ! -f "${MODELS_SRC}/other_separator/other_separator_5s.json" ]]; then
+    echo "ERROR: Missing clean-room other_separator checkpoint under ${MODELS_SRC}/other_separator/." >&2
+    echo "Fetch corpora and train OtherRoformer5 first:" >&2
+    echo "  uv run --directory python/other_trainer fetch-other-corpora" >&2
+    echo "  uv run --directory python/other_trainer other-trainer" >&2
+    exit 1
+fi
+
 echo "== [1/7] Building Pinned-Source LGPL arm64 FFmpeg =="
 FFMPEG_BIN="${DIST_DIR}/ffmpeg-stage/bin/ffmpeg"
 if [[ "${SKIP_FFMPEG_BUILD}" -eq 0 || ! -x "${FFMPEG_BIN}" ]]; then
@@ -210,14 +232,23 @@ cp "${ROOT_DIR}/LICENSE" "${RUNTIME_ROOT}/Library/Application Support/Paskovich/
 cp "${ROOT_DIR}/THIRD_PARTY_LICENSES.md" "${RUNTIME_ROOT}/Library/Application Support/Paskovich/THIRD_PARTY_LICENSES.md"
 rm -f "${DIST_DIR}"/groove-plugin-*-macos*.pkg
 
-echo "== [4/7] Staging & Verifying Clean-Room Offline Models =="
+echo "== [4/7] Fetching, Staging & Verifying Clean-Room Offline Models =="
+env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE \
+    uv run --directory "${ROOT_DIR}/python/analyzer" \
+    groove-analyzer fetch-models --models-dir "${MODELS_SRC}"
 if [[ ! -f "${MODELS_SRC}/models_manifest.json" ]]; then
-    echo "ERROR: Missing verified models_manifest.json at ${MODELS_SRC}" >&2
+    echo "ERROR: Missing verified models_manifest.json at ${MODELS_SRC}." >&2
+    echo "Run: uv run --directory python/analyzer groove-analyzer fetch-models --models-dir \"${MODELS_SRC}\"" >&2
     exit 1
 fi
-for entry in models_manifest.json drum_separator drum_transcriber vocals_roformer fcpe hf_cache beat_this allin1_mlx basic_pitch; do
+for entry in models_manifest.json drum_separator drum_transcriber vocals_roformer fcpe hf_cache beat_this allin1_mlx basic_pitch instrument_tagger other_separator musiccoca spectrostream mrt2_small; do
     if [[ ! -e "${MODELS_SRC}/${entry}" ]]; then
-        echo "ERROR: Missing required clean-room model asset: ${MODELS_SRC}/${entry}" >&2
+        echo "ERROR: Missing required bundled model asset: ${MODELS_SRC}/${entry}" >&2
+        echo "Ensure all offline checkpoints are fetched/trained before packaging:" >&2
+        echo "  uv run --directory python/drum_trainer fetch-stemgmd --mode all" >&2
+        echo "  uv run --directory python/other_trainer fetch-other-corpora" >&2
+        echo "  uv run --directory python/other_trainer other-trainer" >&2
+        echo "  uv run --directory python/analyzer groove-analyzer fetch-models --models-dir \"${MODELS_SRC}\"" >&2
         exit 1
     fi
     cp -a "${MODELS_SRC}/${entry}" "${MODELS_STAGE}/${entry}"
@@ -233,7 +264,24 @@ models_dir = Path("${MODELS_STAGE}")
 raw = json.loads((models_dir / "models_manifest.json").read_text(encoding="utf-8"))
 for forbidden in ("larsnet", "pesto"):
     assert forbidden not in raw, f"Forbidden non-MPL model key in manifest: {forbidden}"
-assert "drum_separator" in raw and "drum_transcriber" in raw, "Missing clean-room drum models in manifest"
+for required_key in (
+    "drum_separator",
+    "drum_transcriber",
+    "vocals_roformer",
+    "fcpe",
+    "beat_this",
+    "allin1_mlx",
+    "basic_pitch",
+    "instrument_tagger",
+    "other_separator",
+    "mrt2_small",
+    "musiccoca",
+    "spectrostream",
+):
+    assert required_key in raw, (
+        f"Missing required bundled model '{required_key}' in models_manifest.json. "
+        "Fetch/train all models before packaging."
+    )
 verify_local_models(models_dir)
 print("Verified offline clean-room models manifest under", models_dir)
 PYCHECK

@@ -23,6 +23,10 @@ dependencies = [
     "torch>=2.6",
     "torchaudio>=2.6",
     "torchfcpe>=0.0.4",
+    "ai-edge-litert>=2.0",
+    "sentencepiece>=0.2.0",
+    "mlx==0.31.2",
+    "mlx-metal==0.31.2",
 ]
 
 [dependency-groups]
@@ -49,6 +53,9 @@ override-dependencies = [
     "tensorflow; python_version < '3.0'",
     "coremltools; python_version < '3.0'",
 ]
+
+[tool.uv.extra-build-dependencies]
+mlx-audio-io = [{ requirement = "mlx", match-runtime = true }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

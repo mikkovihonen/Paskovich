@@ -1351,7 +1351,7 @@ def run_analysis(
                     seed=seed,
                     seed_slot=0,
                     target_track_count=8,
-                    drum_layout=DrumLayout.CONSOLIDATED_MC707,
+                    drum_layout=DrumLayout.CONSOLIDATED_GM,
                     tempo_mode=TempoMode.HOST_SYNC,
                     target_bpm=grid.median_bpm,
                     target_key=detected_key,
@@ -1359,8 +1359,8 @@ def run_analysis(
                     groove_fidelity=0.90,
                     harmonic_divergence=0.65,
                     melodic_mutation=0.80,
-                    discipline_mode=DisciplineMode.CONSERVATORY,
-                    hardware_profile="roland_mc707_8ch",
+                    discipline_mode=DisciplineMode.SLIGHTLY_PASKOVICH,
+                    hardware_profile="gm_standard_16ch",
                 ),
             )
 

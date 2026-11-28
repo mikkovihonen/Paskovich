@@ -16,14 +16,20 @@ use egui::{
     TextFormat, Vec2,
 };
 use groove_analyzer_bridge::{
-    AnalyzerConfig, AnalyzerEvent, AnalyzerJobHandle, resolve_bundle_resources_dir, spawn_analysis,
+    AnalyzerConfig, AnalyzerEvent, AnalyzerJobHandle, ModelFetchEvent, ModelFetchHandle,
+    Mrt2ModelStatus, Mrt2RenderEvent, Mrt2RenderHandle, mrt2_status, resolve_bundle_resources_dir,
+    spawn_analysis, spawn_fetch_mrt2_base, spawn_mrt2_render,
 };
 use groove_ir::{DirectionScope, DirectionTarget, EnergyTier, PitchClass, ScaleKind};
 use groove_macos_drag::{is_supported_audio_path, materialize_drag_midi};
 use groove_midi::{
     CoreMidiEngine, CoreMidiPortInfo, CoreMidiPortTarget, DEFAULT_VIRTUAL_PORT_NAME, ExportScope,
+    export_smf_bytes,
 };
-use groove_synth::{CompiledArrangement, CompiledTrack, PPQN, articulation_label};
+use groove_synth::{
+    CompiledArrangement, CompiledTrack, Mrt2DrumMode, Mrt2ExportOptions, Mrt2OutputFormat,
+    Mrt2RenderSpec, PPQN,
+};
 use truce::core::cast::discrete_norm;
 use truce::core::editor::{PluginContextReadF32, RawWindowHandle};
 use truce::prelude::*;
@@ -31,8 +37,8 @@ use truce_egui::widgets::{param_knob, param_slider};
 use truce_egui::{EditorUi, EguiEditor};
 
 use crate::directions_ui::{
-    ALL_ARTICULATIONS, ClipMenuCtx, DirectionModalState, draw_clip_context_menu,
-    draw_conductor_modal, draw_in_clip_badges, sorted_track_stem_ids,
+    ClipMenuCtx, DirectionModalState, draw_clip_context_menu, draw_conductor_modal,
+    draw_in_clip_badges, sorted_track_stem_ids,
 };
 use crate::params::{GrooveParams, GrooveParamsParamId as P, UiBlueprintSnapshot};
 
@@ -170,7 +176,28 @@ pub fn maestro_stage_message(stage: &str, fallback_message: &str) -> String {
         "beats" => "Measuring how badly the drummer drifted...".to_string(),
         "structure" => "Cataloguing movements and questionable drop decisions...".to_string(),
         "features" => "Discarding your melodies. Keeping only the skeleton...".to_string(),
-        "complete" => "Applying superior Paskovich counterpoint...".to_string(),
+        "prepare" => {
+            if fallback_message.contains("MRT2 Base") {
+                "Summoning the full MRT2 Base orchestra from HuggingFace...".to_string()
+            } else {
+                "Preparing the orchestra for an ill-advised genre change...".to_string()
+            }
+        }
+        "load_mrt2" | "load" => {
+            "Summoning reluctant session musicians from unified memory...".to_string()
+        }
+        "render" => "Rendering 48 kHz hubris...".to_string(),
+        "encode" => "Mastering the damage to disk...".to_string(),
+        "download" | "download_state" | "download_mlxfn" | "verify" => {
+            "Summoning the full MRT2 Base orchestra from HuggingFace...".to_string()
+        }
+        "complete" => {
+            if fallback_message.starts_with("Reincarnation complete.") {
+                fallback_message.to_string()
+            } else {
+                "Applying superior Paskovich counterpoint...".to_string()
+            }
+        }
         _ if fallback_message.trim().is_empty() => {
             "Inspecting your questionable source material...".to_string()
         }
@@ -302,6 +329,141 @@ fn resolve_plugin_analyzer_config() -> Option<AnalyzerConfig> {
     AnalyzerConfig::resolve_for_plugin(Some(&workspace_dev), bundle_resources.as_deref())
 }
 
+fn resolve_plugin_mrt2_status() -> Mrt2ModelStatus {
+    let bundle_resources = resolve_bundle_resources_dir(&BUNDLE_ADDR_MARKER);
+    mrt2_status(bundle_resources.as_deref())
+}
+
+#[derive(Clone, Copy)]
+struct SurpriseStylePreset {
+    label: &'static str,
+    style_name: &'static str,
+    prompt: &'static str,
+}
+
+const SURPRISE_STYLE_PRESETS: [SurpriseStylePreset; 8] = [
+    SurpriseStylePreset {
+        label: "1970s Italian Film Score",
+        style_name: "1970s_italian_film_score",
+        prompt: "warm 1970s Italian cinema soundtrack, lush strings, analog synth, expressive bass",
+    },
+    SurpriseStylePreset {
+        label: "Baroque Chamber Ensemble",
+        style_name: "baroque_chamber_ensemble",
+        prompt: "authentic baroque chamber orchestra, harpsichord, cello, violins, concert hall acoustics",
+    },
+    SurpriseStylePreset {
+        label: "Dusty 1990s Boom Bap",
+        style_name: "dusty_1990s_boom_bap",
+        prompt: "gritty 1990s hip-hop instrumental, dusty vinyl Rhodes, warm upright bass, punchy sampler feel",
+    },
+    SurpriseStylePreset {
+        label: "Dark Berlin Warehouse Techno",
+        style_name: "dark_berlin_warehouse_techno",
+        prompt: "hypnotic dark Berlin techno, raw analog modular synths, sub-bass, cavernous reverb",
+    },
+    SurpriseStylePreset {
+        label: "Smoky Late-Night Jazz Trio",
+        style_name: "smoky_late_night_jazz_trio",
+        prompt: "intimate midnight jazz trio, upright bass, felt piano, brushed drums, smoky club room",
+    },
+    SurpriseStylePreset {
+        label: "1980s Tokyo City Pop",
+        style_name: "1980s_tokyo_city_pop",
+        prompt: "glossy 1980s Japanese city pop, FM electric piano, chorus guitar, slap bass, brass stabs",
+    },
+    SurpriseStylePreset {
+        label: "Symphonic Doom Metal",
+        style_name: "symphonic_doom_metal",
+        prompt: "heavy downtuned distorted guitars, orchestral brass, dramatic organ, massive room drums",
+    },
+    SurpriseStylePreset {
+        label: "1994 General MIDI Sound Canvas",
+        style_name: "1994_general_midi_sound_canvas",
+        prompt: "nostalgic 1994 General MIDI workstation sound module, bright digital synth brass and FM keys",
+    },
+];
+
+struct ReincarnationModalState {
+    open: bool,
+    preset_label: String,
+    style_name: String,
+    style_prompt: String,
+    drum_mode: Mrt2DrumMode,
+    follow_movements: bool,
+    output_format: Mrt2OutputFormat,
+}
+
+impl Default for ReincarnationModalState {
+    fn default() -> Self {
+        let first = SURPRISE_STYLE_PRESETS[0];
+        Self {
+            open: false,
+            preset_label: first.label.to_string(),
+            style_name: first.style_name.to_string(),
+            style_prompt: first.prompt.to_string(),
+            drum_mode: Mrt2DrumMode::FullNeural,
+            follow_movements: true,
+            output_format: Mrt2OutputFormat::Wav,
+        }
+    }
+}
+
+impl ReincarnationModalState {
+    fn open_with_preset(&mut self, preset: SurpriseStylePreset) {
+        self.open = true;
+        self.preset_label = preset.label.to_string();
+        self.style_name = preset.style_name.to_string();
+        self.style_prompt = preset.prompt.to_string();
+    }
+
+    fn open_custom(&mut self) {
+        self.open = true;
+        self.preset_label = "Custom Style Prompt".to_string();
+        self.style_name = "custom".to_string();
+        if self.style_prompt.trim().is_empty() {
+            self.style_prompt = SURPRISE_STYLE_PRESETS[0].prompt.to_string();
+        }
+    }
+
+    fn default_export_filename(&self, snapshot: Option<&UiBlueprintSnapshot>) -> String {
+        let subject_stem = snapshot
+            .and_then(|s| Path::new(&s.filename).file_stem())
+            .and_then(|s| s.to_str())
+            .map(sanitize_filename_slug)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "paskovich_score".to_string());
+        let style_slug = sanitize_filename_slug(&self.style_name);
+        let style_part = if style_slug.is_empty() {
+            "reincarnation".to_string()
+        } else {
+            style_slug
+        };
+        format!(
+            "{subject_stem}_as_{style_part}.{}",
+            self.output_format.extension()
+        )
+    }
+}
+
+fn sanitize_filename_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_us = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
 fn wide_tracked_paskovich_job() -> LayoutJob {
     let mut job = LayoutJob::default();
     job.append(
@@ -317,50 +479,105 @@ fn wide_tracked_paskovich_job() -> LayoutJob {
     job
 }
 
-/// Compact parameter dropdown with label tightly ABOVE the `ComboBox`, matching `Concert Key & Mode`.
-fn draw_param_dropdown(
+fn paint_dropdown_chevron(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let cx = rect.right() - 8.5;
+    let cy = rect.center().y + 0.5;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(cx - 3.5, cy - 2.0),
+            Pos2::new(cx + 3.5, cy - 2.0),
+            Pos2::new(cx, cy + 2.5),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn draw_brass_claim_chip(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    compact: bool,
+) -> egui::Response {
+    ui.scope(|ui| {
+        if compact {
+            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+        }
+        let v = ui.visuals_mut();
+        if enabled {
+            v.widgets.inactive.weak_bg_fill = BRASS_ACCENT;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BRASS_WORDMARK);
+            v.widgets.hovered.weak_bg_fill = BRASS_HOVER;
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BRASS_WORDMARK);
+            v.widgets.active.weak_bg_fill = BRASS_ACCENT;
+        } else {
+            v.widgets.inactive.weak_bg_fill = WIDGET_FILL;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+        }
+        let label_color = if enabled { CANVAS_BG } else { TEXT_MUTED };
+        let rich = egui::RichText::new(label).strong().color(label_color);
+        let rich = if compact { rich.size(11.0) } else { rich };
+        let drag_btn = egui::Button::new(rich).sense(Sense::click_and_drag());
+        ui.add_enabled(enabled, drag_btn)
+    })
+    .inner
+}
+
+fn draw_top_menu_chip(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    let resp = ui
+        .scope(|ui| {
+            let v = ui.visuals_mut();
+            v.widgets.inactive.weak_bg_fill = CARD_BG;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+            v.widgets.hovered.weak_bg_fill = WIDGET_HOVER;
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BRASS_ACCENT);
+            v.widgets.active.weak_bg_fill = CARD_BG;
+            ui.add(
+                egui::Button::new(egui::RichText::new(label).size(12.0).color(TEXT_PRIMARY))
+                    .min_size(Vec2::new(min_w, 24.0)),
+            )
+        })
+        .inner;
+    paint_dropdown_chevron(ui.painter(), resp.rect, BRASS_WORDMARK);
+    resp
+}
+
+/// Populate cascading submenu options for a discrete/enum plugin parameter.
+fn draw_param_menu_submenu(
     ui: &mut egui::Ui,
     state: &PluginContext<GrooveParams>,
     id: impl Into<u32>,
-    salt: &str,
-    label: &str,
-    width: f32,
+    title_prefix: &str,
 ) {
     let id = id.into();
     let params = state.params();
     let infos = params.param_infos();
     let Some(info) = infos.iter().find(|i| i.id == id).copied() else {
-        ui.label(egui::RichText::new(label).size(11.5).color(TEXT_MUTED));
-        ui.label(format!("(unknown {id})"));
+        ui.label(format!("{title_prefix}: (unknown {id})"));
         return;
     };
-
-    ui.label(egui::RichText::new(label).size(11.0).color(TEXT_MUTED));
-    ui.add_space(2.0);
 
     let count = info.range.step_count_usize() + 1;
     let current_text = state.format_param(id);
     let cur_value: f32 = state.get_param(id);
 
-    egui::ComboBox::from_id_salt(("paskovich_dropdown", salt, id))
-        .selected_text(current_text)
-        .width(width)
-        .truncate()
-        .show_ui(ui, |ui| {
-            for i in 0..count {
-                let norm = discrete_norm(i, count);
-                let plain = info.range.denormalize(norm);
-                let label_text = params
-                    .format_value(id, plain)
-                    .unwrap_or_else(|| format!("{plain:.0}"));
-                #[allow(clippy::cast_possible_truncation)]
-                let norm_f32 = norm as f32;
-                let selected = (cur_value - norm_f32).abs() < f32::EPSILON.max(1e-4);
-                if ui.selectable_label(selected, label_text).clicked() {
-                    state.automate(id, norm);
-                }
+    ui.menu_button(format!("{title_prefix}: {current_text}"), |ui| {
+        ui.set_min_width(195.0);
+        for i in 0..count {
+            let norm = discrete_norm(i, count);
+            let plain = info.range.denormalize(norm);
+            let label_text = params
+                .format_value(id, plain)
+                .unwrap_or_else(|| format!("{plain:.0}"));
+            #[allow(clippy::cast_possible_truncation)]
+            let norm_f32 = norm as f32;
+            let selected = (cur_value - norm_f32).abs() < f32::EPSILON.max(1e-4);
+            if ui.selectable_label(selected, label_text).clicked() {
+                state.automate(id, norm);
+                ui.close();
             }
-        });
+        }
+    });
 }
 
 /// Resolve the default bottom status bar copy from active plugin state when no transient override is set.
@@ -494,6 +711,21 @@ fn draw_discipline_selector(ui: &mut egui::Ui, state: &PluginContext<GrooveParam
     .on_hover_text(tooltip);
 }
 
+fn draw_bottom_controls_header(ui: &mut egui::Ui, fixed_w: f32) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(fixed_w, 22.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(
+                egui::RichText::new("Maestro's Discretion")
+                    .strong()
+                    .size(14.5)
+                    .color(BRASS_WORDMARK),
+            );
+        },
+    );
+}
+
 fn draw_vertical_divider(ui: &mut egui::Ui, height: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, height), Sense::hover());
     ui.painter().line_segment(
@@ -508,7 +740,7 @@ fn draw_bottom_knobs_zone(
     zone_w: f32,
     body_h: f32,
 ) {
-    let col_gap = 4.0;
+    let col_gap = if zone_w < 192.0 { 3.0 } else { 4.0 };
     let col_w = ((zone_w - 2.0 * col_gap) / 3.0).max(60.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = col_gap;
@@ -581,11 +813,16 @@ fn sync_params_to_host(state: &PluginContext<GrooveParams>, prev_norms: &[(u32, 
 #[doc(hidden)]
 pub type DialogCallback = Box<dyn FnOnce(Option<PathBuf>) + Send>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DialogAction {
     PickAudio,
     PickScore,
     SaveScore,
+    SaveMidi,
+    SaveMrt2Audio {
+        default_name: String,
+        extension: String,
+    },
 }
 
 struct DialogBusyGuard {
@@ -712,12 +949,18 @@ fn spawn_native_file_dialog(
     }
 }
 
-/// Injectable file picker hooks for `"Feed the Maestro..."`, `"Open Score"`, and `"Archive Score"`.
+/// Save-panel hook accepting `(suggested_filename, extension, callback)`.
+#[doc(hidden)]
+pub type SaveFormatDialogHook = Box<dyn FnMut(&str, &str, DialogCallback) + Send>;
+
+/// Injectable file picker and save-panel hooks for Maestro Paskovich UI actions.
 #[doc(hidden)]
 pub struct DialogHooks {
     pub pick_audio: Box<dyn FnMut(DialogCallback) + Send>,
     pub pick_score: Box<dyn FnMut(DialogCallback) + Send>,
     pub save_score: Box<dyn FnMut(DialogCallback) + Send>,
+    pub save_midi: Box<dyn FnMut(DialogCallback) + Send>,
+    pub save_mrt2_audio: SaveFormatDialogHook,
 }
 
 impl DialogHooks {
@@ -736,7 +979,22 @@ impl DialogHooks {
             pick_audio: Box::new(move |done| done(pick_audio())),
             pick_score: Box::new(move |done| done(pick_score())),
             save_score: Box::new(move |done| done(save_score())),
+            save_midi: Box::new(|done| done(None)),
+            save_mrt2_audio: Box::new(|_, _, done| done(None)),
         }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_export_hooks<FM, FR>(mut self, mut save_midi: FM, mut save_audio: FR) -> Self
+    where
+        FM: FnMut() -> Option<PathBuf> + Send + 'static,
+        FR: FnMut(&str, &str) -> Option<PathBuf> + Send + 'static,
+    {
+        self.save_midi = Box::new(move |done| done(save_midi()));
+        self.save_mrt2_audio =
+            Box::new(move |name, ext, done| done(save_audio(name, ext)));
+        self
     }
 }
 
@@ -777,6 +1035,35 @@ impl Default for DialogHooks {
                     done,
                 );
             }),
+            save_midi: Box::new(|done| {
+                spawn_native_file_dialog(
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name("paskovich_score.mid")
+                            .add_filter("Standard MIDI File (.mid)", &["mid", "midi"])
+                            .save_file()
+                    },
+                    done,
+                );
+            }),
+            save_mrt2_audio: Box::new(|default_name, ext, done| {
+                let name = default_name.to_string();
+                let ext = ext.to_string();
+                spawn_native_file_dialog(
+                    move || {
+                        let filter_name = match ext.as_str() {
+                            "flac" => "FLAC Lossless Audio (.flac)",
+                            "mp3" => "MP3 Audio (.mp3)",
+                            _ => "WAV Audio (.wav)",
+                        };
+                        rfd::FileDialog::new()
+                            .set_file_name(&name)
+                            .add_filter(filter_name, &[ext.as_str()])
+                            .save_file()
+                    },
+                    done,
+                );
+            }),
         }
     }
 }
@@ -791,6 +1078,9 @@ pub struct GrooveUi {
     dialog_in_flight: Arc<AtomicBool>,
     pending_dialog_results: PendingDialogQueue,
     active_job: Option<AnalyzerJobHandle>,
+    active_render_job: Option<Mrt2RenderHandle>,
+    active_fetch_job: Option<ModelFetchHandle>,
+    mrt2_status_cache: Mrt2ModelStatus,
     analysis_progress: f32,
     analysis_stage: String,
     analysis_message: String,
@@ -802,6 +1092,7 @@ pub struct GrooveUi {
     timeline_zoom: f32,
     timeline_scroll_x: f32,
     direction_modal: DirectionModalState,
+    reincarnation_modal: ReincarnationModalState,
 }
 
 impl GrooveUi {
@@ -834,6 +1125,9 @@ impl GrooveUi {
             dialog_in_flight: Arc::new(AtomicBool::new(false)),
             pending_dialog_results: Arc::new(Mutex::new(VecDeque::new())),
             active_job: None,
+            active_render_job: None,
+            active_fetch_job: None,
+            mrt2_status_cache: resolve_plugin_mrt2_status(),
             analysis_progress: 0.0,
             analysis_stage: String::new(),
             analysis_message: String::new(),
@@ -845,6 +1139,7 @@ impl GrooveUi {
             timeline_zoom: 1.0,
             timeline_scroll_x: 0.0,
             direction_modal: DirectionModalState::default(),
+            reincarnation_modal: ReincarnationModalState::default(),
         }
     }
 
@@ -882,6 +1177,14 @@ impl GrooveUi {
 
     #[doc(hidden)]
     #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.active_job.is_some()
+            || self.active_render_job.is_some()
+            || self.active_fetch_job.is_some()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
     pub const fn timeline_zoom(&self) -> f32 {
         self.timeline_zoom
     }
@@ -910,6 +1213,13 @@ impl GrooveUi {
             self.status_override = Some(MSG_ERR_INVALID_AUDIO.to_string());
             return;
         }
+        if self.active_render_job.is_some() || self.active_fetch_job.is_some() {
+            self.status_override = Some(
+                "Wait for the current neural orchestra task to finish or cancel it first."
+                    .to_string(),
+            );
+            return;
+        }
         if let Some(prev) = self.active_job.take() {
             prev.cancel();
         }
@@ -934,17 +1244,150 @@ impl GrooveUi {
         }
     }
 
+    fn export_midi_file(&mut self, params: &GrooveParams, dest_path: &Path) {
+        let Some(arr) = params.latest_arrangement() else {
+            self.status_override = Some("No compiled score available to export.".to_string());
+            return;
+        };
+        let target_path = if dest_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mid") || e.eq_ignore_ascii_case("midi"))
+        {
+            dest_path.to_path_buf()
+        } else {
+            dest_path.with_extension("mid")
+        };
+        match export_smf_bytes(&arr, &ExportScope::FullSong) {
+            Ok(bytes) => {
+                if let Some(parent) = target_path.parent()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    self.status_override = Some(format!("MIDI export failed: {e}"));
+                    return;
+                }
+                match std::fs::write(&target_path, bytes) {
+                    Ok(()) => {
+                        self.status_override =
+                            Some(format!("Exported MIDI to {}", target_path.display()));
+                    }
+                    Err(e) => {
+                        self.status_override = Some(format!("MIDI export failed: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.status_override = Some(format!("MIDI export failed: {e}"));
+            }
+        }
+    }
+
+    fn start_mrt2_render(&mut self, params: &GrooveParams, dest_path: &Path) {
+        if self.is_busy() {
+            self.status_override = Some(
+                "Another Maestro background job is already running. Cancel it first."
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(snap) = params.ui_snapshot() else {
+            self.status_override = Some("No score loaded to reincarnate.".to_string());
+            return;
+        };
+        let Some(ref arr) = snap.arrangement else {
+            self.status_override = Some("No compiled arrangement available to render.".to_string());
+            return;
+        };
+        let Some(cfg) = resolve_plugin_analyzer_config() else {
+            log_analyzer_failure(Some(dest_path), "unable to locate analyzer runtime for MRT2 render");
+            self.status_override = Some(MSG_ERR_FAILED_OR_CANCELLED.to_string());
+            return;
+        };
+
+        let expected_ext = self.reincarnation_modal.output_format.extension();
+        let output_path = if dest_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(expected_ext))
+        {
+            dest_path.to_path_buf()
+        } else {
+            dest_path.with_extension(expected_ext)
+        };
+        if let Some(parent) = output_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let export_seed = snap.recipe.seed.wrapping_add(
+            u64::from(snap.recipe.seed_slot).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        let opts = Mrt2ExportOptions {
+            style_name: self.reincarnation_modal.style_name.clone(),
+            style_prompt: self.reincarnation_modal.style_prompt.trim().to_string(),
+            drum_mode: self.reincarnation_modal.drum_mode,
+            follow_movements: self.reincarnation_modal.follow_movements,
+            output_format: self.reincarnation_modal.output_format,
+            seed: export_seed,
+        };
+        let spec = Mrt2RenderSpec::from_arrangement(arr, &opts);
+
+        match spawn_mrt2_render(&cfg, &spec, &output_path) {
+            Ok(job) => {
+                let initial_msg = maestro_stage_message("prepare", "");
+                self.analysis_progress = 0.02;
+                self.analysis_stage = "prepare".to_string();
+                self.analysis_message.clone_from(&initial_msg);
+                self.status_override = Some(initial_msg);
+                self.active_render_job = Some(job);
+            }
+            Err(err) => {
+                log_analyzer_failure(Some(&output_path), &err.to_string());
+                self.status_override = Some(format!("MRT2 render failed: {err}"));
+            }
+        }
+    }
+
+    fn start_fetch_mrt2_base(&mut self) {
+        if self.is_busy() {
+            self.status_override = Some(
+                "Finish or cancel the active background job before summoning the Neural Orchestra."
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(cfg) = resolve_plugin_analyzer_config() else {
+            log_analyzer_failure(None, "unable to locate analyzer runtime for fetch-mrt2-base");
+            self.status_override = Some(MSG_ERR_FAILED_OR_CANCELLED.to_string());
+            return;
+        };
+        match spawn_fetch_mrt2_base(&cfg) {
+            Ok(job) => {
+                let initial_msg = maestro_stage_message("download", "");
+                self.analysis_progress = 0.02;
+                self.analysis_stage = "download".to_string();
+                self.analysis_message.clone_from(&initial_msg);
+                self.status_override = Some(initial_msg);
+                self.active_fetch_job = Some(job);
+            }
+            Err(err) => {
+                log_analyzer_failure(None, &err.to_string());
+                self.status_override = Some(format!("Neural Orchestra summon failed: {err}"));
+            }
+        }
+    }
+
     fn request_dialog(&mut self, ctx: &egui::Context, action: DialogAction) {
         if self.dialog_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         let result_slot = Arc::clone(&self.pending_dialog_results);
         let ctx_clone = ctx.clone();
+        let action_for_cb = action.clone();
         let guard = DialogBusyGuard {
             in_flight: Arc::clone(&self.dialog_in_flight),
             done: Some(Box::new(move |picked| {
                 if let Ok(mut pending) = result_slot.lock() {
-                    pending.push_back((action, picked));
+                    pending.push_back((action_for_cb, picked));
                 }
                 ctx_clone.request_repaint();
             })),
@@ -954,6 +1397,11 @@ impl GrooveUi {
             DialogAction::PickAudio => (self.dialogs.pick_audio)(done),
             DialogAction::PickScore => (self.dialogs.pick_score)(done),
             DialogAction::SaveScore => (self.dialogs.save_score)(done),
+            DialogAction::SaveMidi => (self.dialogs.save_midi)(done),
+            DialogAction::SaveMrt2Audio {
+                default_name,
+                extension,
+            } => (self.dialogs.save_mrt2_audio)(&default_name, &extension, done),
         }
     }
 
@@ -993,6 +1441,8 @@ impl GrooveUi {
                         self.status_override = Some(format!("Archive failed: {e}"));
                     }
                 },
+                DialogAction::SaveMidi => self.export_midi_file(params, &path),
+                DialogAction::SaveMrt2Audio { .. } => self.start_mrt2_render(params, &path),
             }
         }
     }
@@ -1017,6 +1467,17 @@ impl GrooveUi {
             self.start_audio_analysis(&path);
         }
 
+        self.poll_analysis_job(ctx, state, params);
+        self.poll_render_job(ctx);
+        self.poll_fetch_job(ctx);
+    }
+
+    fn poll_analysis_job(
+        &mut self,
+        ctx: &egui::Context,
+        state: &PluginContext<GrooveParams>,
+        params: &GrooveParams,
+    ) {
         let mut finished = false;
         let mut completed_blueprint = None;
         let mut error_msg = None;
@@ -1077,6 +1538,116 @@ impl GrooveUi {
         }
     }
 
+    fn poll_render_job(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        let mut completed_path = None;
+        let mut error_msg = None;
+        let mut cancelled = false;
+
+        if let Some(ref job) = self.active_render_job {
+            while let Some(ev) = job.try_recv() {
+                match ev {
+                    Mrt2RenderEvent::Progress(p) => {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            self.analysis_progress = p.progress.clamp(0.0, 1.0) as f32;
+                        }
+                        let formatted = maestro_stage_message(&p.stage, &p.message);
+                        self.analysis_stage = p.stage;
+                        self.analysis_message.clone_from(&formatted);
+                        self.status_override = Some(formatted);
+                    }
+                    Mrt2RenderEvent::Completed(path) => {
+                        completed_path = Some(path);
+                        finished = true;
+                        break;
+                    }
+                    Mrt2RenderEvent::Cancelled => {
+                        cancelled = true;
+                        finished = true;
+                        break;
+                    }
+                    Mrt2RenderEvent::Failed(err) => {
+                        error_msg = Some(err);
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        if finished {
+            self.active_render_job = None;
+            if let Some(path) = completed_path {
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map_or_else(|| path.display().to_string(), ToString::to_string);
+                self.status_override = Some(format!("Reincarnation complete. Saved to {fname}."));
+            } else if cancelled {
+                self.status_override = Some(MSG_ERR_FAILED_OR_CANCELLED.to_string());
+            } else if let Some(err) = error_msg {
+                log_analyzer_failure(None, &err);
+                self.status_override = Some(format!("MRT2 render failed: {err}"));
+            }
+        }
+    }
+
+    fn poll_fetch_job(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        let mut succeeded = false;
+        let mut error_msg = None;
+        let mut cancelled = false;
+
+        if let Some(ref job) = self.active_fetch_job {
+            while let Some(ev) = job.try_recv() {
+                match ev {
+                    ModelFetchEvent::Progress(p) => {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            self.analysis_progress = p.progress.clamp(0.0, 1.0) as f32;
+                        }
+                        let formatted = maestro_stage_message(&p.stage, &p.message);
+                        self.analysis_stage = p.stage;
+                        self.analysis_message.clone_from(&formatted);
+                        self.status_override = Some(formatted);
+                    }
+                    ModelFetchEvent::Completed => {
+                        succeeded = true;
+                        finished = true;
+                        break;
+                    }
+                    ModelFetchEvent::Cancelled => {
+                        cancelled = true;
+                        finished = true;
+                        break;
+                    }
+                    ModelFetchEvent::Failed(err) => {
+                        error_msg = Some(err);
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        if finished {
+            self.active_fetch_job = None;
+            self.mrt2_status_cache = resolve_plugin_mrt2_status();
+            if succeeded {
+                self.status_override =
+                    Some("The full Neural Orchestra (MRT2 Base) has arrived.".to_string());
+            } else if cancelled {
+                self.status_override = Some(MSG_ERR_FAILED_OR_CANCELLED.to_string());
+            } else if let Some(err) = error_msg {
+                log_analyzer_failure(None, &err);
+                self.status_override = Some(format!("Neural Orchestra summon failed: {err}"));
+            }
+        }
+    }
+
     fn draw_about_modal(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_about_modal = false;
@@ -1125,6 +1696,14 @@ impl GrooveUi {
                         )
                         .italics()
                         .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Neural audio synthesis powered by Google DeepMind Magenta RealTime 2 (Apache-2.0 / CC-BY 4.0).",
+                        )
+                        .size(10.5)
                         .color(TEXT_MUTED),
                     );
                     ui.add_space(12.0);
@@ -1185,6 +1764,164 @@ impl GrooveUi {
     }
 
     #[allow(clippy::too_many_lines)]
+    fn draw_reincarnation_modal(
+        &mut self,
+        ctx: &egui::Context,
+        snapshot: Option<&UiBlueprintSnapshot>,
+    ) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.reincarnation_modal.open = false;
+            return;
+        }
+        let has_snap = snapshot.is_some();
+        let busy = self.is_busy();
+        let has_base = self.mrt2_status_cache.has_base;
+        let has_small = self.mrt2_status_cache.has_small;
+        let modal_w = ctx.content_rect().width().clamp(440.0, 520.0);
+
+        egui::Window::new("paskovich_reincarnation_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, 0.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.2_f32, BRASS_ACCENT))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(16.0),
+            )
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("REINCARNATION EXPORT")
+                                .strong()
+                                .size(13.5)
+                                .color(BRASS_WORDMARK),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Preset: {}",
+                                    self.reincarnation_modal.preset_label
+                                ))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.separator();
+
+                    ui.label(
+                        egui::RichText::new("Style Prompt")
+                            .size(11.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.reincarnation_modal.style_prompt)
+                            .desired_rows(3)
+                            .desired_width(ui.available_width())
+                            .hint_text("Describe instrumentation, era, and acoustics..."),
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Percussion").size(11.5).color(TEXT_MUTED));
+                        let full = self.reincarnation_modal.drum_mode == Mrt2DrumMode::FullNeural;
+                        if ui
+                            .selectable_label(full, "Full Neural Ensemble")
+                            .clicked()
+                        {
+                            self.reincarnation_modal.drum_mode = Mrt2DrumMode::FullNeural;
+                        }
+                        if ui
+                            .selectable_label(!full, "Drumless Stems (DAW / MC-707)")
+                            .clicked()
+                        {
+                            self.reincarnation_modal.drum_mode = Mrt2DrumMode::Drumless;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Movements").size(11.5).color(TEXT_MUTED));
+                        let follow = self.reincarnation_modal.follow_movements;
+                        if ui
+                            .selectable_label(follow, "Follow Movements")
+                            .clicked()
+                        {
+                            self.reincarnation_modal.follow_movements = true;
+                        }
+                        if ui
+                            .selectable_label(!follow, "Constant Style")
+                            .clicked()
+                        {
+                            self.reincarnation_modal.follow_movements = false;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Format").size(11.5).color(TEXT_MUTED));
+                        for (fmt, label) in [
+                            (Mrt2OutputFormat::Wav, "WAV (48kHz 24-bit)"),
+                            (Mrt2OutputFormat::Flac, "FLAC"),
+                            (Mrt2OutputFormat::Mp3, "MP3"),
+                        ] {
+                            let sel = self.reincarnation_modal.output_format == fmt;
+                            if ui.selectable_label(sel, label).clicked() {
+                                self.reincarnation_modal.output_format = fmt;
+                            }
+                        }
+                    });
+
+                    let (engine_badge, badge_color) = if has_base {
+                        ("Engine: MRT2 Base (Full Orchestra)", BRASS_WORDMARK)
+                    } else if has_small {
+                        ("Engine: MRT2 Small (Bundled)", Color32::from_rgb(0x9E, 0xD2, 0xAA))
+                    } else {
+                        (
+                            "Engine: Offline MRT2 weights missing (install via PASKOVICH -> Summon Neural Orchestra)",
+                            Color32::from_rgb(0xE0, 0xA0, 0x6A),
+                        )
+                    };
+                    ui.label(egui::RichText::new(engine_badge).size(11.0).color(badge_color));
+
+                    ui.separator();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let prompt_ready = !self.reincarnation_modal.style_prompt.trim().is_empty();
+                        let can_render = has_snap && !busy && prompt_ready;
+                        let render_btn = egui::Button::new(
+                            egui::RichText::new("Render & Save...")
+                                .strong()
+                                .color(if can_render { CANVAS_BG } else { TEXT_MUTED }),
+                        )
+                        .fill(if can_render { BRASS_ACCENT } else { WIDGET_FILL });
+                        if ui.add_enabled(can_render, render_btn).clicked() {
+                            let default_name =
+                                self.reincarnation_modal.default_export_filename(snapshot);
+                            let extension =
+                                self.reincarnation_modal.output_format.extension().to_string();
+                            self.reincarnation_modal.open = false;
+                            self.request_dialog(
+                                ctx,
+                                DialogAction::SaveMrt2Audio {
+                                    default_name,
+                                    extension,
+                                },
+                            );
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.reincarnation_modal.open = false;
+                        }
+                    });
+                });
+            });
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn draw_top_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -1192,6 +1929,9 @@ impl GrooveUi {
         snapshot: Option<&UiBlueprintSnapshot>,
     ) {
         let params = state.params();
+        let has_snap = snapshot.is_some();
+        let busy = self.is_busy();
+
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
@@ -1200,33 +1940,7 @@ impl GrooveUi {
                 Vec2::new(total_w, 28.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
-                    let has_snap = snapshot.is_some();
-                    let resp = ui
-                        .scope(|ui| {
-                            let v = ui.visuals_mut();
-                            if has_snap {
-                                v.widgets.inactive.weak_bg_fill = BRASS_ACCENT;
-                                v.widgets.inactive.bg_stroke =
-                                    Stroke::new(1.0_f32, BRASS_WORDMARK);
-                                v.widgets.hovered.weak_bg_fill = BRASS_HOVER;
-                                v.widgets.hovered.bg_stroke =
-                                    Stroke::new(1.0_f32, BRASS_WORDMARK);
-                                v.widgets.active.weak_bg_fill = BRASS_ACCENT;
-                            } else {
-                                v.widgets.inactive.weak_bg_fill = WIDGET_FILL;
-                                v.widgets.inactive.bg_stroke =
-                                    Stroke::new(1.0_f32, BORDER_SUBTLE);
-                            }
-                            let label_color = if has_snap { CANVAS_BG } else { TEXT_MUTED };
-                            let drag_btn = egui::Button::new(
-                                egui::RichText::new("Claim Masterpiece >>")
-                                    .strong()
-                                    .color(label_color),
-                            )
-                            .sense(Sense::click_and_drag());
-                            ui.add_enabled(has_snap, drag_btn)
-                        })
-                        .inner;
+                    let resp = draw_brass_claim_chip(ui, has_snap, "Claim Masterpiece >>", false);
 
                     if let Some(snap) = snapshot
                         && resp.drag_started()
@@ -1243,9 +1957,104 @@ impl GrooveUi {
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                            self.draw_paskovich_emblem(ui, 28.0);
-                            ui.add_space(4.0);
-                            ui.label(wide_tracked_paskovich_job());
+                            self.draw_paskovich_emblem(ui, 26.0);
+                            ui.add_space(2.0);
+                            let brand_resp = ui
+                                .scope(|ui| {
+                                    let v = ui.visuals_mut();
+                                    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                    v.widgets.inactive.bg_stroke = Stroke::NONE;
+                                    v.widgets.hovered.weak_bg_fill = WIDGET_HOVER;
+                                    v.widgets.hovered.bg_stroke =
+                                        Stroke::new(1.0_f32, BRASS_ACCENT);
+                                    v.widgets.active.weak_bg_fill = CARD_BG;
+                                    ui.add(
+                                        egui::Button::new(wide_tracked_paskovich_job())
+                                            .min_size(Vec2::new(152.0, 24.0)),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text("Maestro File, Export & Neural Orchestra Menu");
+                            paint_dropdown_chevron(ui.painter(), brand_resp.rect, BRASS_WORDMARK);
+
+                            egui::Popup::menu(&brand_resp).show(|ui| {
+                                ui.set_min_width(240.0);
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Feed the Maestro..."))
+                                    .clicked()
+                                {
+                                    self.request_dialog(ui.ctx(), DialogAction::PickAudio);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Open Score..."))
+                                    .clicked()
+                                {
+                                    self.request_dialog(ui.ctx(), DialogAction::PickScore);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(has_snap, egui::Button::new("Archive Score..."))
+                                    .clicked()
+                                {
+                                    self.request_dialog(ui.ctx(), DialogAction::SaveScore);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        has_snap,
+                                        egui::Button::new("Export MIDI File (.mid)..."),
+                                    )
+                                    .clicked()
+                                {
+                                    self.request_dialog(ui.ctx(), DialogAction::SaveMidi);
+                                    ui.close();
+                                }
+                                ui.add_enabled_ui(has_snap && !busy, |ui| {
+                                    ui.menu_button("Export song as...", |ui| {
+                                        ui.set_min_width(235.0);
+                                        for preset in SURPRISE_STYLE_PRESETS {
+                                            if ui.button(preset.label).clicked() {
+                                                self.reincarnation_modal.open_with_preset(preset);
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui.button("Custom Style Prompt...").clicked() {
+                                            self.reincarnation_modal.open_custom();
+                                            ui.close();
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "Reincarnate the live arrangement into neural audio via Magenta RealTime 2",
+                                    );
+                                });
+                                ui.separator();
+                                if self.mrt2_status_cache.has_base {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new("Neural Orchestra Summoned (MRT2 Base)"),
+                                    )
+                                    .on_hover_text(
+                                        "Magenta RealTime 2 Base (~1.8 GB) is installed in your writable user add-ons overlay",
+                                    );
+                                } else if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new("Summon Neural Orchestra"),
+                                    )
+                                    .on_hover_text(
+                                        "Download higher-capacity Magenta RealTime 2 Base (~1.8 GB) to user add-ons",
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_fetch_mrt2_base();
+                                    ui.close();
+                                }
+                            });
+
                             ui.add_space(6.0);
 
                             if let Some(snap) = snapshot {
@@ -1282,120 +2091,165 @@ impl GrooveUi {
                 },
             );
 
+            self.process_pending_dialogs(state);
+
             let line2_w = ui.available_width();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(line2_w, 28.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if ui
+                        .button("Silence!")
+                        .on_hover_text("MIDI Panic — send All Notes Off to every channel")
+                        .clicked()
+                    {
+                        if let Some(err) =
+                            coremidi_status_error(&params.connected_coremidi_port())
+                        {
+                            self.status_override = Some(err.to_string());
+                        } else {
+                            params.panic_coremidi();
+                            self.status_override =
+                                Some("All Notes Off flushed. The hall is quiet.".to_string());
+                        }
+                    }
 
-                if ui.button("Feed the Maestro...").clicked() {
-                    self.request_dialog(ui.ctx(), DialogAction::PickAudio);
-                }
+                    let line2_left_w = ui.available_width().max(1.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(line2_left_w, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
-                if ui.button("Open Score").clicked() {
-                    self.request_dialog(ui.ctx(), DialogAction::PickScore);
-                }
+                            let fallback_profile = params.active_hardware_profile();
+                            let active_profile = snapshot.map_or(
+                                fallback_profile.as_str(),
+                                |s| s.recipe.hardware_profile.as_str(),
+                            );
+                            let seating_text = state.format_param(P::DrumLayout as u32);
+                            let ensemble_btn = draw_top_menu_chip(ui, "Ensemble   ", 92.0)
+                                .on_hover_text(format!(
+                                    "Ensemble: {} · Percussion Seating: {}",
+                                    profile_display(active_profile),
+                                    seating_text
+                                ));
+                            egui::Popup::menu(&ensemble_btn).show(|ui| {
+                                ui.set_min_width(245.0);
+                                ui.menu_button(
+                                    format!("Ensemble: {}", profile_display(active_profile)),
+                                    |ui| {
+                                        ui.set_min_width(185.0);
+                                        for (id, label) in [
+                                            ("roland_mc707_8ch", "Roland MC-707 (8ch)"),
+                                            ("gm_standard_16ch", "GM Standard (16ch)"),
+                                            ("custom", "Custom Routing"),
+                                        ] {
+                                            if ui
+                                                .selectable_label(active_profile == id, label)
+                                                .clicked()
+                                            {
+                                                let prev_norms = capture_param_norms(params);
+                                                match params.apply_hardware_profile(id) {
+                                                    Ok(()) => sync_params_to_host(state, &prev_norms),
+                                                    Err(e) => self.status_override = Some(e),
+                                                }
+                                                ui.close();
+                                            }
+                                        }
+                                    },
+                                );
+                                draw_param_menu_submenu(
+                                    ui,
+                                    state,
+                                    P::DrumLayout,
+                                    "Percussion Seating",
+                                );
+                            });
 
-                if ui
-                    .add_enabled(snapshot.is_some(), egui::Button::new("Archive Score"))
-                    .clicked()
-                {
-                    self.request_dialog(ui.ctx(), DialogAction::SaveScore);
-                }
-
-                self.process_pending_dialogs(state);
-
-                let ensemble_w = (line2_w * 0.21).clamp(150.0, 185.0);
-                let fallback_profile = params.active_hardware_profile();
-                let active_profile = snapshot.map_or(
-                    fallback_profile.as_str(),
-                    |s| s.recipe.hardware_profile.as_str(),
-                );
-                egui::ComboBox::from_id_salt("paskovich_profile_combo")
-                    .selected_text(format!("Ensemble: {}", profile_display(active_profile)))
-                    .width(ensemble_w)
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for (id, label) in [
-                            ("roland_mc707_8ch", "Roland MC-707 (8ch)"),
-                            ("gm_standard_16ch", "GM Standard (16ch)"),
-                            ("custom", "Custom Routing"),
-                        ] {
-                            if ui
-                                .selectable_label(active_profile == id, label)
-                                .clicked()
-                            {
-                                let prev_norms = capture_param_norms(params);
-                                match params.apply_hardware_profile(id) {
-                                    Ok(()) => sync_params_to_host(state, &prev_norms),
-                                    Err(e) => self.status_override = Some(e),
+                            let port_label = params.connected_coremidi_port();
+                            let display_port = if is_coremidi_port_unavailable(&port_label) {
+                                "Unavailable"
+                            } else {
+                                port_label.as_str()
+                            };
+                            let routing_text = state.format_param(P::OutputMode as u32);
+                            let clock_text = state.format_param(P::TempoMode as u32);
+                            let midi_btn = draw_top_menu_chip(ui, "MIDI   ", 68.0).on_hover_text(
+                                format!(
+                                    "MIDI Out: {display_port} · Signal Routing: {routing_text} · Conductor Clock: {clock_text}"
+                                ),
+                            );
+                            if midi_btn.clicked() {
+                                self.cached_midi_ports = CoreMidiEngine::list_output_ports();
+                                if let Some(err) = coremidi_status_error(&port_label) {
+                                    self.status_override = Some(err.to_string());
                                 }
                             }
-                        }
-                    });
-
-                let midi_w = (line2_w * 0.19).clamp(140.0, 175.0);
-                let port_label = params.connected_coremidi_port();
-                let display_port = if is_coremidi_port_unavailable(&port_label) {
-                    "Unavailable"
-                } else {
-                    port_label.as_str()
-                };
-                let combo_resp = egui::ComboBox::from_id_salt("paskovich_coremidi_port")
-                    .selected_text(format!("MIDI Out: {display_port}"))
-                    .width(midi_w)
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        let v_sel = self.selected_midi_port.is_none();
-                        if ui
-                            .selectable_label(v_sel, format!("Virtual: {DEFAULT_VIRTUAL_PORT_NAME}"))
-                            .clicked()
-                        {
-                            self.selected_midi_port = None;
-                            params.set_coremidi_target(CoreMidiPortTarget::VirtualDefault);
-                            if let Some(err) = coremidi_status_error(&params.connected_coremidi_port())
-                            {
-                                self.status_override = Some(err.to_string());
-                            }
-                        }
-                        if self.cached_midi_ports.is_empty()
-                            && is_coremidi_port_unavailable(&port_label)
-                        {
-                            ui.label(
-                                egui::RichText::new("No CoreMIDI output destinations detected")
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        }
-                        for port in &self.cached_midi_ports {
-                            let is_sel = self.selected_midi_port.as_deref() == Some(&port.name);
-                            if ui.selectable_label(is_sel, &port.name).clicked() {
-                                self.selected_midi_port = Some(port.name.clone());
-                                params.set_coremidi_target(
-                                    CoreMidiPortTarget::HardwareNameContains(port.name.clone()),
+                            egui::Popup::menu(&midi_btn).show(|ui| {
+                                ui.set_min_width(245.0);
+                                ui.menu_button(format!("MIDI Out: {display_port}"), |ui| {
+                                    ui.set_min_width(210.0);
+                                    let v_sel = self.selected_midi_port.is_none();
+                                    if ui
+                                        .selectable_label(
+                                            v_sel,
+                                            format!("Virtual: {DEFAULT_VIRTUAL_PORT_NAME}"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.selected_midi_port = None;
+                                        params.set_coremidi_target(
+                                            CoreMidiPortTarget::VirtualDefault,
+                                        );
+                                        if let Some(err) = coremidi_status_error(
+                                            &params.connected_coremidi_port(),
+                                        ) {
+                                            self.status_override = Some(err.to_string());
+                                        }
+                                        ui.close();
+                                    }
+                                    if self.cached_midi_ports.is_empty()
+                                        && is_coremidi_port_unavailable(&port_label)
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "No CoreMIDI output destinations detected",
+                                            )
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    for port in &self.cached_midi_ports {
+                                        let is_sel =
+                                            self.selected_midi_port.as_deref() == Some(&port.name);
+                                        if ui.selectable_label(is_sel, &port.name).clicked() {
+                                            self.selected_midi_port = Some(port.name.clone());
+                                            params.set_coremidi_target(
+                                                CoreMidiPortTarget::HardwareNameContains(
+                                                    port.name.clone(),
+                                                ),
+                                            );
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                draw_param_menu_submenu(
+                                    ui,
+                                    state,
+                                    P::OutputMode,
+                                    "Signal Routing",
                                 );
-                            }
-                        }
-                    });
-                if combo_resp.response.clicked() {
-                    self.cached_midi_ports = CoreMidiEngine::list_output_ports();
-                    if let Some(err) = coremidi_status_error(&port_label) {
-                        self.status_override = Some(err.to_string());
-                    }
-                }
-
-                if ui
-                    .button("Silence!")
-                    .on_hover_text("MIDI Panic — send All Notes Off to every channel")
-                    .clicked()
-                {
-                    if let Some(err) = coremidi_status_error(&params.connected_coremidi_port()) {
-                        self.status_override = Some(err.to_string());
-                    } else {
-                        params.panic_coremidi();
-                        self.status_override =
-                            Some("All Notes Off flushed. The hall is quiet.".to_string());
-                    }
-                }
-            });
+                                draw_param_menu_submenu(
+                                    ui,
+                                    state,
+                                    P::TempoMode,
+                                    "Conductor Clock",
+                                );
+                            });
+                        },
+                    );
+                },
+            );
         });
     }
 
@@ -1405,101 +2259,53 @@ impl GrooveUi {
         state: &PluginContext<GrooveParams>,
         snapshot: Option<&UiBlueprintSnapshot>,
     ) {
-        self.draw_bottom_controls_header(ui, state, snapshot);
+        const ZONE1_W: f32 = 186.0;
+        const ZONE2_W: f32 = 244.0;
+        const ZONE3_W: f32 = 144.0;
+        const INNER_GAP: f32 = 10.0;
+        const DIVIDERS_W: f32 = 2.0;
+        const ZONES_SUM_W: f32 = ZONE1_W + ZONE2_W + ZONE3_W + DIVIDERS_W + 2.0 * INNER_GAP;
+        const MIN_OUTER_GAP: f32 = 4.0;
+        const MAX_OUTER_GAP: f32 = 30.0;
+        const BODY_H: f32 = 114.0;
+
+        let outer_gap =
+            ((ui.available_width() - ZONES_SUM_W) * 0.5).clamp(MIN_OUTER_GAP, MAX_OUTER_GAP);
+        let discretion_w = ZONES_SUM_W + 2.0 * outer_gap;
+
+        draw_bottom_controls_header(ui, discretion_w);
         ui.add_space(2.0);
         ui.separator();
         ui.add_space(4.0);
 
-        let total_w = ui.available_width().max(718.0);
-        let body_h = 114.0;
-        let gap_x = 6.0;
-        let usable = (total_w - 4.0 * gap_x - 2.0).max(690.0);
-        let zone1_w = (usable * 0.28).clamp(200.0, 276.0);
-        let zone3_w = (usable * 0.405).clamp(290.0, 405.0);
-        let zone2_w = (usable - zone1_w - zone3_w).max(220.0);
-
         ui.allocate_ui_with_layout(
-            Vec2::new(total_w, body_h),
+            Vec2::new(discretion_w, BODY_H),
             Layout::left_to_right(Align::TOP),
             |ui| {
-                ui.spacing_mut().item_spacing.x = gap_x;
+                ui.spacing_mut().item_spacing.x = 0.0;
 
                 ui.allocate_ui_with_layout(
-                    Vec2::new(zone1_w, body_h),
+                    Vec2::new(ZONE1_W, BODY_H),
                     Layout::top_down(Align::LEFT),
-                    |ui| draw_bottom_knobs_zone(ui, state, zone1_w, body_h),
+                    |ui| draw_bottom_knobs_zone(ui, state, ZONE1_W, BODY_H),
                 );
-                draw_vertical_divider(ui, body_h);
+                ui.add_space(outer_gap);
+                draw_vertical_divider(ui, BODY_H);
+                ui.add_space(INNER_GAP);
 
                 ui.allocate_ui_with_layout(
-                    Vec2::new(zone2_w, body_h),
+                    Vec2::new(ZONE2_W, BODY_H),
                     Layout::top_down(Align::LEFT),
-                    |ui| self.draw_bottom_restraint_zone(ui, state, zone2_w),
+                    |ui| self.draw_bottom_restraint_zone(ui, state, ZONE2_W),
                 );
-                draw_vertical_divider(ui, body_h);
+                ui.add_space(INNER_GAP);
+                draw_vertical_divider(ui, BODY_H);
+                ui.add_space(outer_gap);
 
                 ui.allocate_ui_with_layout(
-                    Vec2::new(zone3_w, body_h),
+                    Vec2::new(ZONE3_W, BODY_H),
                     Layout::top_down(Align::LEFT),
-                    |ui| self.draw_bottom_routing_zone(ui, state, snapshot, zone3_w),
-                );
-            },
-        );
-    }
-
-    fn draw_bottom_controls_header(
-        &mut self,
-        ui: &mut egui::Ui,
-        state: &PluginContext<GrooveParams>,
-        snapshot: Option<&UiBlueprintSnapshot>,
-    ) {
-        let total_w = ui.available_width().max(240.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(total_w, 22.0),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                if let Some(snap) = snapshot {
-                    if ui.small_button("New Opus").clicked()
-                        && let Err(e) = state.params().update_recipe_and_recompile(|r, _| {
-                            r.seed = r
-                                .seed
-                                .wrapping_mul(6_364_136_223_846_793_005)
-                                .wrapping_add(1_442_695_040_888_963_407);
-                        })
-                    {
-                        self.status_override = Some(e);
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("Manuscript: 0x{:08X}", snap.recipe.seed))
-                            .monospace()
-                            .size(11.5)
-                            .color(TEXT_PRIMARY),
-                    );
-                } else {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(
-                                "Submit audio or Open Score to edit Key, Scale, and Opus.",
-                            )
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                        )
-                        .truncate(),
-                    );
-                }
-
-                let left_w = ui.available_width().max(1.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, 22.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new("Maestro's Discretion")
-                                .strong()
-                                .size(14.5)
-                                .color(BRASS_WORDMARK),
-                        );
-                    },
+                    |ui| self.draw_concert_key_and_mode(ui, state, snapshot, ZONE3_W),
                 );
             },
         );
@@ -1516,19 +2322,14 @@ impl GrooveUi {
         draw_discipline_selector(ui, state);
         ui.add_space(4.0);
 
-        let wide_labels = zone_w >= 285.0;
-        let label_w = if wide_labels { 132.0 } else { 94.0 };
-        let slider_w = (zone_w - label_w - 48.0).clamp(72.0, 140.0);
+        let label_w = 120.0;
+        let slider_w = 74.0;
 
         let size_changed = draw_inline_slider_row(
             ui,
             state,
             P::TargetTrackCount,
-            if wide_labels {
-                "Orchestra Size (1..16)"
-            } else {
-                "Orchestra Size"
-            },
+            "Orchestra Size (1..16)",
             "Target output track count (1..16)",
             label_w,
             slider_w,
@@ -1541,72 +2342,11 @@ impl GrooveUi {
             ui,
             state,
             P::SeedSlot,
-            if wide_labels {
-                "Opus Variation (0..127)"
-            } else {
-                "Opus Variation"
-            },
+            "Opus Variation (0..127)",
             "Deterministic variation slot (0..127)",
             label_w,
             slider_w,
         );
-    }
-
-    fn draw_bottom_routing_zone(
-        &mut self,
-        ui: &mut egui::Ui,
-        state: &PluginContext<GrooveParams>,
-        snapshot: Option<&UiBlueprintSnapshot>,
-        zone_w: f32,
-    ) {
-        let sub_gap = 6.0;
-        let left_w = ((zone_w - sub_gap) * 0.48).clamp(138.0, 194.0);
-        let right_w = (zone_w - sub_gap - left_w).max(146.0);
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = sub_gap;
-
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_w, 100.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    draw_param_dropdown(
-                        ui,
-                        state,
-                        P::DrumLayout,
-                        "percussion_seating",
-                        "Percussion Seating",
-                        left_w,
-                    );
-                    ui.add_space(6.0);
-                    draw_param_dropdown(
-                        ui,
-                        state,
-                        P::OutputMode,
-                        "signal_routing",
-                        "Signal Routing",
-                        left_w,
-                    );
-                },
-            );
-
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_w, 100.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    draw_param_dropdown(
-                        ui,
-                        state,
-                        P::TempoMode,
-                        "conductor_clock",
-                        "Conductor Clock",
-                        right_w,
-                    );
-                    ui.add_space(6.0);
-                    self.draw_concert_key_and_mode(ui, state, snapshot, right_w);
-                },
-            );
-        });
     }
 
     fn draw_concert_key_and_mode(
@@ -1616,47 +2356,63 @@ impl GrooveUi {
         snapshot: Option<&UiBlueprintSnapshot>,
         width: f32,
     ) {
+        ui.spacing_mut().item_spacing.y = 5.0;
         ui.label(
             egui::RichText::new("Concert Key & Mode")
                 .size(11.0)
                 .color(TEXT_MUTED),
         );
-        ui.add_space(2.0);
 
         if let Some(snap) = snapshot {
             let mut key = snap.recipe.target_key;
             let mut scale = snap.recipe.target_scale;
             let mut changed_harmony = false;
-            let key_w = (width * 0.31).clamp(46.0, 72.0);
-            let scale_w = (width - key_w - 4.0).max(96.0);
+            let combo_w = (width - 4.0).max(126.0);
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                egui::ComboBox::from_id_salt("paskovich_target_key")
-                    .selected_text(key.to_string())
-                    .width(key_w)
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for pc in ALL_PITCH_CLASSES {
-                            if ui.selectable_label(key == pc, pc.to_string()).clicked() {
-                                key = pc;
-                                changed_harmony = true;
-                            }
+            egui::ComboBox::from_id_salt("paskovich_target_key")
+                .selected_text(key.to_string())
+                .width(combo_w)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for pc in ALL_PITCH_CLASSES {
+                        if ui.selectable_label(key == pc, pc.to_string()).clicked() {
+                            key = pc;
+                            changed_harmony = true;
                         }
-                    });
-                egui::ComboBox::from_id_salt("paskovich_target_scale")
-                    .selected_text(scale_display(scale))
-                    .width(scale_w)
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for sk in ALL_SCALES {
-                            if ui.selectable_label(scale == sk, scale_display(sk)).clicked() {
-                                scale = sk;
-                                changed_harmony = true;
-                            }
+                    }
+                });
+            egui::ComboBox::from_id_salt("paskovich_target_scale")
+                .selected_text(scale_display(scale))
+                .width(combo_w)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for sk in ALL_SCALES {
+                        if ui.selectable_label(scale == sk, scale_display(sk)).clicked() {
+                            scale = sk;
+                            changed_harmony = true;
                         }
-                    });
-            });
+                    }
+                });
+
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("Manuscript: 0x{:08X}", snap.recipe.seed))
+                        .monospace()
+                        .size(10.5)
+                        .color(TEXT_PRIMARY),
+                )
+                .truncate(),
+            );
+            if ui.small_button("New Opus").clicked()
+                && let Err(e) = state.params().update_recipe_and_recompile(|r, _| {
+                    r.seed = r
+                        .seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                })
+            {
+                self.status_override = Some(e);
+            }
 
             if changed_harmony
                 && let Err(e) = state.params().update_recipe_and_recompile(|r, _| {
@@ -1667,6 +2423,7 @@ impl GrooveUi {
                 self.status_override = Some(e);
             }
         } else {
+            ui.add_space(2.0);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new("Load audio or score to edit.")
@@ -1710,7 +2467,7 @@ impl GrooveUi {
         painter.text(
             center + Vec2::new(0.0, 12.0),
             egui::Align2::CENTER_CENTER,
-            "Or select 'Feed the Maestro...' / 'Open Score' above (100% offline Apple Silicon ML).",
+            "Or open PASKOVICH menu above for 'Feed the Maestro...' / 'Open Score...' (100% offline Apple Silicon ML).",
             FontId::proportional(12.0),
             TEXT_MUTED,
         );
@@ -2300,6 +3057,18 @@ impl GrooveUi {
                     Vec2::new(total_w, row_h),
                     Layout::right_to_left(Align::Center),
                     |ui| {
+                        let claim_resp = draw_brass_claim_chip(ui, true, "Claim >>", true);
+                        if claim_resp.drag_started() {
+                            self.trigger_drag_midi(
+                                snapshot,
+                                &ExportScope::SingleTrack {
+                                    track_index: track.track_index,
+                                },
+                                &track.role_label,
+                            );
+                        }
+                        claim_resp.on_hover_text("Drag track SMF (.mid) to DAW or Finder");
+
                         self.draw_track_row_controls(ui, params, snapshot, arr, track, is_solo);
                         let row_w = ui.available_width().max(1.0);
                         ui.allocate_ui_with_layout(
@@ -2307,19 +3076,6 @@ impl GrooveUi {
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                                let drag_chip = egui::Button::new("Drag .mid")
-                                    .sense(Sense::click_and_drag());
-                                let drag_resp = ui.add(drag_chip);
-                                if drag_resp.drag_started() {
-                                    self.trigger_drag_midi(
-                                        snapshot,
-                                        &ExportScope::SingleTrack {
-                                            track_index: track.track_index,
-                                        },
-                                        &track.role_label,
-                                    );
-                                }
-                                drag_resp.on_hover_text("Drag track SMF (.mid) to DAW or Finder");
 
                                 let dot_color = tier_color(track.energy_tier);
                                 let (dot_rect, _) =
@@ -2360,7 +3116,6 @@ impl GrooveUi {
     fn draw_track_direction_controls(
         &mut self,
         ui: &mut egui::Ui,
-        params: &GrooveParams,
         snapshot: &UiBlueprintSnapshot,
         arr: &CompiledArrangement,
         track: &CompiledTrack,
@@ -2415,49 +3170,6 @@ impl GrooveUi {
                 arr,
             );
         }
-
-        let song_art = snapshot
-            .recipe
-            .directions
-            .iter()
-            .find(|d| {
-                if !d.enabled || d.scope != DirectionScope::WholeSong {
-                    return false;
-                }
-                let mut t = d.target.clone();
-                t.normalize();
-                t == track_target
-            })
-            .and_then(|d| d.articulation);
-        let art_text = song_art.map_or("Art: Auto", articulation_label);
-        egui::ComboBox::from_id_salt(("paskovich_track_art", track.track_index))
-            .selected_text(art_text)
-            .width(88.0)
-            .truncate()
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(song_art.is_none(), "Auto").clicked()
-                    && let Err(e) = params.set_whole_song_track_articulation(
-                        stem_ids.clone(),
-                        track.track_index,
-                        None,
-                    )
-                {
-                    self.status_override = Some(e);
-                }
-                for art in ALL_ARTICULATIONS {
-                    if ui
-                        .selectable_label(song_art == Some(art), articulation_label(art))
-                        .clicked()
-                        && let Err(e) = params.set_whole_song_track_articulation(
-                            stem_ids.clone(),
-                            track.track_index,
-                            Some(art),
-                        )
-                    {
-                        self.status_override = Some(e);
-                    }
-                }
-            });
     }
 
     fn draw_track_row_controls(
@@ -2524,7 +3236,7 @@ impl GrooveUi {
             self.status_override = Some(e);
         }
 
-        self.draw_track_direction_controls(ui, params, snapshot, arr, track);
+        self.draw_track_direction_controls(ui, snapshot, arr, track);
     }
 
     fn draw_center_workspace(
@@ -2591,9 +3303,17 @@ impl GrooveUi {
                     self.show_about_modal = !self.show_about_modal;
                 }
 
-                if let Some(ref job) = self.active_job {
+                if self.is_busy() {
                     if ui.small_button("Cancel").clicked() {
-                        job.cancel();
+                        if let Some(ref job) = self.active_job {
+                            job.cancel();
+                        }
+                        if let Some(ref job) = self.active_render_job {
+                            job.cancel();
+                        }
+                        if let Some(ref job) = self.active_fetch_job {
+                            job.cancel();
+                        }
                     }
                     ui.add(
                         egui::ProgressBar::new(self.analysis_progress)
@@ -2668,6 +3388,8 @@ impl EditorUi<GrooveParams> for GrooveUi {
 
         if self.show_about_modal {
             self.draw_about_modal(ui.ctx());
+        } else if self.reincarnation_modal.open {
+            self.draw_reincarnation_modal(ui.ctx(), snapshot.as_ref());
         } else if self.direction_modal.open
             && let Some(ref snap) = snapshot
             && let Some(ref arr) = snap.arrangement
@@ -2734,7 +3456,7 @@ impl GrooveEditor {
             .with_visuals(concert_hall_noir_visuals())
             .resizable(true)
             .maximizable(true)
-            .min_size((760, 560));
+            .min_size((620, 560));
 
         let editor: Box<dyn Editor> = Box::new(Self {
             inner,

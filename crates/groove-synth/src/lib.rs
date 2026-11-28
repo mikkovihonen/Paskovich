@@ -7,6 +7,7 @@ pub mod error;
 pub mod grid_snap;
 pub mod harmony;
 pub mod modal;
+pub mod mrt2;
 pub mod rearranger;
 pub mod reducer;
 pub mod resynth;
@@ -25,6 +26,10 @@ pub use directions::{
 pub use error::SynthError;
 pub use harmony::{PhraseSlotRole, ResolvedChord};
 pub use modal::{ChordToneSet, ModalProfile, ToneRole};
+pub use mrt2::{
+    Mrt2DrumHit, Mrt2DrumMode, Mrt2ExportOptions, Mrt2NoteEvent, Mrt2OutputFormat, Mrt2RenderSpec,
+    Mrt2SectionSpec,
+};
 pub use reducer::{reduce_tracks, resolve_hardware_profile};
 pub use timing::derive_seed_u64;
 pub use types::{

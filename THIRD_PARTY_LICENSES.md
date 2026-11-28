@@ -19,6 +19,8 @@ Under MPL-2.0 Section 3.3 ("Distribution of a Larger Work"), Paskovich bundles o
 - **torchfcpe (`fcpe_c_v001.pt`):** `MIT License` — monophonic neural pitch contour estimation (`bass` & `vocal_melody`).
 - **MelBandRoformer Vocals (`melbandroformer_vocals_kj.safetensors`):** `MIT License` — Copyright (c) KimberleyJSN / `ai-toolkit/melbandroformer`.
 - **BS-RoFormer Architecture (`lucidrains/BS-RoFormer`):** `MIT License` — Copyright (c) Phil Wang (`lucidrains`).
+- **PaSST OpenMIC-2018 Instrument Tagger (`kkoutini/PaSST`):** `Apache License 2.0` (`CC-BY 4.0` OpenMIC-2018 taxonomy).
+- **Google DeepMind Magenta RealTime 2 (`MRT2`, `MusicCoCa`, `SpectroStream`):** `Apache License 2.0` code / `CC-BY 4.0` weights (`google/magenta-realtime-2`, bundled `mrt2_small` and optional user-overlay `mrt2_base`).
 
 ---
 
@@ -86,10 +88,10 @@ Exact source version, SHA-256 checksum, and build configuration flags are pinned
 | `matplotlib` | `3.11.2` | `License agreement for matplotlib versions 1.3.0 and later  ==========...` |
 | `mido` | `1.3.3` | `MIT` |
 | `mir_eval` | `0.8.2` | `MIT` |
-| `mlx` | `0.32.5` | `MIT` |
-| `mlx-audio-io` | `1.3.24` | `MIT` |
-| `mlx-metal` | `0.32.5` | `MIT` |
-| `mlx-spectro` | `0.9.10` | `MIT` |
+| `mlx` | `0.31.2` | `MIT` |
+| `mlx-audio-io` | `1.3.22` | `MIT` |
+| `mlx-metal` | `0.31.2` | `MIT` |
+| `mlx-spectro` | `0.9.7` | `MIT` |
 | `mpmath` | `1.3.0` | `BSD` |
 | `msgpack` | `1.2.4` | `Apache-2.0` |
 | `narwhals` | `2.29.0` | `MIT` |

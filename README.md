@@ -46,6 +46,8 @@ Paskovich runs **100% offline** on macOS Apple Silicon (designed for M2 Max / 64
 | **Beat & Tempo Drift** | `Beat This!` (DBN-free) | Tracks rigid electronic grids and expressive live acoustic rubato |
 | **Song Structure** | `all-in-one-mlx` (Apple MLX) | Detects movement boundaries (`intro`, `verse`, `chorus`, `drop`, `bridge`, `outro`) |
 | **Pitch Contour & Chords** | `Basic Pitch` + Chroma | Extracts harmonic rhythm, tension arcs, and relative pitch contours (discarding raw melodies) |
+| **Instrument Tagging & Split** | `PaSST` OpenMIC-2018 + `OtherRoformer5` | Tags non-drum/non-bass instruments semantically and separates strings, brass, synth leads, and keys |
+| **Neural Audio Reincarnation** | Google DeepMind **Magenta RealTime 2** (`mrt2_small` bundled + `mrt2_base` overlay, `Apache-2.0` / `CC-BY 4.0`) | Renders compiled arrangements as 48 kHz WAV/FLAC/MP3 audio guided by genre prompts and movement energy |
 | **Synthesis & MIDI Core** | Rust (`truce`, `midly`, `midir`) | Deterministic resynthesis, real-time host playback, CoreMIDI clock, and SMF export |
 
 ---

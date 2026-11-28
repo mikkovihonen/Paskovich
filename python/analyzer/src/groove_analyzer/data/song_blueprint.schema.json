@@ -215,7 +215,7 @@
         "groove_fidelity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "harmonic_divergence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "melodic_mutation": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-        "discipline_mode": { "$ref": "#/$defs/DisciplineMode", "default": "conservatory" },
+        "discipline_mode": { "$ref": "#/$defs/DisciplineMode", "default": "slightly_paskovich" },
         "hardware_profile": { "type": "string", "minLength": 1 },
         "custom_profile": {
           "oneOf": [

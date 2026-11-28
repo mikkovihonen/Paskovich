@@ -8,6 +8,10 @@ pub mod bridge;
 
 pub use bridge::{
     AnalyzerCommand, AnalyzerConfig, AnalyzerEvent, AnalyzerJobHandle, AnalyzerProgress,
-    AnalyzerRuntime, BridgeError, build_analyzer_command, default_models_dir,
+    AnalyzerRuntime, BridgeError, ModelFetchEvent, ModelFetchHandle, Mrt2ModelStatus,
+    Mrt2RenderEvent, Mrt2RenderHandle, build_analyzer_command, build_fetch_mrt2_base_command,
+    build_render_mrt2_command, default_addons_dir, default_models_dir, mrt2_status,
     resolve_bundle_resources_dir, resolve_models_dir, spawn_analysis, spawn_analysis_with_command,
+    spawn_fetch_mrt2_base, spawn_fetch_mrt2_base_with_command, spawn_mrt2_render,
+    spawn_mrt2_render_with_command,
 };

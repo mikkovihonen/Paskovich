@@ -200,9 +200,9 @@ fn energy_tier_thresholds_and_recipe_hash_are_deterministic() {
         "f32 DAW param quantization must hash identically to f64 JSON default"
     );
 
-    assert_eq!(r1.discipline_mode, DisciplineMode::Conservatory);
+    assert_eq!(r1.discipline_mode, DisciplineMode::SlightlyPaskovich);
     let mut r3 = r1.clone();
-    r3.discipline_mode = DisciplineMode::SlightlyPaskovich;
+    r3.discipline_mode = DisciplineMode::Conservatory;
     let mut r4 = r1.clone();
     r4.discipline_mode = DisciplineMode::TotalPaskovich;
     assert_ne!(r1.deterministic_hash().unwrap(), r3.deterministic_hash().unwrap());

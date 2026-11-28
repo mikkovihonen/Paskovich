@@ -1,4 +1,4 @@
-"""CLI entrypoint for groove-analyzer (`fetch-models` and `analyze`)."""
+"""CLI entrypoint for groove-analyzer (`fetch-models`, `fetch-mrt2-base`, `analyze`, and `render-mrt2`)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from groove_analyzer.model_manager import DEFAULT_MODELS_DIR
+from groove_analyzer.model_manager import DEFAULT_ADDONS_DIR, DEFAULT_MODELS_DIR
 
 
 def _make_ndjson_emitter(enabled: bool):
@@ -67,6 +67,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit single-line JSON progress updates on stdout.",
     )
 
+    fetch_base_p = subparsers.add_parser(
+        "fetch-mrt2-base",
+        help="Download and SHA-256 verify user-overlay `mrt2_base` into writable addons dir.",
+    )
+    fetch_base_p.add_argument(
+        "--addons-dir",
+        type=Path,
+        default=DEFAULT_ADDONS_DIR,
+        help="Writable destination directory for user add-on models.",
+    )
+    fetch_base_p.add_argument(
+        "--progress-ndjson",
+        action="store_true",
+        help="Emit single-line JSON progress updates on stdout.",
+    )
+
+    mrt2_p = subparsers.add_parser(
+        "render-mrt2",
+        help="Render an Mrt2RenderSpec JSON offline into WAV, FLAC, or MP3 via Magenta RealTime 2.",
+    )
+    mrt2_p.add_argument("render_spec", type=Path, help="Path to mrt2_render_spec.json.")
+    mrt2_p.add_argument("--out", required=True, type=Path, help="Destination audio file path.")
+    mrt2_p.add_argument(
+        "--models-dir",
+        type=Path,
+        default=DEFAULT_MODELS_DIR,
+        help="Base offline models directory containing models_manifest.json.",
+    )
+    mrt2_p.add_argument(
+        "--addons-dir",
+        type=Path,
+        default=None,
+        help="Optional user add-on directory containing mrt2_base_manifest.json.",
+    )
+    mrt2_p.add_argument(
+        "--progress-ndjson",
+        action="store_true",
+        help="Emit single-line JSON progress updates on stdout.",
+    )
+
     analyze_p = subparsers.add_parser(
         "analyze",
         help="Analyze an audio file offline into a SongBlueprint JSON document.",
@@ -115,6 +155,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         emitter = _make_ndjson_emitter(args.progress_ndjson)
         with contextlib.redirect_stdout(sys.stderr):
             fetch_all_models(models_dir=args.models_dir, progress_cb=emitter)
+        return 0
+
+    if args.command == "fetch-mrt2-base":
+        from groove_analyzer.model_manager import fetch_mrt2_base
+
+        emitter = _make_ndjson_emitter(args.progress_ndjson)
+        with contextlib.redirect_stdout(sys.stderr):
+            fetch_mrt2_base(addons_dir=args.addons_dir, progress_cb=emitter)
+        return 0
+
+    if args.command == "render-mrt2":
+        from groove_analyzer.mrt2_renderer import render_mrt2_spec
+
+        emitter = _make_ndjson_emitter(args.progress_ndjson)
+        with contextlib.redirect_stdout(sys.stderr):
+            render_mrt2_spec(
+                args.render_spec,
+                args.out,
+                models_dir=args.models_dir,
+                addons_dir=args.addons_dir,
+                progress_cb=emitter,
+            )
         return 0
 
     if args.command == "analyze":

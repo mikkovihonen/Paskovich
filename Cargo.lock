@@ -1394,6 +1394,7 @@ dependencies = [
  "groove-ir",
  "rand 0.10.4",
  "rand_chacha 0.10.0",
+ "serde",
  "sha2",
  "thiserror 2.0.21",
 ]

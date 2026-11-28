@@ -290,8 +290,9 @@ fn open_score_button_loads_valid_pasko_json_and_rejects_invalid_json() {
         ),
     );
 
-    // 1. Clicking Open Score with invalid JSON sets readable rejection banner cleanly.
-    h.click_text_nth("Open Score", true, 0);
+    // 1. Clicking Open Score... with invalid JSON sets readable rejection banner cleanly.
+    h.click_text_nth("PASKOVICH", true, 0);
+    h.click_text_nth("Open Score...", true, 0);
     assert!(
         h.ui.status_override()
             .is_some_and(|s| s.starts_with("Score rejected:")),
@@ -300,20 +301,22 @@ fn open_score_button_loads_valid_pasko_json_and_rejects_invalid_json() {
     );
     assert!(params.ui_snapshot().is_none());
 
-    // 2. Clicking Open Score with valid .pasko.json clears status, compiles custom routing, and syncs host params.
-    h.click_text_nth("Open Score", true, 0);
+    // 2. Clicking Open Score... with valid .pasko.json clears status, compiles custom routing, and syncs host params.
+    h.click_text_nth("PASKOVICH", true, 0);
+    h.click_text_nth("Open Score...", true, 0);
     assert_eq!(h.ui.status_override(), None);
     let snap = params
         .ui_snapshot()
-        .expect("snapshot loaded via Open Score button");
+        .expect("snapshot loaded via Open Score... menu item");
     assert_eq!(snap.recipe.hardware_profile, "custom");
     let arr = snap.arrangement.expect("compiled arrangement");
     assert_eq!(arr.tracks[0].midi_channel, 12);
     assert_eq!(arr.tracks[0].role_label, "CustomDrums");
     assert!(!h.automated_ids.lock().expect("lock auto").is_empty());
 
-    // 3. Clicking Archive Score writes roundtrip-valid .pasko.json back to disk.
-    h.click_text_nth("Archive Score", true, 0);
+    // 3. Clicking Archive Score... writes roundtrip-valid .pasko.json back to disk.
+    h.click_text_nth("PASKOVICH", true, 0);
+    h.click_text_nth("Archive Score...", true, 0);
     assert!(archived_path.is_file());
     let reloaded =
         SongBlueprint::from_json_str(&fs::read_to_string(&archived_path).expect("read archive"))
@@ -349,6 +352,7 @@ fn feed_the_maestro_button_rejects_bad_file_starts_and_cancels_analysis() {
     );
 
     // 1. Clicking Feed the Maestro... with unsupported extension shows Paskovich rejection copy.
+    h.click_text_nth("PASKOVICH", true, 0);
     h.click_text_nth("Feed the Maestro...", true, 0);
     assert_eq!(
         h.ui.status_override(),
@@ -357,10 +361,11 @@ fn feed_the_maestro_button_rejects_bad_file_starts_and_cancels_analysis() {
     assert!(!h.ui.is_analyzing());
 
     // 2. Clicking Feed the Maestro... with valid WAV spawns analyzer job & renders Cancel control.
+    h.click_text_nth("PASKOVICH", true, 0);
     h.click_text_nth("Feed the Maestro...", true, 0);
     assert!(h.ui.is_analyzing(), "expected analyzer job running");
-    h.set_viewport(760.0, 560.0);
-    let min_bounds = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(760.0, 560.0));
+    h.set_viewport(620.0, 560.0);
+    let min_bounds = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(620.0, 560.0));
     assert_rect_within_bounds(&h, "Cancel", true, min_bounds);
     assert_rect_within_bounds(&h, "Silence!", true, min_bounds);
 
@@ -386,14 +391,21 @@ fn custom_routing_ensemble_dropdown_and_track_rack_controls_update_midi_and_pers
     let mut h = TestHostHarness::new(Arc::clone(&params), DialogHooks::default());
 
     // 1. Custom Routing MUST work even before loading any blueprint or audio.
-    assert_eq!(params.active_hardware_profile(), "roland_mc707_8ch");
+    assert_eq!(params.active_hardware_profile(), "gm_standard_16ch");
+    h.click_text_nth("Ensemble", false, 0);
+    assert!(!h.text_centers("Percussion Seating:", false).is_empty());
     h.click_text_nth("Ensemble:", false, 0);
     h.click_text_nth("Custom Routing", true, 0);
     assert_eq!(params.active_hardware_profile(), "custom");
-    assert!(
-        !h.text_centers("Ensemble: Custom", true).is_empty(),
-        "top bar must display selected Custom ensemble before blueprint load"
-    );
+
+    // Verify MIDI menu exposes MIDI Out, Signal Routing, and Conductor Clock submenus cleanly.
+    h.click_text_nth("MIDI", false, 0);
+    for sub in ["MIDI Out:", "Signal Routing:", "Conductor Clock:"] {
+        assert!(
+            !h.text_centers(sub, false).is_empty(),
+            "expected `{sub}` submenu inside MIDI dropdown"
+        );
+    }
 
     // 2. Loading freshly analyzed audio must preserve pre-selected Custom ensemble profile.
     params
@@ -401,28 +413,41 @@ fn custom_routing_ensemble_dropdown_and_track_rack_controls_update_midi_and_pers
         .expect("load analyzed blueprint");
     h.step(Vec::new());
     assert_eq!(params.active_hardware_profile(), "custom");
+    h.click_text_nth("Ensemble", false, 0);
     assert!(!h.text_centers("Ensemble: Custom", true).is_empty());
+    h.click_text_nth("Ensemble", false, 0);
 
-    // 3. Edit Track 0 channel (Ch 1 -> Ch 10) directly through egui ComboBox click.
-    assert_eq!(params.latest_arrangement().unwrap().tracks[0].midi_channel, 1);
-    h.click_text_nth("Ch 1", true, 0);
+    // 3. Edit Track 0 channel (Ch 10 -> Ch 11) directly through egui ComboBox click.
+    assert_eq!(params.latest_arrangement().unwrap().tracks[0].midi_channel, 10);
+    assert_eq!(params.latest_arrangement().unwrap().tracks[1].midi_channel, 1);
     h.click_text_nth("Ch 10", true, 0);
+    h.click_text_nth("Ch 11", true, 0);
     let arr_after_ch = params.latest_arrangement().expect("arrangement after ch edit");
-    assert_eq!(arr_after_ch.tracks[0].midi_channel, 10);
+    assert_eq!(arr_after_ch.tracks[0].midi_channel, 11);
     assert_eq!(
-        arr_after_ch.tracks[1].midi_channel, 2,
+        arr_after_ch.tracks[1].midi_channel, 1,
         "non-edited tracks must retain existing channels when custom routing is active"
     );
 
-    // 4. Switch Ensemble to GM Standard (ch 10 drums) then back to Custom Routing,
+    // 4. Switch Ensemble to Roland MC-707 (ch 1 drums) then back to Custom Routing,
     //    then toggle Mute on Track 1 via Track Rack button click.
+    h.click_text_nth("Ensemble", false, 0);
     h.click_text_nth("Ensemble: Custom", true, 0);
+    h.click_text_nth("Roland MC-707 (8ch)", true, 0);
+    assert_eq!(params.active_hardware_profile(), "roland_mc707_8ch");
+    h.step(Vec::new());
+    assert_eq!(params.latest_arrangement().unwrap().tracks[0].midi_channel, 1);
+
+    // Switch to GM Standard (ch 10 drums) -> verifies GM Standard selection.
+    h.click_text_nth("Ensemble", false, 0);
+    h.click_text_nth("Ensemble: Roland MC-707 (8ch)", true, 0);
     h.click_text_nth("GM Standard (16ch)", true, 0);
     assert_eq!(params.active_hardware_profile(), "gm_standard_16ch");
     h.step(Vec::new());
     assert_eq!(params.latest_arrangement().unwrap().tracks[0].midi_channel, 10);
 
     // Re-pick Custom Routing & change Track 0 -> Ch 14, mute Track 1 -> verifies UI click path.
+    h.click_text_nth("Ensemble", false, 0);
     h.click_text_nth("Ensemble: GM Standard (16ch)", true, 0);
     h.click_text_nth("Custom Routing", true, 0);
     assert_eq!(params.active_hardware_profile(), "custom");
@@ -561,12 +586,15 @@ fn async_dialog_guard_blocks_duplicate_open_and_applies_completion_on_next_frame
                 *pending_cb_hook.lock().expect("lock cb") = Some(done);
             }),
             save_score: Box::new(|done| done(None)),
+            ..DialogHooks::default()
         },
     );
 
     // 1. First click starts dialog; second click while dialog is open must be ignored.
-    h.click_text_nth("Open Score", true, 0);
-    h.click_text_nth("Open Score", true, 0);
+    h.click_text_nth("PASKOVICH", true, 0);
+    h.click_text_nth("Open Score...", true, 0);
+    h.click_text_nth("PASKOVICH", true, 0);
+    h.click_text_nth("Open Score...", true, 0);
     assert_eq!(*open_calls.lock().expect("calls"), 1);
     assert!(params.ui_snapshot().is_none());
 
@@ -583,7 +611,8 @@ fn async_dialog_guard_blocks_duplicate_open_and_applies_completion_on_next_frame
     assert_eq!(snap.arrangement.expect("arr").tracks[0].midi_channel, 11);
 
     // 3. Subsequent click works again once previous dialog completed.
-    h.click_text_nth("Open Score", true, 0);
+    h.click_text_nth("PASKOVICH", true, 0);
+    h.click_text_nth("Open Score...", true, 0);
     assert_eq!(*open_calls.lock().expect("calls"), 2);
     if let Some(cb2) = pending_cb.lock().expect("lock cb2").take() {
         cb2(None);
@@ -793,11 +822,17 @@ fn score_directions_roster_controls_modal_context_menu_smf_and_resize() {
         DialogHooks::from_sync(|| None, || None, move || Some(archive_target.clone())),
     );
     assert!(!h.text_centers("Score Cues...", true).is_empty());
-    assert_eq!(h.text_centers("Art: Auto", true).len(), 4);
+    assert!(
+        h.text_centers("Art: Auto", true).is_empty(),
+        "roster rows must not render Art: Auto dropdown"
+    );
 
-    // 1. Whole-song articulation via Orchestra Roster ComboBox (track 1 = Bass -> Portamento).
-    h.click_text_nth("Art: Auto", true, 1);
+    // 1. Whole-song articulation via Orchestra Roster `+ Cue` modal (track 1 = Bass -> Portamento).
+    h.click_text_nth("+ Cue", true, 1);
+    h.step(Vec::new());
+    h.click_text_nth("Auto", true, 0);
     h.click_text_nth("Portamento", true, 0);
+    h.click_text_nth("Apply Cue", true, 0);
     let snap = params.ui_snapshot().expect("snapshot after Portamento");
     assert_eq!(snap.recipe.directions.len(), 1);
     assert_eq!(
@@ -893,8 +928,9 @@ fn assert_archive_open_and_resize_pruning(
 ) {
     let snap_modal = params.ui_snapshot().expect("snapshot after modal apply");
 
-    // 4. Archive Score -> reload via Open Score in a fresh Plugin harness -> byte-identical SMF.
-    h.click_text_nth("Archive Score", true, 0);
+    // 4. Archive Score... -> reload via Open Score... in a fresh Plugin harness -> byte-identical SMF.
+    h.click_text_nth("PASKOVICH", true, 0);
+    h.click_text_nth("Archive Score...", true, 0);
     assert!(archived_path.is_file());
     let reloaded_json = fs::read_to_string(archived_path).expect("read archived score");
     let reloaded_bp = SongBlueprint::from_json_str(&reloaded_json).expect("valid archived score");
@@ -912,7 +948,8 @@ fn assert_archive_open_and_resize_pruning(
         Arc::clone(&params2),
         DialogHooks::from_sync(|| None, move || Some(open_path.clone()), || None),
     );
-    h2.click_text_nth("Open Score", true, 0);
+    h2.click_text_nth("PASKOVICH", true, 0);
+    h2.click_text_nth("Open Score...", true, 0);
     let snap2 = params2.ui_snapshot().expect("reloaded snapshot");
     assert_eq!(snap2.recipe.directions, snap_modal.recipe.directions);
     let after_bytes = export_smf_bytes(
@@ -1054,14 +1091,18 @@ fn assert_zoom_gestures_and_minus(h: &mut TestHostHarness, last_track_clip_prefi
 }
 
 #[test]
-fn maestro_restraint_segmented_selector_defaults_to_conservatory_and_automates() {
+fn maestro_restraint_segmented_selector_defaults_to_slightly_paskovich_and_automates() {
     let params = Plugin::create().params_arc();
+    assert_eq!(
+        DisciplineMode::from(params.discipline_mode.value()),
+        DisciplineMode::SlightlyPaskovich
+    );
     params
-        .load_blueprint_and_compile(golden_blueprint(), Vec::new(), true)
+        .load_analyzed_blueprint(golden_blueprint())
         .expect("load golden blueprint");
     assert_eq!(
         DisciplineMode::from(params.discipline_mode.value()),
-        DisciplineMode::Conservatory
+        DisciplineMode::SlightlyPaskovich
     );
 
     let mut h = TestHostHarness::new(Arc::clone(&params), DialogHooks::default());
@@ -1069,21 +1110,7 @@ fn maestro_restraint_segmented_selector_defaults_to_conservatory_and_automates()
     assert!(!h.text_centers("Conservatory", true).is_empty());
     assert!(!h.text_centers("Slightly Paskovich", true).is_empty());
     assert!(!h.text_centers("Total Paskovich", true).is_empty());
-    assert!(!h.text_centers("Strict Theory & Tight Quantize", true).is_empty());
-
-    h.click_text_nth("Slightly Paskovich", true, 0);
-    assert_eq!(
-        DisciplineMode::from(params.discipline_mode.value()),
-        DisciplineMode::SlightlyPaskovich
-    );
     assert!(!h.text_centers("Light Extensions & Live Feel", true).is_empty());
-
-    h.click_text_nth("Total Paskovich", true, 0);
-    assert_eq!(
-        DisciplineMode::from(params.discipline_mode.value()),
-        DisciplineMode::TotalPaskovich
-    );
-    assert!(!h.text_centers("Unfiltered Paskovich Mayhem", true).is_empty());
 
     h.click_text_nth("Conservatory", true, 0);
     assert_eq!(
@@ -1092,8 +1119,26 @@ fn maestro_restraint_segmented_selector_defaults_to_conservatory_and_automates()
     );
     assert!(!h.text_centers("Strict Theory & Tight Quantize", true).is_empty());
 
+    h.click_text_nth("Total Paskovich", true, 0);
+    assert_eq!(
+        DisciplineMode::from(params.discipline_mode.value()),
+        DisciplineMode::TotalPaskovich
+    );
+    assert!(!h.text_centers("Unfiltered Paskovich Mayhem", true).is_empty());
+
+    h.click_text_nth("Slightly Paskovich", true, 0);
+    assert_eq!(
+        DisciplineMode::from(params.discipline_mode.value()),
+        DisciplineMode::SlightlyPaskovich
+    );
+    assert!(!h.text_centers("Light Extensions & Live Feel", true).is_empty());
+
     let param_id: u32 = groove_plugin::GrooveParamsParamId::DisciplineMode.into();
     let recorded = h.automated_ids.lock().expect("lock").clone();
+    assert!(
+        recorded.iter().any(|&(id, v)| id == param_id && v.abs() < 1e-4),
+        "Conservatory click must automate 0.0: {recorded:?}"
+    );
     assert!(
         recorded.iter().any(|&(id, v)| id == param_id && (v - 0.5).abs() < 1e-4),
         "Slightly Paskovich click must automate 0.5: {recorded:?}"
@@ -1120,6 +1165,103 @@ fn assert_rect_within_bounds(h: &TestHostHarness, label: &str, exact: bool, boun
     );
 }
 
+fn verify_three_row_viewport(h: &mut TestHostHarness, w: f32, h_px: f32) -> [egui::Rect; 11] {
+    h.set_viewport(w, h_px);
+    let bounds = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h_px));
+
+    let movements_y = h.text_centers("Movements & Dynamics", true)[0].y;
+    let roster_y = h.text_centers("Orchestra Roster", true)[0].y;
+    let discretion_y = h.text_centers("Maestro's Discretion", true)[0].y;
+    let status_y = h.text_centers("Op. 3310", true)[0].y;
+
+    assert!(
+        movements_y < roster_y && roster_y < discretion_y && discretion_y < status_y,
+        "expected 3-row vertical stack at {w}x{h_px}: movements={movements_y}, roster={roster_y}, discretion={discretion_y}, status={status_y}"
+    );
+    assert!(
+        h.text_centers("Art: Auto", true).is_empty(),
+        "roster rows must not render Art: Auto dropdown at {w}x{h_px}"
+    );
+
+    for (lbl, exact) in [
+        ("PASKOVICH", true),
+        ("Claim Masterpiece >>", true),
+        ("Ensemble", false),
+        ("MIDI", false),
+        ("Silence!", true),
+        ("Fit", true),
+        ("Score Cues...", true),
+        ("Maestro's Discretion", true),
+        ("New Opus", true),
+        ("Pocket", true),
+        ("Heresy", true),
+        ("Hubris", true),
+        ("Maestro Restraint", true),
+        ("Conservatory", true),
+        ("Slightly Paskovich", true),
+        ("Total Paskovich", true),
+        ("Orchestra Size (1..16)", true),
+        ("Opus Variation (0..127)", true),
+        ("Concert Key & Mode", true),
+        ("Manuscript:", false),
+        ("Claim >>", true),
+        ("Op. 3310", true),
+    ] {
+        assert_rect_within_bounds(h, lbl, exact, bounds);
+    }
+
+    // Verify Manuscript and New Opus sit stacked vertically under Concert Key & Mode.
+    let r_key_hdr = h.text_rects("Concert Key & Mode", true)[0];
+    let r_manuscript = h.text_rects("Manuscript:", false)[0];
+    let r_new_opus = h.text_rects("New Opus", true)[0];
+    assert!(
+        r_key_hdr.bottom() < r_manuscript.top() && r_manuscript.bottom() < r_new_opus.top(),
+        "Manuscript ({r_manuscript:?}) and New Opus ({r_new_opus:?}) must stack under Concert Key & Mode ({r_key_hdr:?})"
+    );
+    assert!(
+        (r_key_hdr.left() - r_manuscript.left()).abs() < 4.0
+            && (r_key_hdr.left() - r_new_opus.left()).abs() < 6.0,
+        "Manuscript and New Opus must align under Mode selector column"
+    );
+
+    // Verify Claim >> is the rightmost button in the Orchestra Roster row.
+    let r_roster_claim = h.text_rects("Claim >>", true)[0];
+    let r_solo = h.text_rects("S", true)[0];
+    assert!(
+        r_roster_claim.left() > r_solo.right(),
+        "Claim >> ({r_roster_claim:?}) must be rightmost past Solo S ({r_solo:?})"
+    );
+
+    let r_claim = h.text_rects("Claim Masterpiece >>", true)[0];
+    let r_silence = h.text_rects("Silence!", true)[0];
+    assert!(
+        (r_claim.right() - r_silence.right()).abs() < 4.5,
+        "Silence! ({r_silence:?}) must align right under Claim Masterpiece >> ({r_claim:?}) at {w}x{h_px}"
+    );
+
+    let r_cons = h.text_rects("Conservatory", true)[0];
+    let r_slight = h.text_rects("Slightly Paskovich", true)[0];
+    let r_total = h.text_rects("Total Paskovich", true)[0];
+    assert!(
+        r_cons.right() < r_slight.left() && r_slight.right() < r_total.left(),
+        "Maestro Restraint segment labels must not overlap at {w}x{h_px}: {r_cons:?}, {r_slight:?}, {r_total:?}"
+    );
+
+    [
+        h.text_rects("Pocket", true)[0],
+        h.text_rects("Heresy", true)[0],
+        h.text_rects("Hubris", true)[0],
+        h.text_rects("Maestro Restraint", true)[0],
+        r_cons,
+        r_total,
+        h.text_rects("Orchestra Size (1..16)", true)[0],
+        h.text_rects("Opus Variation (0..127)", true)[0],
+        r_key_hdr,
+        r_manuscript,
+        r_new_opus,
+    ]
+}
+
 #[test]
 fn three_row_layout_places_maestro_discretion_at_bottom_scrolls_roster_and_fits_min_width() {
     let params = Plugin::create().params_arc();
@@ -1133,73 +1275,50 @@ fn three_row_layout_places_maestro_discretion_at_bottom_scrolls_roster_and_fits_
     let first_track_name = &arr.tracks[0].midi_track_name;
     let last_track_name = &arr.tracks[11].midi_track_name;
 
-    for (w, h_px) in [(1040.0_f32, 680.0_f32), (760.0_f32, 560.0_f32)] {
-        h.set_viewport(w, h_px);
-        let bounds = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h_px));
-
-        let movements_y = h.text_centers("Movements & Dynamics", true)[0].y;
-        let roster_y = h.text_centers("Orchestra Roster", true)[0].y;
-        let discretion_y = h.text_centers("Maestro's Discretion", true)[0].y;
-        let status_y = h.text_centers("Op. 3310", true)[0].y;
-
+    let wide = verify_three_row_viewport(&mut h, 1040.0, 680.0);
+    let narrow = verify_three_row_viewport(&mut h, 620.0, 560.0);
+    for (a, b) in wide.iter().zip(narrow.iter()) {
         assert!(
-            movements_y < roster_y && roster_y < discretion_y && discretion_y < status_y,
-            "expected 3-row vertical stack at {w}x{h_px}: movements={movements_y}, roster={roster_y}, discretion={discretion_y}, status={status_y}"
-        );
-
-        // Key labels across Top Bar, Row 1, Row 2, Row 3, and Status Bar stay inside viewport.
-        for (lbl, exact) in [
-            ("Claim Masterpiece >>", true),
-            ("Feed the Maestro...", true),
-            ("Silence!", true),
-            ("Fit", true),
-            ("Score Cues...", true),
-            ("Maestro's Discretion", true),
-            ("New Opus", true),
-            ("Pocket", true),
-            ("Heresy", true),
-            ("Hubris", true),
-            ("Conservatory", true),
-            ("Slightly Paskovich", true),
-            ("Total Paskovich", true),
-            ("Orchestra Size", false),
-            ("Opus Variation", false),
-            ("Percussion Seating", true),
-            ("Conductor Clock", true),
-            ("Signal Routing", true),
-            ("Concert Key & Mode", true),
-            ("Op. 3310", true),
-        ] {
-            assert_rect_within_bounds(&h, lbl, exact, bounds);
-        }
-
-        // Verify Zone 2 segment buttons do not overlap each other horizontally at min width.
-        let r_cons = h.text_rects("Conservatory", true)[0];
-        let r_slight = h.text_rects("Slightly Paskovich", true)[0];
-        let r_total = h.text_rects("Total Paskovich", true)[0];
-        assert!(
-            r_cons.right() < r_slight.left() && r_slight.right() < r_total.left(),
-            "Maestro Restraint segment labels must not overlap at {w}x{h_px}: {r_cons:?}, {r_slight:?}, {r_total:?}"
+            (a.width() - b.width()).abs() < 0.5,
+            "Maestro's Discretion control width changed across window widths: wide={a:?}, narrow={b:?}"
         );
     }
+    for idx in 0..3 {
+        assert!(
+            (wide[idx].left() - narrow[idx].left()).abs() < 0.5,
+            "Maestro's Discretion knob column {idx} shifted across window widths: wide={:?}, narrow={:?}",
+            wide[idx],
+            narrow[idx]
+        );
+    }
+    let restraint_w_wide = wide[5].right() - wide[4].left();
+    let restraint_w_narrow = narrow[5].right() - narrow[4].left();
+    assert!(
+        (restraint_w_wide - restraint_w_narrow).abs() < 0.5,
+        "Maestro Restraint span width must stay constant across widths: wide={restraint_w_wide}, narrow={restraint_w_narrow}"
+    );
+    let delta_zone2 = wide[3].left() - narrow[3].left();
+    let delta_zone3 = wide[8].left() - narrow[8].left();
+    assert!(
+        delta_zone2 > 80.0 && delta_zone2 <= 96.5,
+        "Expected equal horizontal gap growth up to 100px (4 -> 100, delta ~96): delta_zone2={delta_zone2}"
+    );
+    assert!(
+        (delta_zone3 - 2.0 * delta_zone2).abs() < 1.0,
+        "Expected equal horizontal spacing before & after Maestro Restraint: delta_zone2={delta_zone2}, delta_zone3={delta_zone3}"
+    );
 
-    // Middle row Orchestra Roster vertical scroll test at minimum 760x560 window:
-    // scrolling down reveals track 12 while Movements & Dynamics and Maestro's Discretion stay pinned.
-    h.set_viewport(760.0, 560.0);
+    h.set_viewport(620.0, 560.0);
     let mov_y_before = h.text_centers("Movements & Dynamics", true)[0].y;
     let disc_y_before = h.text_centers("Maestro's Discretion", true)[0].y;
     let first_track_pos = h.text_centers(first_track_name, false)[0];
     assert!(
         h.text_centers(last_track_name, false).is_empty(),
-        "track 12 `{last_track_name}` should initially sit below scrolled Roster viewport at 760x560"
+        "track 12 `{last_track_name}` should initially sit below scrolled Roster viewport at 620x560"
     );
 
     for _ in 0..3 {
-        h.wheel_at(
-            first_track_pos,
-            egui::vec2(0.0, -400.0),
-            egui::Modifiers::NONE,
-        );
+        h.wheel_at(first_track_pos, egui::vec2(0.0, -400.0), egui::Modifiers::NONE);
     }
     for _ in 0..12 {
         h.step(Vec::new());
@@ -1208,8 +1327,115 @@ fn three_row_layout_places_maestro_discretion_at_bottom_scrolls_roster_and_fits_
         !h.text_centers(last_track_name, false).is_empty(),
         "vertical scrolling Orchestra Roster must reveal track 12 `{last_track_name}`"
     );
-    let mov_y_after = h.text_centers("Movements & Dynamics", true)[0].y;
-    let disc_y_after = h.text_centers("Maestro's Discretion", true)[0].y;
-    assert!((mov_y_after - mov_y_before).abs() < 0.5);
-    assert!((disc_y_after - disc_y_before).abs() < 0.5);
+    assert!((h.text_centers("Movements & Dynamics", true)[0].y - mov_y_before).abs() < 0.5);
+    assert!((h.text_centers("Maestro's Discretion", true)[0].y - disc_y_before).abs() < 0.5);
+}
+
+fn verify_export_submenu_and_modal(h: &mut TestHostHarness, bounds: egui::Rect) {
+    h.click_text_nth("PASKOVICH", true, 0);
+    h.click_text_nth("Export song as...", true, 0);
+    for preset_label in [
+        "1970s Italian Film Score",
+        "Baroque Chamber Ensemble",
+        "Dusty 1990s Boom Bap",
+        "Dark Berlin Warehouse Techno",
+        "Smoky Late-Night Jazz Trio",
+        "1980s Tokyo City Pop",
+        "Symphonic Doom Metal",
+        "1994 General MIDI Sound Canvas",
+        "Custom Style Prompt...",
+    ] {
+        assert_rect_within_bounds(h, preset_label, true, bounds);
+    }
+
+    h.click_text_nth("1980s Tokyo City Pop", true, 0);
+    assert_rect_within_bounds(h, "REINCARNATION EXPORT", true, bounds);
+    assert!(
+        !h.text_centers("glossy 1980s Japanese city pop", false)
+            .is_empty(),
+        "modal must pre-fill selected preset prompt"
+    );
+    for modal_ctrl in [
+        "Full Neural Ensemble",
+        "Drumless Stems (DAW / MC-707)",
+        "Follow Movements",
+        "Constant Style",
+        "WAV (48kHz 24-bit)",
+        "FLAC",
+        "MP3",
+        "Render & Save...",
+        "Cancel",
+    ] {
+        assert_rect_within_bounds(h, modal_ctrl, true, bounds);
+    }
+}
+
+#[test]
+fn paskovich_brand_menu_exports_midi_and_export_song_as_opens_reincarnation_modal() {
+    let tmp = temp_test_dir("brand_menu_and_export");
+    let midi_out = tmp.join("exported_score.mid");
+    let captured_suggestion: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let suggestion_hook = Arc::clone(&captured_suggestion);
+    let midi_hook_path = midi_out.clone();
+
+    let params = Plugin::create().params_arc();
+    let dialogs = DialogHooks::from_sync(|| None, || None, || None).with_export_hooks(
+        move || Some(midi_hook_path.clone()),
+        move |suggested_name, ext| {
+            *suggestion_hook.lock().expect("lock suggestion") =
+                Some((suggested_name.to_string(), ext.to_string()));
+            None
+        },
+    );
+    let mut h = TestHostHarness::new(Arc::clone(&params), dialogs);
+
+    assert!(
+        h.text_centers("Export song as...", true).is_empty(),
+        "Export song as... must live inside PASKOVICH menu, not Row 2"
+    );
+    h.click_text_nth("PASKOVICH", true, 0);
+    h.click_text_nth("Export song as...", true, 0);
+    assert!(h.text_centers("1970s Italian Film Score", true).is_empty());
+
+    params
+        .load_analyzed_blueprint(golden_blueprint())
+        .expect("load golden blueprint");
+    h.step(Vec::new());
+
+    h.click_text_nth("PASKOVICH", true, 0);
+    let bounds = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1040.0, 680.0));
+    for item in [
+        "Feed the Maestro...",
+        "Open Score...",
+        "Archive Score...",
+        "Export MIDI File (.mid)...",
+        "Export song as...",
+        "Summon Neural Orchestra",
+    ] {
+        assert_rect_within_bounds(&h, item, true, bounds);
+    }
+
+    h.click_text_nth("Export MIDI File (.mid)...", true, 0);
+    assert!(midi_out.is_file(), "expected exported .mid file on disk");
+    let smf_bytes = fs::read(&midi_out).expect("read .mid");
+    let parsed_smf = midly::Smf::parse(&smf_bytes).expect("valid SMF");
+    assert!(parsed_smf.tracks.len() > 1);
+
+    verify_export_submenu_and_modal(&mut h, bounds);
+
+    h.click_text_nth("Drumless Stems (DAW / MC-707)", true, 0);
+    h.click_text_nth("Constant Style", true, 0);
+    h.click_text_nth("FLAC", true, 0);
+    h.click_text_nth("Render & Save...", true, 0);
+
+    let recorded = captured_suggestion
+        .lock()
+        .expect("lock recorded")
+        .clone()
+        .expect("save_mrt2_audio dialog hook invoked");
+    assert!(recorded.0.ends_with("_as_1980s_tokyo_city_pop.flac"));
+    assert_eq!(recorded.1, "flac");
+    assert!(h.text_centers("REINCARNATION EXPORT", true).is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
 }

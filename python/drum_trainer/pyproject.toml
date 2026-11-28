@@ -19,9 +19,30 @@ drum-trainer = "drum_trainer.train:main"
 drum-transcriber-trainer = "drum_trainer.train_transcriber:main"
 fetch-stemgmd = "drum_trainer.fetch_stemgmd:main"
 
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<10",
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/drum_trainer"]
+
+[tool.uv]
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+override-dependencies = [
+    "tensorflow-macos; python_version < '3.0'",
+    "tensorflow; python_version < '3.0'",
+    "coremltools; python_version < '3.0'",
+]
+
+[tool.uv.sources]
+groove-analyzer = { path = "../analyzer", editable = true }
+
+[tool.uv.extra-build-dependencies]
+mlx-audio-io = [{ requirement = "mlx", match-runtime = true }]

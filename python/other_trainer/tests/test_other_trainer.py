@@ -139,3 +139,48 @@ def test_slakh_and_spdmx_dataset_and_trainer_end_to_end(tmp_path: Path) -> None:
         assert set(out_stems.keys()) == set(OTHER_STEMS_5)
     finally:
         sep.close()
+
+
+def test_fetch_corpora_defaults_md5_and_archive_extraction(tmp_path: Path) -> None:
+    import hashlib
+    import tarfile
+    from other_trainer.fetch_corpora import (
+        DEFAULT_CORPORA_ROOT,
+        DEFAULT_SLAKH_DIR,
+        DEFAULT_SPDMX_DIR,
+        check_spdmx_dir,
+        extract_slakh_archive,
+        verify_checksum,
+    )
+
+    assert DEFAULT_CORPORA_ROOT == Path("/Volumes/Backup/paskovich")
+    assert DEFAULT_SLAKH_DIR == Path("/Volumes/Backup/paskovich/Slakh2100")
+    assert DEFAULT_SPDMX_DIR == Path("/Volumes/Backup/paskovich/SPDMX")
+
+    src_tree = tmp_path / "src_tar" / "slakh2100_flac_redux"
+    _write_tone(src_tree / "train" / "Track00001" / "stems" / "S00.wav", 440.0, dur_s=0.6)
+    _write_tone(src_tree / "validation" / "Track00002" / "stems" / "S00.wav", 330.0, dur_s=0.6)
+    arc = tmp_path / "slakh2100_flac_redux.tar.gz"
+    with tarfile.open(arc, "w:gz") as tf:
+        tf.add(src_tree, arcname="slakh2100_flac_redux")
+
+    md5_hex = hashlib.md5(arc.read_bytes()).hexdigest()
+    assert verify_checksum(arc, f"md5:{md5_hex}")
+    assert not verify_checksum(arc, "md5:00000000000000000000000000000000")
+
+    dest_slakh = tmp_path / "dest" / "Slakh2100"
+    extract_slakh_archive(arc, dest_slakh, keep_archive=True)
+    assert (dest_slakh / "train" / "Track00001" / "stems" / "S00.wav").is_file()
+    assert (dest_slakh / "validation" / "Track00002" / "stems" / "S00.wav").is_file()
+    assert (dest_slakh / ".slakh_extracted").is_file()
+
+    spdmx_arc = tmp_path / "spdmx_part1.tar.gz"
+    spdmx_src = tmp_path / "src_spdmx"
+    _write_tone(spdmx_src / "train" / "piece_0" / "strings.wav", 220.0, dur_s=0.6)
+    with tarfile.open(spdmx_arc, "w:gz") as tf:
+        tf.add(spdmx_src / "train", arcname="train")
+
+    dest_spdmx = tmp_path / "dest" / "SPDMX"
+    assert not check_spdmx_dir(dest_spdmx)
+    assert check_spdmx_dir(dest_spdmx, archives=[spdmx_arc])
+    assert (dest_spdmx / "train" / "piece_0" / "strings.wav").is_file()

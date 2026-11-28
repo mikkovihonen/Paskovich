@@ -9,7 +9,9 @@ Bundles strictly license-clean open checkpoints (`MIT`, `Apache-2.0`, `MPL-2.0`)
   - `allin1-mlx` Harmonix fold weights & `DBNDownBeatTrackingProcessor` (`MIT` repository)
   - `Basic Pitch` `nmp.onnx` (`Apache-2.0`) + `torchfcpe` `fcpe_c_v001.pt` (`MIT` monophonic F0 & voicing refinement)
   - `kkoutini/PaSST` OpenMIC-2018 instrument tagger (`Apache-2.0`, exported locally as `passt_openmic_20.safetensors`)
-  - Optional user-supplied `lucidrains/BS-RoFormer` (`MIT` code) checkpoint if configured
+  - Google DeepMind Magenta RealTime 2 (`Apache-2.0` code / `CC-BY 4.0` weights):
+    bundled `mrt2_small` + shared `musiccoca`/`spectrostream` assets in `models_dir`, plus user-overlay `mrt2_base` in `DEFAULT_ADDONS_DIR`
+  - Optional user-supplied `lucidrains/BS-RoFormer` (`MIT` code) / clean-room `OtherRoformer5` checkpoints
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from pathlib import Path
 from typing import Callable, Dict, Optional
 
 DEFAULT_MODELS_DIR = Path.home() / "Library" / "Application Support" / "Paskovich" / "models"
+DEFAULT_ADDONS_DIR = DEFAULT_MODELS_DIR / "addons"
+SYSTEM_ADDONS_DIR = Path("/Library/Application Support/Paskovich/models/addons")
 
 ALLIN1_MLX_REVISION = "da5f3474503fde41860b454a48bc9e7899cd5dfa"
 ALLIN1_MLX_BASE_URL = (
@@ -73,7 +77,57 @@ PASST_OPENMIC_URL = (
     "https://github.com/kkoutini/PaSST/releases/download/v0.0.5/openmic-passt-s-f128-10sec-p16-s10-ap.85.pt"
 )
 PASST_OPENMIC_PT_SHA256 = "dc229428753176e8be0373d25887116fc15b490af86f671cecf9ed76a0f287da"
+
+MRT2_HF_BASE_URL = "https://huggingface.co/google/magenta-realtime-2/resolve/main"
+MRT2_MUSICCOCA_FILES: tuple[tuple[str, str], ...] = (
+    ("spm.model", "ff325a99b61ba5726cf6437cde6eefbb633dbaa363a684f7a97ed99b55202cca"),
+    ("text_encoder.tflite", "e1222e3418cbe8cc2623939571bae8e9ab6f0d511404b0d83da69f4e6e11b272"),
+    ("mapper.tflite", "2f9743cc8f121a588b69c7f4d79a2a4111ce81864cbde8830054cd5e97f3d717"),
+    (
+        "pretrained_vector_quantizer.tflite",
+        "7a8a19e2119ad405818eae84a331a970f1a582b3389d4bfd27814f75b455a444",
+    ),
+)
+MRT2_SPECTROSTREAM_FILES: tuple[tuple[str, str], ...] = (
+    ("decoder.safetensors", "0ac6f100a24945fb434783fde6acd7902ceaa8bca492ca317edfc75dd51c42dd"),
+    ("encoder.safetensors", "f20c197ddcbb9cd43e1a97f9bee0d07d211f79966cd3862d9830a32885090f72"),
+    ("quantizer.safetensors", "0ba89dcb85344bb14f4f34b8f597c0d6adaa560002d4fd88879a2944c98a20f0"),
+    (
+        "spectrostream_encoder.mlxfn",
+        "887c25b21aa1714d19907fc96963c6440d5911f11571054cd5acf7306c260905",
+    ),
+)
+MRT2_SMALL_FILES: dict[str, tuple[str, str]] = {
+    "mlxfn": (
+        "mrt2_small.mlxfn",
+        "1a70b0de30b3e6ad054fe6a61a7765408f01127628e6362c1abc328809a3c422",
+    ),
+    "state": (
+        "mrt2_small_state.safetensors",
+        "23f1e05a6beea306fe39970bd61193f2d3e5fbd8f08af93570bda4ca9ec33255",
+    ),
+}
+MRT2_BASE_FILES: dict[str, tuple[str, str]] = {
+    "mlxfn": (
+        "mrt2_base.mlxfn",
+        "ee2f19f2782182095fcd05c0fc1978f7f3e020b1cc0993e9d8e643e2f7de0bfb",
+    ),
+    "state": (
+        "mrt2_base_state.safetensors",
+        "88b302502aa5b467b74b0591adefd7769cb620211bf18606b7656a9ea57eef5f",
+    ),
+}
 ProgressCallback = Optional[Callable[[str, float, str], None]]
+
+
+def resolve_addons_dir(addons_dir: Optional[Path] = None) -> Path:
+    """Resolve user-writable add-on overlay directory without modifying base `models_dir`."""
+    if addons_dir is not None:
+        return Path(addons_dir).expanduser().resolve()
+    env_dir = os.environ.get("PASKOVICH_ADDONS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return DEFAULT_ADDONS_DIR.expanduser().resolve()
 
 
 def _to_manifest_path(path: Path, models_dir: Path) -> str:
@@ -323,6 +377,58 @@ def fetch_all_models(
         "config_sha256": sha256_file(tagger_cfg),
     }
 
+    # 5e. Bundled Google DeepMind Magenta RealTime 2 Small + MusicCoCa + SpectroStream (Apache-2.0 / CC-BY 4.0)
+    report("fetch_mrt2_small", 0.98, "Downloading Magenta RealTime 2 (mrt2_small) + MusicCoCa")
+    mc_dir = models_dir / "musiccoca"
+    mc_hashes: dict[str, str] = {}
+    for fname, expected_sha in MRT2_MUSICCOCA_FILES:
+        dest = mc_dir / fname
+        _download_file(
+            f"{MRT2_HF_BASE_URL}/resources/musiccoca/{fname}",
+            dest,
+            expected_sha256=expected_sha,
+        )
+        mc_hashes[fname] = sha256_file(dest)
+    manifest["musiccoca"] = {
+        "dir": _to_manifest_path(mc_dir, models_dir),
+        "files": mc_hashes,
+    }
+
+    ss_dir = models_dir / "spectrostream"
+    ss_hashes: dict[str, str] = {}
+    for fname, expected_sha in MRT2_SPECTROSTREAM_FILES:
+        dest = ss_dir / fname
+        _download_file(
+            f"{MRT2_HF_BASE_URL}/resources/spectrostream/{fname}",
+            dest,
+            expected_sha256=expected_sha,
+        )
+        ss_hashes[fname] = sha256_file(dest)
+    manifest["spectrostream"] = {
+        "dir": _to_manifest_path(ss_dir, models_dir),
+        "files": ss_hashes,
+    }
+
+    mrt2_dir = models_dir / "mrt2_small"
+    mlxfn_name, mlxfn_sha = MRT2_SMALL_FILES["mlxfn"]
+    state_name, state_sha = MRT2_SMALL_FILES["state"]
+    small_mlxfn = _download_file(
+        f"{MRT2_HF_BASE_URL}/models/mrt2_small/{mlxfn_name}",
+        mrt2_dir / mlxfn_name,
+        expected_sha256=mlxfn_sha,
+    )
+    small_state = _download_file(
+        f"{MRT2_HF_BASE_URL}/models/mrt2_small/{state_name}",
+        mrt2_dir / state_name,
+        expected_sha256=state_sha,
+    )
+    manifest["mrt2_small"] = {
+        "mlxfn": _to_manifest_path(small_mlxfn, models_dir),
+        "mlxfn_sha256": sha256_file(small_mlxfn),
+        "state": _to_manifest_path(small_state, models_dir),
+        "state_sha256": sha256_file(small_state),
+    }
+
     # 6. Optional clean-room OtherRoformer5 secondary instrument separator (`CC-BY 4.0` trained)
     os_dir = models_dir / "other_separator"
     os_ckpt = os_dir / "other_separator_5s.safetensors"
@@ -365,7 +471,10 @@ def fetch_all_models(
     return manifest
 
 
-def verify_local_models(models_dir: Path) -> dict[str, dict[str, str]]:
+def verify_local_models(
+    models_dir: Path,
+    addons_dir: Optional[Path] = None,
+) -> dict[str, dict[str, str]]:
     """Verify local models manifest and SHA-256 digests cleanly offline."""
     models_dir = Path(models_dir).expanduser().resolve()
     manifest_path = models_dir / "models_manifest.json"
@@ -536,6 +645,183 @@ def verify_local_models(models_dir: Path) -> dict[str, dict[str, str]]:
         bs["ckpt"] = str(ckpt_p)
         bs["config"] = str(cfg_p)
 
+    # Optional user-overlay Magenta RealTime 2 (mrt2_base) & MusicCoCa/SpectroStream base checks
+    mc = manifest.get("musiccoca")
+    if mc is not None:
+        if not isinstance(mc, dict) or not mc.get("dir") or not isinstance(mc.get("files"), dict):
+            raise RuntimeError("Invalid musiccoca entry in models_manifest.json")
+        mc_dir = _resolve_manifest_path(mc["dir"], models_dir)
+        for fname, expected_sha in mc["files"].items():
+            fp = mc_dir / fname
+            if not fp.is_file() or sha256_file(fp) != expected_sha:
+                raise RuntimeError(f"Corrupt or missing MusicCoCa asset: {fp}")
+        mc["dir"] = str(mc_dir)
+
+    ss = manifest.get("spectrostream")
+    if ss is not None:
+        if not isinstance(ss, dict) or not ss.get("dir") or not isinstance(ss.get("files"), dict):
+            raise RuntimeError("Invalid spectrostream entry in models_manifest.json")
+        ss_dir = _resolve_manifest_path(ss["dir"], models_dir)
+        for fname, expected_sha in ss["files"].items():
+            fp = ss_dir / fname
+            if not fp.is_file() or sha256_file(fp) != expected_sha:
+                raise RuntimeError(f"Corrupt or missing SpectroStream asset: {fp}")
+        ss["dir"] = str(ss_dir)
+
+    m2s = manifest.get("mrt2_small")
+    if m2s is not None:
+        if (
+            not isinstance(m2s, dict)
+            or not m2s.get("mlxfn")
+            or not m2s.get("mlxfn_sha256")
+            or not m2s.get("state")
+            or not m2s.get("state_sha256")
+        ):
+            raise RuntimeError("Invalid mrt2_small entry in models_manifest.json")
+        m2s_mlxfn = _resolve_manifest_path(m2s["mlxfn"], models_dir)
+        m2s_state = _resolve_manifest_path(m2s["state"], models_dir)
+        if not m2s_mlxfn.is_file() or sha256_file(m2s_mlxfn) != m2s["mlxfn_sha256"]:
+            raise RuntimeError(f"Corrupt or missing mrt2_small mlxfn: {m2s_mlxfn}")
+        if not m2s_state.is_file() or sha256_file(m2s_state) != m2s["state_sha256"]:
+            raise RuntimeError(f"Corrupt or missing mrt2_small state safetensors: {m2s_state}")
+        m2s["mlxfn"] = str(m2s_mlxfn)
+        m2s["state"] = str(m2s_state)
+
+    # Merge read-only-safe user-overlay `mrt2_base_manifest.json` from writable addons dir
+    for candidate_addons in (resolve_addons_dir(addons_dir), SYSTEM_ADDONS_DIR):
+        overlay_path = candidate_addons / "mrt2_base_manifest.json"
+        if not overlay_path.is_file():
+            continue
+        overlay_data = json.loads(overlay_path.read_text(encoding="utf-8"))
+        m2b = overlay_data.get("mrt2_base", overlay_data)
+        if (
+            not isinstance(m2b, dict)
+            or not m2b.get("mlxfn")
+            or not m2b.get("mlxfn_sha256")
+            or not m2b.get("state")
+            or not m2b.get("state_sha256")
+        ):
+            raise RuntimeError(f"Invalid mrt2_base_manifest.json at {overlay_path}")
+        m2b_mlxfn = _resolve_manifest_path(m2b["mlxfn"], candidate_addons)
+        m2b_state = _resolve_manifest_path(m2b["state"], candidate_addons)
+        if not m2b_mlxfn.is_file() or sha256_file(m2b_mlxfn) != m2b["mlxfn_sha256"]:
+            raise RuntimeError(f"Corrupt or missing mrt2_base mlxfn: {m2b_mlxfn}")
+        if not m2b_state.is_file() or sha256_file(m2b_state) != m2b["state_sha256"]:
+            raise RuntimeError(f"Corrupt or missing mrt2_base state safetensors: {m2b_state}")
+        manifest["mrt2_base"] = {
+            "mlxfn": str(m2b_mlxfn),
+            "mlxfn_sha256": m2b["mlxfn_sha256"],
+            "state": str(m2b_state),
+            "state_sha256": m2b["state_sha256"],
+        }
+        break
+
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     return manifest
+
+
+def fetch_mrt2_base(
+    addons_dir: Optional[Path] = None,
+    progress_cb: ProgressCallback = None,
+) -> dict[str, dict[str, str]]:
+    """Download & SHA-256 verify user-overlay `mrt2_base` into writable `addons_dir`.
+
+    Never writes to `/Library/...` or shadows base `models_manifest.json`.
+    """
+    resolved_addons = resolve_addons_dir(addons_dir)
+    resolved_addons.mkdir(parents=True, exist_ok=True)
+
+    def report(stage: str, pct: float, msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(stage, pct, msg)
+
+    os.environ.pop("HF_HUB_OFFLINE", None)
+    os.environ.pop("TRANSFORMERS_OFFLINE", None)
+
+    report("prepare", 0.05, "Summoning MRT2 Base Neural Orchestra weights...")
+    target_dir = resolved_addons / "mrt2_base"
+    mlxfn_name, mlxfn_sha = MRT2_BASE_FILES["mlxfn"]
+    state_name, state_sha = MRT2_BASE_FILES["state"]
+
+    report("download_state", 0.15, f"Downloading {state_name} (16.9 MB)...")
+    state_dest = _download_file(
+        f"{MRT2_HF_BASE_URL}/models/mrt2_base/{state_name}",
+        target_dir / state_name,
+        expected_sha256=state_sha,
+    )
+
+    report("download_mlxfn", 0.35, f"Downloading {mlxfn_name} (2.77 GB)...")
+    mlxfn_dest = _download_file(
+        f"{MRT2_HF_BASE_URL}/models/mrt2_base/{mlxfn_name}",
+        target_dir / mlxfn_name,
+        expected_sha256=mlxfn_sha,
+    )
+
+    report("verify", 0.92, "Verifying SHA-256 digests and sealing overlay manifest...")
+    overlay_payload = {
+        "mrt2_base": {
+            "mlxfn": _to_manifest_path(mlxfn_dest, resolved_addons),
+            "mlxfn_sha256": sha256_file(mlxfn_dest),
+            "state": _to_manifest_path(state_dest, resolved_addons),
+            "state_sha256": sha256_file(state_dest),
+        }
+    }
+    manifest_path = resolved_addons / "mrt2_base_manifest.json"
+    tmp_manifest = manifest_path.with_suffix(".json.tmp")
+    try:
+        tmp_manifest.write_text(
+            json.dumps(overlay_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        tmp_manifest.replace(manifest_path)
+    except Exception:
+        tmp_manifest.unlink(missing_ok=True)
+        raise
+
+    report("complete", 1.0, "Neural Orchestra (MRT2 Base) summoned successfully.")
+    return overlay_payload
+
+
+def mrt2_status(
+    models_dir: Path = DEFAULT_MODELS_DIR,
+    addons_dir: Optional[Path] = None,
+) -> dict[str, object]:
+    """Fast filesystem check for active bundled (`mrt2_small`) and overlay (`mrt2_base`) tiers."""
+    resolved_models = Path(models_dir).expanduser().resolve()
+    has_small = False
+    base_manifest = resolved_models / "models_manifest.json"
+    if base_manifest.is_file():
+        try:
+            raw = json.loads(base_manifest.read_text(encoding="utf-8"))
+            m2s = raw.get("mrt2_small")
+            if isinstance(m2s, dict) and m2s.get("mlxfn") and m2s.get("state"):
+                p1 = _resolve_manifest_path(m2s["mlxfn"], resolved_models)
+                p2 = _resolve_manifest_path(m2s["state"], resolved_models)
+                has_small = p1.is_file() and p2.is_file()
+        except Exception:
+            has_small = False
+
+    has_base = False
+    for cand_addons in (resolve_addons_dir(addons_dir), SYSTEM_ADDONS_DIR):
+        ov = cand_addons / "mrt2_base_manifest.json"
+        if not ov.is_file():
+            continue
+        try:
+            raw_ov = json.loads(ov.read_text(encoding="utf-8"))
+            m2b = raw_ov.get("mrt2_base", raw_ov)
+            if isinstance(m2b, dict) and m2b.get("mlxfn") and m2b.get("state"):
+                p1 = _resolve_manifest_path(m2b["mlxfn"], cand_addons)
+                p2 = _resolve_manifest_path(m2b["state"], cand_addons)
+                if p1.is_file() and p2.is_file():
+                    has_base = True
+                    break
+        except Exception:
+            continue
+
+    active_tier = "mrt2_base" if has_base else ("mrt2_small" if has_small else None)
+    return {
+        "has_small": has_small,
+        "has_base": has_base,
+        "active_tier": active_tier,
+    }

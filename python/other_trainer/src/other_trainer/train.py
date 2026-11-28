@@ -342,9 +342,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--init-ckpt", type=Path, default=None)
     args = parser.parse_args(argv)
 
+    slakh_dir = args.slakh_dir
+    spdmx_dir = args.spdmx_dir
+    if slakh_dir is None and spdmx_dir is None:
+        from other_trainer.fetch_corpora import DEFAULT_SLAKH_DIR, DEFAULT_SPDMX_DIR
+
+        if (DEFAULT_SLAKH_DIR / "train").is_dir():
+            slakh_dir = DEFAULT_SLAKH_DIR
+        if DEFAULT_SPDMX_DIR.is_dir():
+            spdmx_dir = DEFAULT_SPDMX_DIR
+
     report = train_model(
-        slakh_dir=args.slakh_dir,
-        spdmx_dir=args.spdmx_dir,
+        slakh_dir=slakh_dir,
+        spdmx_dir=spdmx_dir,
         out_ckpt=args.out,
         epochs=args.epochs,
         batch_size=args.batch_size,

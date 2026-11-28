@@ -247,7 +247,7 @@ pub struct GrooveParams {
     #[param(name = "Tracks", range = "discrete(1, 16)", default = 8)]
     pub target_track_count: IntParam,
 
-    #[param(name = "Drum Layout", default = 1)]
+    #[param(name = "Drum Layout", default = 0)]
     pub drum_layout: EnumParam<DrumLayoutParam>,
 
     #[param(name = "Tempo Mode", default = 0)]
@@ -256,7 +256,7 @@ pub struct GrooveParams {
     #[param(name = "Seed Slot", range = "discrete(0, 127)", default = 0)]
     pub seed_slot: IntParam,
 
-    #[param(name = "Maestro Restraint", default = 0)]
+    #[param(name = "Maestro Restraint", default = 1)]
     pub discipline_mode: EnumParam<DisciplineParam>,
 
     #[param(name = "Output Mode", default = 0)]
@@ -484,7 +484,7 @@ impl GrooveParams {
                     )
             })
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "roland_mc707_8ch".to_string())
+            .unwrap_or_else(|| "gm_standard_16ch".to_string())
     }
 
     /// Snapshot off-audio UI inspection data cleanly without locking inside `process()`.

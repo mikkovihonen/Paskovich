@@ -3,9 +3,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use groove_analyzer_bridge::{
-    AnalyzerCommand, AnalyzerConfig, AnalyzerEvent, AnalyzerRuntime, BridgeError,
-    build_analyzer_command, default_models_dir, resolve_models_dir, spawn_analysis,
-    spawn_analysis_with_command,
+    AnalyzerCommand, AnalyzerConfig, AnalyzerEvent, AnalyzerRuntime, BridgeError, ModelFetchEvent,
+    Mrt2RenderEvent, build_analyzer_command, build_fetch_mrt2_base_command,
+    build_render_mrt2_command, default_models_dir, mrt2_status, resolve_models_dir,
+    spawn_analysis, spawn_analysis_with_command, spawn_fetch_mrt2_base_with_command,
+    spawn_mrt2_render_with_command,
 };
 use groove_ir::{SongBlueprint, StemDomain};
 use groove_midi::{ExportScope, export_smf_bytes, validate_smf_bytes};
@@ -322,4 +324,110 @@ fn resolve_for_plugin_prefers_workspace_venv_with_resolved_ffmpeg() {
     if cfg.ffmpeg_executable.is_some() {
         assert!(cmd.env.contains_key("PASKOVICH_FFMPEG"));
     }
+}
+
+#[test]
+fn mrt2_render_and_fetch_commands_stream_ndjson_progress_and_cancel_cleanly() {
+    let tmp = std::env::temp_dir().join(format!("paskovich_mrt2_bridge_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let cfg = AnalyzerConfig::direct_python("/tmp/fake_python");
+    let render_cmd = build_render_mrt2_command(
+        &cfg,
+        Path::new("/tmp/spec.json"),
+        Path::new("/tmp/out.wav"),
+    );
+    assert_eq!(render_cmd.env.get("HF_HUB_OFFLINE").map(String::as_str), Some("1"));
+    assert!(render_cmd.args.contains(&"render-mrt2".to_string()));
+
+    let fetch_cmd = build_fetch_mrt2_base_command(&cfg, &tmp);
+    assert_eq!(fetch_cmd.env.get("HF_HUB_OFFLINE").map(String::as_str), Some("0"));
+    assert!(fetch_cmd.args.contains(&"fetch-mrt2-base".to_string()));
+
+    // 1. Render worker streams NDJSON progress and verifies output artifact creation.
+    let out_wav = tmp.join("reincarnated.wav");
+    let render_work = tmp.join("work_render");
+    std::fs::create_dir_all(&render_work).expect("mkdir render_work");
+    let render_script = r#"
+import json, pathlib, sys
+out_path = pathlib.Path(sys.argv[1])
+print(json.dumps({"stage": "prepare", "progress": 0.1, "message": "quantizing"}), flush=True)
+print(json.dumps({"stage": "render", "progress": 0.7, "message": "rendering"}), flush=True)
+out_path.write_bytes(b"RIFFtest")
+print(json.dumps({"stage": "complete", "progress": 1.0, "message": "done"}), flush=True)
+"#;
+    let mut render_handle = spawn_mrt2_render_with_command(
+        AnalyzerCommand {
+            program: python_bin(),
+            args: vec![
+                "-c".to_string(),
+                render_script.to_string(),
+                "{OUT_FILE}".to_string(),
+            ],
+            current_dir: None,
+            env: BTreeMap::new(),
+        },
+        &out_wav,
+        render_work.clone(),
+    )
+    .expect("spawn render");
+
+    let mut render_stages = Vec::new();
+    let mut completed_path = None;
+    while let Some(ev) = render_handle.recv() {
+        match ev {
+            Mrt2RenderEvent::Progress(p) => render_stages.push(p.stage),
+            Mrt2RenderEvent::Completed(p) => {
+                completed_path = Some(p);
+                break;
+            }
+            other => panic!("unexpected render event: {other:?}"),
+        }
+    }
+    render_handle.join();
+    assert_eq!(render_stages, vec!["prepare", "render", "complete"]);
+    assert_eq!(completed_path, Some(out_wav));
+    assert!(!render_work.exists(), "render work_dir must be cleaned up");
+
+    // 2. Fetch worker streams NDJSON progress & supports POSIX process-group cancellation.
+    let fetch_script = r#"
+import json, time
+print(json.dumps({"stage": "download", "progress": 0.25, "message": "fetching mrt2_base"}), flush=True)
+time.sleep(30)
+"#;
+    let mut fetch_handle = spawn_fetch_mrt2_base_with_command(AnalyzerCommand {
+        program: python_bin(),
+        args: vec!["-c".to_string(), fetch_script.to_string()],
+        current_dir: None,
+        env: BTreeMap::new(),
+    })
+    .expect("spawn fetch");
+    let fetch_work = fetch_handle.work_dir().to_path_buf();
+    assert!(matches!(
+        fetch_handle.recv(),
+        Some(ModelFetchEvent::Progress(_))
+    ));
+    let t0 = Instant::now();
+    fetch_handle.cancel();
+    let mut got_cancel = false;
+    while let Some(ev) = fetch_handle.recv() {
+        if matches!(ev, ModelFetchEvent::Cancelled) {
+            got_cancel = true;
+            break;
+        }
+    }
+    fetch_handle.join();
+    assert!(got_cancel, "expected ModelFetchEvent::Cancelled");
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(!fetch_work.exists(), "fetch work_dir must be cleaned up");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mrt2_status_reads_base_manifest_without_python() {
+    let status = mrt2_status(None);
+    // Pure filesystem check should never panic regardless of installed models
+    let _ = status.any_available();
 }
