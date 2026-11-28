@@ -1957,25 +1957,41 @@ impl GrooveUi {
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             self.draw_paskovich_emblem(ui, 26.0);
-                            ui.add_space(2.0);
-                            let brand_resp = ui
-                                .scope(|ui| {
-                                    let v = ui.visuals_mut();
-                                    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                                    v.widgets.inactive.bg_stroke = Stroke::NONE;
-                                    v.widgets.hovered.weak_bg_fill = WIDGET_HOVER;
-                                    v.widgets.hovered.bg_stroke =
-                                        Stroke::new(1.0_f32, BRASS_ACCENT);
-                                    v.widgets.active.weak_bg_fill = CARD_BG;
-                                    ui.add(
-                                        egui::Button::new(wide_tracked_paskovich_job())
-                                            .min_size(Vec2::new(152.0, 24.0)),
-                                    )
-                                })
-                                .inner
-                                .on_hover_text("Maestro File, Export & Neural Orchestra Menu");
-                            paint_dropdown_chevron(ui.painter(), brand_resp.rect, BRASS_WORDMARK);
+                            let text_galley = ui.painter().layout_job(wide_tracked_paskovich_job());
+                            let pad_left = 3.5;
+                            let pad_right = 18.0;
+                            let desired = Vec2::new(
+                                text_galley.size().x + pad_left + pad_right,
+                                24.0,
+                            );
+                            let (brand_rect, brand_resp) =
+                                ui.allocate_exact_size(desired, Sense::click());
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if brand_resp.is_pointer_button_down_on() {
+                                ui.painter().rect_filled(
+                                    brand_rect,
+                                    CornerRadius::same(4),
+                                    CARD_BG,
+                                );
+                            } else if brand_resp.hovered() {
+                                ui.painter().rect(
+                                    brand_rect,
+                                    CornerRadius::same(4),
+                                    WIDGET_HOVER,
+                                    Stroke::new(1.0_f32, BRASS_ACCENT),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let text_pos = Pos2::new(
+                                brand_rect.left() + pad_left,
+                                brand_rect.center().y - text_galley.size().y * 0.5,
+                            );
+                            ui.painter().galley(text_pos, text_galley, BRASS_WORDMARK);
+                            paint_dropdown_chevron(ui.painter(), brand_rect, BRASS_WORDMARK);
+                            let brand_resp =
+                                brand_resp.on_hover_text("Maestro File, Export & Neural Orchestra Menu");
 
                             egui::Popup::menu(&brand_resp).show(|ui| {
                                 ui.set_min_width(240.0);
