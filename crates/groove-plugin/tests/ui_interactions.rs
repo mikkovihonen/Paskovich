@@ -1300,8 +1300,8 @@ fn three_row_layout_places_maestro_discretion_at_bottom_scrolls_roster_and_fits_
     let delta_zone2 = wide[3].left() - narrow[3].left();
     let delta_zone3 = wide[8].left() - narrow[8].left();
     assert!(
-        delta_zone2 > 80.0 && delta_zone2 <= 96.5,
-        "Expected equal horizontal gap growth up to 100px (4 -> 100, delta ~96): delta_zone2={delta_zone2}"
+        delta_zone2 > 20.0 && delta_zone2 <= 26.5,
+        "Expected equal horizontal gap growth up to 30px (4 -> 30, delta ~26): delta_zone2={delta_zone2}"
     );
     assert!(
         (delta_zone3 - 2.0 * delta_zone2).abs() < 1.0,
