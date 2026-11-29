@@ -636,6 +636,23 @@ def _collect_verified_drum_anchors(
                 if math.isfinite(t_val) and t_val >= 0.0:
                     raw_cands.append((t_val, base_w * float(np.clip(conf, 0.35, 1.0))))
 
+    # Recover a strong kick transient at t~0.0s if neural detection missed an edge/mix-masked downbeat
+    if raw_cands and not any(t <= 0.045 for t, _ in raw_cands):
+        early_src = (
+            drum_sub_paths.get("kick")
+            if drum_sub_paths and drum_sub_paths.get("kick") and drum_sub_paths["kick"].is_file()
+            else drums_wav_path
+        )
+        if early_src is not None and early_src.is_file():
+            pt, ps = _extract_drum_transient_peaks(early_src)
+            if len(ps) > 0:
+                ref_p = max(1e-6, float(np.percentile(ps, 75)))
+                for tv, sv in zip(pt, ps):
+                    if tv > 0.045:
+                        break
+                    if sv >= 0.40 * ref_p:
+                        raw_cands.append((float(tv), 0.85 * float(np.clip(sv / ref_p, 0.55, 1.0))))
+
     # Fall back to backtracked sub-stem kick/snare or full-drums audio transients when neural kick/snare is sparse
     if len(raw_cands) < 4:
         used_sub = False

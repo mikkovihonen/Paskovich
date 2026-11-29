@@ -226,7 +226,36 @@ class StemGMD6Dataset(Dataset):
         return None
 
     def _index_session_tree(self, base_dir: Path, allowed_kits: set[str]) -> None:
-        # Layout 1 (standard StemGMD & eval_session): .../<kit>/<piece>/<take>.wav
+        # Fast path when Magenta GMD `groove/info.csv` is present alongside `audio/`:
+        # avoids scanning 100k+ WAV files recursively across external drives.
+        audio_root = base_dir / "audio"
+        if audio_root.is_dir() and self._gmd_midi_paths:
+            for (rel_sess, take_wav), mid_p in sorted(self._gmd_midi_paths.items()):
+                sess_dir = audio_root / rel_sess
+                if not sess_dir.is_dir():
+                    continue
+                active_t = _parse_active_times_for_midi(mid_p, self._gmd_parsed_cache)
+                for kit_name in sorted(allowed_kits):
+                    kit_dir = sess_dir / kit_name
+                    if not kit_dir.is_dir():
+                        continue
+                    by_target: dict[str, list[Path]] = {}
+                    for piece_name, target in STEMGMD_PIECE_TO_TARGET.items():
+                        cand = kit_dir / piece_name / take_wav
+                        if cand.is_file():
+                            by_target.setdefault(target, []).append(cand)
+                    if len(by_target) >= 3:
+                        self.sessions.append(
+                            StemGMDSessionGroup(
+                                kit=kit_name,
+                                stems=by_target,
+                                active_times=active_t,
+                            )
+                        )
+            if self.sessions:
+                return
+
+        # Layout 1 (eval_session without info.csv): .../<kit>/<piece>/<take>.wav
         by_take: dict[tuple[str, Path, str], dict[str, list[Path]]] = {}
         flat_dirs: set[Path] = set()
 

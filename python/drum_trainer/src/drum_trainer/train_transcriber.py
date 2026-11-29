@@ -308,11 +308,20 @@ class DrumTranscriptionDataset(Dataset):
         self.seed = seed
         self.include_electronic_clap = include_electronic_clap
 
-        # Pre-parse all session MIDI events + compute rare-hit anchor times once into RAM
+        # Pre-parse all session MIDI events + compute per-role rare-hit anchor times once into RAM
         self._sess_events: list[list[GmdDrumEvent]] = []
         self._sess_dur: list[float] = []
-        self._sess_rare_times: list[list[float]] = []
-        self._rare_sess_indices: list[int] = []
+        self._role_anchors: dict[str, list[tuple[int, float]]] = {
+            r: []
+            for r in (
+                "drum_tom_low",
+                "drum_tom_mid",
+                "drum_tom_hi",
+                "drum_crash",
+                "drum_ride",
+                "drum_open_hh",
+            )
+        }
 
         for idx, sess in enumerate(self.sessions):
             evs = parse_gmd_midi_events(sess.midi_path)
@@ -320,15 +329,10 @@ class DrumTranscriptionDataset(Dataset):
             ref_path = sess.stems.get("kick") or next(iter(sess.stems.values()))
             info = sf.info(ref_path)
             self._sess_dur.append(float(info.frames) / SR)
-            rare_ts = [
-                e.time_sec
-                for e in evs
-                if e.role
-                in ("drum_tom_low", "drum_tom_mid", "drum_tom_hi", "drum_crash", "drum_open_hh", "drum_ride")
-            ]
-            self._sess_rare_times.append(rare_ts)
-            if rare_ts:
-                self._rare_sess_indices.append(idx)
+            for e in evs:
+                if e.role in self._role_anchors:
+                    self._role_anchors[e.role].append((idx, e.time_sec))
+        self._populated_rare_roles = [r for r, pts in self._role_anchors.items() if pts]
 
     def __len__(self) -> int:
         return self.samples_per_epoch
@@ -337,9 +341,10 @@ class DrumTranscriptionDataset(Dataset):
         self, rng: random.Random
     ) -> tuple[np.ndarray, list[tuple[str, float, float, float]]]:
         chunk_sec = self.chunk_samples / SR
-        if self._rare_sess_indices and rng.random() < 0.55:
-            s_idx = rng.choice(self._rare_sess_indices)
-            anchor = rng.choice(self._sess_rare_times[s_idx])
+        if self._populated_rare_roles and rng.random() < 0.65:
+            # Balance rare acoustic classes (especially mid/low/hi toms & crash) evenly across crops
+            chosen_role = rng.choice(self._populated_rare_roles)
+            s_idx, anchor = rng.choice(self._role_anchors[chosen_role])
             max_start = max(0.0, self._sess_dur[s_idx] - chunk_sec)
             start_s = float(np.clip(anchor - rng.uniform(0.3, chunk_sec - 0.5), 0.0, max_start))
         else:
@@ -370,11 +375,9 @@ class DrumTranscriptionDataset(Dataset):
             role = _PIECE_TO_ROLE.get(piece_name)
             if role is None:
                 continue
-            info = sf.info(wav_path)
-            if s0 >= info.frames:
+            arr, _ = sf.read(wav_path, start=s0, frames=frames_req, dtype="float32")
+            if arr.size == 0:
                 continue
-            to_read = min(frames_req, info.frames - s0)
-            arr, _ = sf.read(wav_path, start=s0, frames=to_read, dtype="float32")
             if arr.ndim == 1:
                 arr = np.stack([arr, arr], axis=1)
             elif arr.shape[1] > 2:
@@ -549,9 +552,9 @@ class DrumTranscriptionDataset(Dataset):
     def __getitem__(self, idx: int):
         rng = random.Random(self.seed * 100003 + idx)
         p = rng.random()
-        if self.sessions and p < 0.45:
+        if self.sessions and p < 0.62:
             mix, labels = self._render_real_session_crop(rng)
-        elif self.hit_kits and p < 0.80:
+        elif self.hit_kits and p < 0.82:
             mix, labels = self._render_synthetic_groove(rng, electronic=False)
         else:
             mix, labels = self._render_synthetic_groove(rng, electronic=True)
@@ -620,6 +623,64 @@ def _transcriber_loss(
     }
 
 
+def _select_stratified_sessions(
+    sessions: list[StemGmdLabeledSession], max_count: int
+) -> list[StemGmdLabeledSession]:
+    """Deterministically prioritize sessions containing rare toms/cymbals alongside standard grooves."""
+    if len(sessions) <= max_count:
+        return list(sessions)
+    priority_roles = (
+        "drum_tom_mid",
+        "drum_crash",
+        "drum_tom_low",
+        "drum_tom_hi",
+        "drum_ride",
+        "drum_open_hh",
+    )
+    picked_idx: list[int] = []
+    seen: set[int] = set()
+    by_role: dict[str, list[int]] = {r: [] for r in priority_roles}
+    for idx, sess in enumerate(sessions):
+        roles_present = {e.role for e in parse_gmd_midi_events(sess.midi_path, max_duration_sec=20.0)}
+        for r in priority_roles:
+            if r in roles_present:
+                by_role[r].append(idx)
+
+    # Round-robin across rare-role buckets up to ~70% of budget, then fill evenly across sessions
+    quota = max(1, (max_count * 7) // 10)
+    round_pos = 0
+    while len(picked_idx) < quota:
+        progressed = False
+        for r in priority_roles:
+            bucket = by_role[r]
+            for cand in bucket[round_pos:]:
+                if cand not in seen:
+                    seen.add(cand)
+                    picked_idx.append(cand)
+                    progressed = True
+                    break
+            if len(picked_idx) >= quota:
+                break
+        round_pos += 1
+        if not progressed:
+            break
+
+    stride = max(1, len(sessions) // max(1, max_count - len(picked_idx)))
+    for idx in range(0, len(sessions), stride):
+        if len(picked_idx) >= max_count:
+            break
+        if idx not in seen:
+            seen.add(idx)
+            picked_idx.append(idx)
+    for idx in range(len(sessions)):
+        if len(picked_idx) >= max_count:
+            break
+        if idx not in seen:
+            seen.add(idx)
+            picked_idx.append(idx)
+    return [sessions[i] for i in picked_idx]
+
+
 def _evaluate_sessions_batched(
     model: DrumTranscriberNet,
     sessions: list[StemGmdLabeledSession],
@@ -637,7 +698,11 @@ def _evaluate_sessions_batched(
             **{**cfg.__dict__, "thresholds": dict(thresholds)}
         )
 
-    sel = sessions[:max_sessions] if max_sessions is not None else sessions
+    sel = (
+        _select_stratified_sessions(sessions, max_sessions)
+        if max_sessions is not None
+        else sessions
+    )
     all_gt: list[GmdDrumEvent] = []
     pred_agg: dict[str, list[tuple[float, int]]] = {}
     time_off = 0.0
@@ -778,7 +843,7 @@ def _calibrate_thresholds_on_dev(
             time_off += syn_ds.chunk_samples / SR + 1.0
 
         n_req = int(18.0 * SR)
-        for sess in dev_sessions[:32]:
+        for sess in _select_stratified_sessions(dev_sessions, 40):
             gt_evs = parse_gmd_midi_events(sess.midi_path, max_duration_sec=18.0)
             mix = np.zeros((2, n_req), dtype=np.float32)
             for wav_p in sess.stems.values():

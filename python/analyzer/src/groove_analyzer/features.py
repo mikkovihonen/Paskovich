@@ -1572,6 +1572,14 @@ def extract_drum_stems_neural(
 
     roles_by_sep: dict[str, list[str]] = {}
     active_hits: dict[str, list[object]] = {}
+    kick_sep_mono = loaded_mono.get("kick")
+    sparse_stem_guard_roles = (
+        "drum_tom_low",
+        "drum_tom_mid",
+        "drum_tom_hi",
+        "drum_ride",
+        "drum_crash",
+    )
     for role_key, hits in sorted(neural_hits.items()):
         if role_key not in role_spec or not hits:
             continue
@@ -1588,6 +1596,17 @@ def extract_drum_stems_neural(
                 sub_rms = _window_rms(sub_mono, sr, t_s, pre_s=0.005, post_s=0.045)
                 if alt_mono is not None and len(alt_mono) > 0:
                     sub_rms = max(sub_rms, _window_rms(alt_mono, sr, t_s, pre_s=0.005, post_s=0.045))
+                if role_key in sparse_stem_guard_roles and sub_rms < max(8.0e-4, 0.015 * mix_rms):
+                    continue
+                if (
+                    role_key == "drum_tom_low"
+                    and kick_sep_mono is not None
+                    and len(kick_sep_mono) > 0
+                    and sub_rms < 0.015
+                ):
+                    k_sep_rms = _window_rms(kick_sep_mono, sr, t_s, pre_s=0.005, post_s=0.045)
+                    if k_sep_rms > 4.5 * sub_rms:
+                        continue
                 conf = float(h.confidence)  # type: ignore[attr-defined]
                 if conf < 0.50 and sub_rms < max(3.5e-4, 0.03 * mix_rms):
                     band_hz = role_band_hz[role_key]
