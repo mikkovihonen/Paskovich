@@ -12,7 +12,6 @@ from __future__ import annotations
 import functools
 import math
 import os
-import subprocess
 import uuid
 from pathlib import Path
 from typing import Callable, Optional, Protocol
@@ -21,7 +20,6 @@ import numpy as np
 import soundfile as sf
 
 from groove_analyzer.model_manager import DEFAULT_MODELS_DIR, verify_local_models
-from groove_analyzer.pipeline import resolve_bundled_ffmpeg
 
 ProgressEmitter = Optional[Callable[[str, float, str], None]]
 
@@ -415,33 +413,30 @@ def _write_output_atomic(
         raise ValueError(f"Unsupported MRT2 output format: {output_format!r}")
 
     uid = uuid.uuid4().hex[:10]
-    tmp_wav = out_path.parent / f".paskovich_{uid}_stage.wav"
     tmp_final = out_path.parent / f".paskovich_{uid}_final.{fmt}"
     try:
         if fmt == "wav":
-            sf.write(tmp_final, pcm_stereo, MRT2_SAMPLE_RATE, subtype="PCM_24")
-            os.replace(tmp_final, out_path)
-            return
-
-        sf.write(tmp_wav, pcm_stereo, MRT2_SAMPLE_RATE, subtype="PCM_24")
-        ffmpeg_bin = resolve_bundled_ffmpeg()
-        cmd = [ffmpeg_bin, "-y", "-nostdin", "-loglevel", "error", "-i", str(tmp_wav)]
-        if fmt == "flac":
-            cmd.extend(["-c:a", "flac", "-compression_level", "5", str(tmp_final)])
+            sf.write(tmp_final, pcm_stereo, MRT2_SAMPLE_RATE, format="WAV", subtype="PCM_24")
+        elif fmt == "flac":
+            sf.write(
+                tmp_final,
+                pcm_stereo,
+                MRT2_SAMPLE_RATE,
+                format="FLAC",
+                subtype="PCM_24",
+                compression_level=0.625,
+            )
         else:
-            cmd.extend(["-c:a", "libmp3lame", "-b:a", "320k", str(tmp_final)])
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"ffmpeg {fmt} encode failed: {proc.stderr.strip()}")
+            sf.write(
+                tmp_final,
+                pcm_stereo,
+                MRT2_SAMPLE_RATE,
+                format="MP3",
+                subtype="MPEG_LAYER_III",
+                compression_level=0.0,
+            )
         os.replace(tmp_final, out_path)
     finally:
-        tmp_wav.unlink(missing_ok=True)
         tmp_final.unlink(missing_ok=True)
 
 

@@ -291,3 +291,68 @@ def test_render_mrt2_spec_atomic_wav_via_mock_engine(tmp_path: Path) -> None:
     assert [s[0] for s in stages] == ["prepare", "load_mrt2", "render", "encode", "complete"]
     # Zero leftover temp files in destination folder
     assert [p.name for p in out_wav.parent.iterdir()] == ["song.wav"]
+
+
+def test_render_mrt2_spec_atomic_flac_and_mp3_via_mock_engine(tmp_path: Path) -> None:
+    class _MockEngine:
+        tier = "mrt2_small"
+
+        def embed_style_tokens(self, prompt: str, seed: int) -> list[int]:
+            return [1] * 12
+
+        def render_frames(
+            self,
+            notes_grid: np.ndarray,
+            drums_rail: np.ndarray,
+            style_spans: list[tuple[int, int, str]],
+            *,
+            cfg_notes: float,
+            cfg_drums: float,
+            cfg_musiccoca: float,
+            seed: int,
+            progress_cb=None,
+        ) -> np.ndarray:
+            n_frames = int(notes_grid.shape[0])
+            t = np.arange(n_frames * MRT2_FRAME_SAMPLES, dtype=np.float32) / MRT2_SAMPLE_RATE
+            mono = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+            return np.stack([mono, mono * 0.9], axis=1)
+
+        def close(self) -> None:
+            pass
+
+    for fmt, expected_format, expected_subtype in (
+        ("flac", "FLAC", "PCM_24"),
+        ("mp3", "MP3", "MPEG_LAYER_III"),
+    ):
+        sub_dir = tmp_path / fmt
+        sub_dir.mkdir()
+        spec = {
+            "schema_version": "1.0.0",
+            "arrangement_hash": "cafebabe",
+            "duration_sec": 0.4,
+            "bpm_hint": 120.0,
+            "style_name": "baroque",
+            "style_prompt": "baroque chamber ensemble",
+            "drum_mode": "full_neural",
+            "follow_movements": True,
+            "output_format": fmt,
+            "seed": 77,
+            "tonal_notes": [
+                {"start_sec": 0.0, "end_sec": 0.2, "pitch": 64, "velocity": 90, "role_label": "Lead"}
+            ],
+            "drum_hits": [],
+            "sections": [],
+        }
+        spec_json = sub_dir / f"spec_{fmt}.json"
+        spec_json.write_text(json.dumps(spec), encoding="utf-8")
+        out_file = sub_dir / f"song.{fmt}"
+
+        res_path = render_mrt2_spec(spec_json, out_file, engine=_MockEngine())
+        assert res_path == out_file.resolve()
+        assert out_file.is_file()
+        info = sf.info(out_file)
+        assert info.samplerate == MRT2_SAMPLE_RATE
+        assert info.channels == 2
+        assert info.format == expected_format
+        assert info.subtype == expected_subtype
+        assert sorted(p.name for p in sub_dir.iterdir()) == [f"song.{fmt}", f"spec_{fmt}.json"]
